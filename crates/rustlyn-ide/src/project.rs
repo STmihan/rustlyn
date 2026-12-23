@@ -1546,6 +1546,10 @@ fn dotnet_roots() -> Vec<PathBuf> {
     ] {
         roots.push(PathBuf::from(path));
     }
+    // Where the installer puts it on Windows, which alone sets the variable.
+    if let Some(programs) = std::env::var_os("ProgramFiles") {
+        roots.push(PathBuf::from(programs).join("dotnet"));
+    }
     roots.retain(|root| root.join("packs").is_dir());
     roots
 }
