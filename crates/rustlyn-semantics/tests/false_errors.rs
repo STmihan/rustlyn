@@ -1024,3 +1024,25 @@ fn a_query_over_no_sequence_ranges_over_what_its_methods_hand_on() {
          }",
     );
 }
+
+// MARK: - an extension method where no instance one suits the lambda
+
+#[test]
+fn a_lambda_that_suits_no_instance_method_goes_to_an_extension() {
+    clean(
+        "using System;
+         interface K<in F, A> { }
+         class Tag { }
+         class IO<A> : K<Tag, A> {
+             public IO<B> Bind<B>(Func<A, K<Tag, B>> f) => null;
+             public IO<B> Bind<B>(Func<A, IO<B>> f) => null;
+         }
+         static class E {
+             public static K<M, B> Bind<M, A, B>(this IO<A> io, Func<A, K<M, B>> f) => null;
+         }
+         class C {
+             K<M, B> M1<M, A, B>(IO<A> io, Func<A, K<M, B>> f) => io.Bind(x => f(x));
+             IO<B> M2<A, B>(IO<A> io, Func<A, IO<B>> f) => io.Bind(x => f(x));
+         }",
+    );
+}

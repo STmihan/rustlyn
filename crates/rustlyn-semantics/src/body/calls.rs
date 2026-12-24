@@ -9,7 +9,7 @@ use rustlyn_text::TextSpan;
 
 use super::interpolation::HandlerCapture;
 use super::{
-    BodyBinder, Resolved, call_name, identifier_text, is_constructed, member_parameters,
+    BodyBinder, Fit, Resolved, call_name, identifier_text, is_constructed, member_parameters,
     missing_member_code, passes_the_array,
 };
 use crate::binder::Diagnostics;
@@ -638,6 +638,13 @@ impl BodyBinder<'_> {
         if through_type && explicit.is_empty() {
             self.settle_static_receiver(&candidates, &receiver_type);
         }
+        let before = (receiver.is_some()
+            && !candidates.is_empty()
+            && arguments
+                .iter()
+                .any(|argument| matches!(argument.kind, BoundExpressionKind::UnboundLambda(_)))
+            && self.has_extension_named(&name, false))
+        .then(|| (self.speculation_floor(), arguments.clone()));
         let resolved = if candidates.is_empty() {
             None
         } else if by_candidate {
@@ -672,6 +679,43 @@ impl BodyBinder<'_> {
         };
 
         self.static_receiver.borrow_mut().clear();
+        // A method whose delegate a lambda's body does not suit is not
+        // applicable, and one that is only here to be reported against gives
+        // way to an extension method the lambda does suit: `io.Bind(x =>
+        // f(x))` giving a `K<M, B>` is no `IO<A>.Bind(Func<A, IO<B>>)`.
+        if let Some((floor, written)) = before
+            && let Some(chosen) = &resolved
+            && let Some(on) = receiver.as_deref()
+            && self.lambdas_fit(chosen, &written, &receiver_type, &chosen.type_arguments)
+                == Fit::Bad
+        {
+            let on = BoundExpression::new(
+                on.kind.clone(),
+                array_receiver.clone().unwrap_or_else(|| on.ty.clone()),
+                on.span,
+            );
+            let extension = |this: &mut Self| {
+                this.bind_extension_call_named(
+                    &name,
+                    &name_node,
+                    on.clone(),
+                    &written,
+                    &argument_names,
+                    &explicit,
+                    span,
+                )
+            };
+            let tried = self.speculation_floor();
+            let suits = extension(self).is_some_and(|call| !call.ty.is_error())
+                && self.body.diagnostics.len() == tried.2;
+            self.unwind_speculation(tried);
+            if suits {
+                self.unwind_speculation(floor);
+                if let Some(call) = extension(self) {
+                    return call;
+                }
+            }
+        }
         // A property an extension block (C# 14) gave the receiver, holding a
         // delegate, is what `x.P()` calls where no extension method of the
         // name is nearer than the block.
