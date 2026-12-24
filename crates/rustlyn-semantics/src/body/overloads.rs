@@ -1585,9 +1585,11 @@ impl BodyBinder<'_> {
 
     /// Whether inferred type arguments meet their parameters' constraints.
     ///
-    /// Only what can be decided is decided: an argument that is itself a
-    /// type parameter, or a constraint that still mentions one, is taken as
-    /// satisfied. `class`, `struct`, `new()`, `unmanaged` and the named
+    /// Only what can be decided is decided: an argument or a constraint that
+    /// mentions a type parameter still being inferred is taken as satisfied.
+    /// One of the member being bound is a type like any other, and has what
+    /// its own constraints give it: an `F : CoproductK<F>` is no
+    /// `F : Coproduct<F>`. `class`, `struct`, `new()`, `unmanaged` and the named
     /// constraints are checked; before `new()` and `unmanaged` were, a
     /// generic candidate its inferred `string` could not instantiate beat the
     /// non-generic one that was the right call.
@@ -1637,12 +1639,28 @@ impl BodyBinder<'_> {
             // `ref collection` infers through the reference to what it
             // refers to.
             let argument = argument.value();
-            if argument.is_error() || matches!(argument, Type::TypeParameter(_) | Type::Null) {
+            if argument.is_error()
+                || matches!(argument, Type::Null)
+                || self.mentions_foreign_type_parameter(argument)
+            {
                 return true;
             }
             let Some(detail) = symbols.get(*parameter).as_type_parameter() else {
                 return true;
             };
+            if matches!(argument, Type::TypeParameter(_)) {
+                return self.type_parameter_satisfies(argument, detail)
+                    && self
+                        .binder
+                        .base_types_of(*parameter)
+                        .iter()
+                        .map(|constraint| constraint.substitute(inferred))
+                        .all(|constraint| {
+                            constraint.is_error()
+                                || self.mentions_foreign_type_parameter(&constraint)
+                                || self.binder.converts_implicitly(argument, &constraint)
+                        });
+            }
             if detail.reference_type && !argument.is_reference_type(symbols) {
                 return false;
             }
@@ -1682,6 +1700,41 @@ impl BodyBinder<'_> {
                         || (ref_like(argument) && self.implements(argument, &constraint))
                 })
         })
+    }
+
+    /// Whether a type parameter of the member being bound has what the
+    /// `class`, `struct`, `new()` and `unmanaged` of another ask for.
+    fn type_parameter_satisfies(
+        &self,
+        argument: &Type,
+        wanted: &crate::symbol::TypeParameter,
+    ) -> bool {
+        let symbols = self.binder.compilation().symbols();
+        let Type::TypeParameter(symbol) = argument else {
+            return true;
+        };
+        // An override says nothing of the constraints it inherits.
+        let mut symbol = *symbol;
+        while let Some(overridden) = self.binder.overridden_type_parameter(symbol) {
+            symbol = overridden;
+        }
+        let Some(own) = symbols.get(symbol).as_type_parameter() else {
+            return true;
+        };
+        // What it gets from another type parameter is not worked out here.
+        if self
+            .binder
+            .base_types_of(symbol)
+            .iter()
+            .any(|base| matches!(base, Type::TypeParameter(_)))
+        {
+            return true;
+        }
+        let value = own.value_type || own.unmanaged;
+        (!wanted.reference_type || self.binder.held_by_reference(argument))
+            && (!wanted.value_type || value)
+            && (!wanted.unmanaged || own.unmanaged)
+            && (!wanted.constructor || own.constructor || value)
     }
 
     /// Whether a type lists an interface among its bases, directly or not.

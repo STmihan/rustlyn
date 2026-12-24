@@ -31855,3 +31855,53 @@ class Program
          f1\n",
     );
 }
+
+/// An `F : IB<F>` is no type argument for `where F : IA<F>`: the
+/// constraints of the caller's own type parameters decide between extension
+/// methods (C# 7.3). The output is `csc`'s.
+#[test]
+fn a_candidate_whose_constraints_a_type_parameter_breaks_gives_way() {
+    check(
+        "ConstraintsOfTypeParameters",
+        r#"
+using System;
+
+interface IA<F> { }
+interface IB<F> { }
+class A : IA<A> { }
+class B : IB<B> { }
+class Base { public virtual string Over<T>(T t) where T : struct => ""; }
+class Derived : Base { public override string Over<T>(T t) => t.Kind(); }
+static class First
+{
+    public static string M<F, X>(this Func<F, X> f, int a) where F : IA<F> => "A";
+    public static string Kind<T>(this T t) where T : struct => "struct";
+    public static string New<T>(this T t) where T : new() => "new";
+}
+static class Second
+{
+    public static string M<F, X>(this Func<F, X> f, int a) where F : IB<F> => "B";
+    public static string Kind<T>(this T t, int x = 0) where T : class => "class";
+    public static string New<T>(this T t, int x = 0) => "any";
+}
+class Program
+{
+    static string OfA<F>(Func<F, int> f) where F : IA<F> => f.M(1);
+    static string OfB<F>(Func<F, int> f) where F : IB<F> => f.M(1);
+    static string OfStruct<T>(T t) where T : struct => t.Kind() + " " + t.New();
+    static string OfBase<T>(T t) where T : Base => t.Kind() + " " + t.New();
+    static string OfUnmanaged<T>(T t) where T : unmanaged => t.Kind() + " " + t.New();
+    static string OfNew<T>(T t) where T : new() => t.New();
+    static string OfEnum<T>(T t) where T : struct, Enum => t.Kind();
+
+    static void Main()
+    {
+        Console.WriteLine($"{OfA<A>(null)} {OfB<B>(null)} {OfStruct(1)} {OfBase(new Base())} {OfUnmanaged(1)} {OfNew(1)}");
+        Console.WriteLine($"{OfEnum(DayOfWeek.Friday)} {new Derived().Over(1)}");
+    }
+}
+"#,
+        "A B struct new class any struct new new\n\
+         struct struct\n",
+    );
+}
