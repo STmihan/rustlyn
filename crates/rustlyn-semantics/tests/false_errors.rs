@@ -1001,3 +1001,26 @@ fn a_deconstructed_conditional_gives_its_variables_its_own_types() {
     clean(&source("string"));
     assert_eq!(errors(&source("int")), ["CS0029", "CS0029"]);
 }
+
+// MARK: - a query over a type that is no sequence
+
+#[test]
+fn a_query_over_no_sequence_ranges_over_what_its_methods_hand_on() {
+    clean(
+        "using System;
+         interface K<in F, A> { }
+         class Guard<E> { }
+         class Unit { }
+         static class E {
+             public static K<F, B> Select<F, A, B>(this K<F, A> m, Func<A, B> f) => null;
+             public static K<F, C> SelectMany<F, A, B, C>(this K<F, A> m, Func<A, K<F, B>> f, Func<A, B, C> p) => null;
+             public static K<F, C> SelectMany<E, F, A, C>(this K<F, A> m, Func<A, Guard<E>> f, Func<A, Unit, C> p) => null;
+         }
+         class C {
+             K<F, B> M1<F, A, B>(K<F, A> m, Func<A, K<F, B>> f) => from a in m from b in f(a) select b;
+             K<F, (A, B)> M2<F, A, B>(K<F, A> m, Func<A, K<F, B>> f) =>
+                 from a in m from b in f(a) let c = (a, b) from _ in m select c;
+             K<F, Unit> M3<F, A>(K<F, A> m, Guard<A> g) => from a in m from b in g select b;
+         }",
+    );
+}
