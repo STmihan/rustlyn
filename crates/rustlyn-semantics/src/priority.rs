@@ -26,14 +26,22 @@ pub(crate) fn priority(compilation: &Compilation, member: SymbolId) -> i32 {
 /// says `OverloadResolutionPriority` is neither parsed nor walked: the text
 /// is asked before the tree, as in `obsolete`.
 fn declared_priorities(compilation: &Compilation) -> HashMap<SymbolId, i32> {
-    let mut found = HashMap::new();
-    for tree in compilation.corlib_trees..compilation.trees().len() {
-        if !crate::obsolete::says(compilation, tree, "OverloadResolutionPriority") {
-            continue;
-        }
-        let Some(syntax) = compilation.trees().get(tree) else {
-            continue;
+    const EPHEMERAL_THRESHOLD: usize = 64;
+    let total = compilation.trees().len();
+    let use_ephemeral = total > EPHEMERAL_THRESHOLD;
+    let matching: Vec<usize> = (compilation.corlib_trees..total)
+        .filter(|&tree| crate::obsolete::says(compilation, tree, "OverloadResolutionPriority"))
+        .collect();
+    let per_tree = crate::parallel::map(&matching, |&tree| {
+        let syntax = if use_ephemeral {
+            compilation.trees().get_ephemeral(tree)
+        } else {
+            compilation.trees().get(tree)
         };
+        let Some(syntax) = syntax else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
         for list in syntax
             .root()
             .descendants()
@@ -46,9 +54,14 @@ fn declared_priorities(compilation: &Compilation) -> HashMap<SymbolId, i32> {
                 continue;
             };
             if let Some(symbol) = compilation.declared_symbol(tree, declaration.span()) {
-                found.insert(symbol, priority);
+                entries.push((symbol, priority));
             }
         }
+        entries
+    });
+    let mut found = HashMap::new();
+    for (symbol, priority) in per_tree.into_iter().flatten() {
+        found.insert(symbol, priority);
     }
     found
 }

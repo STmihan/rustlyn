@@ -23,9 +23,9 @@ use rustlyn_text::SourceText;
 /// `code_lens`, `obsolete`) free of global lock contention.
 const CACHE_SHARDS: usize = 16;
 
-/// Maximum lazy syntax trees retained per shard (`16 × 16 = 256` trees total,
-/// ~15–25 MiB cap even after scanning tens of thousands of files).
-const TREES_PER_SHARD: usize = 16;
+/// Maximum lazy syntax trees retained per shard (`16 × 32 = 512` trees total,
+/// balancing hot working-set hit rate with a bounded memory ceiling).
+const TREES_PER_SHARD: usize = 32;
 
 /// One file: its pinned tree (for small/edited compilations), or what it takes
 /// to parse it on demand.

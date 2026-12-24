@@ -1190,12 +1190,22 @@ impl Semantic {
                 .map(|span| (path.to_path_buf(), span))
                 .collect();
         }
-        let candidates: Vec<usize> = self
-            .paths
-            .keys()
-            .copied()
-            .filter(|&other| other != tree || view.speculation.is_none())
-            .collect();
+        let scoped = match &target {
+            Resolved::Symbol(symbol) => self.private_scope_trees(*symbol),
+            Resolved::Local { .. } => None,
+        };
+        let candidates: Vec<usize> = match scoped {
+            Some(trees) => trees
+                .into_iter()
+                .filter(|&other| other != tree || view.speculation.is_none())
+                .collect(),
+            None => self
+                .paths
+                .keys()
+                .copied()
+                .filter(|&other| other != tree || view.speculation.is_none())
+                .collect(),
+        };
         let found = parallel(candidates.len(), |index| {
             let tree = candidates[index];
             // The text, not the tree: most files do not have the word at
@@ -1243,6 +1253,45 @@ impl Semantic {
             return symbols.get(container).name.clone();
         }
         references::short_name(&found.name).to_string()
+    }
+
+    /// For a `private` member (or `private` nested type) that does not
+    /// implement an interface or override anything, returns the trees of its
+    /// declaring type — the only files in C# where it can legally be named.
+    pub(super) fn private_scope_trees(&self, symbol: SymbolId) -> Option<Vec<usize>> {
+        let symbols = self.compilation.symbols();
+        let info = symbols.get(symbol);
+        if info.accessibility != rustlyn_semantics::Accessibility::Private {
+            return None;
+        }
+        if matches!(
+            info.kind,
+            SymbolKind::Namespace
+                | SymbolKind::TypeParameter
+                | SymbolKind::Local
+                | SymbolKind::Parameter
+        ) {
+            return None;
+        }
+        // Explicit interface implementations (`IFoo.Bar`) are recorded as
+        // `Private` but are reachable through the interface from anywhere.
+        if info.name.contains('.') {
+            return None;
+        }
+        let container = info.container?;
+        let owner = symbols.get(container);
+        if owner.kind != SymbolKind::NamedType || owner.locations.is_empty() {
+            return None;
+        }
+        let mut trees: Vec<usize> = owner
+            .locations
+            .iter()
+            .map(|location| location.tree)
+            .filter(|tree| self.paths.contains_key(tree))
+            .collect();
+        trees.sort_unstable();
+        trees.dedup();
+        (!trees.is_empty()).then_some(trees)
     }
 
     // MARK: - completion

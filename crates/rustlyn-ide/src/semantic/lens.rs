@@ -62,8 +62,11 @@ impl Semantic {
 
         let declarations = declarations(&view);
         let mut slots: HashMap<SymbolId, usize> = HashMap::new();
-        let mut names: HashSet<String> = HashSet::new();
-        let mut creations = false;
+        let mut project_names: HashSet<String> = HashSet::new();
+        let mut scoped_names: HashMap<usize, HashSet<String>> = HashMap::new();
+        let mut all_names: HashSet<String> = HashSet::new();
+        let mut project_creations = false;
+        let mut scoped_creations: HashSet<usize> = HashSet::new();
         // Indexers and operators are used without their names: they are
         // counted from the bound code, in the files that name their type.
         let mut unnamed: HashSet<SymbolId> = HashSet::new();
@@ -78,8 +81,23 @@ impl Semantic {
                 }
                 continue;
             }
-            names.insert(self.search_name(*symbol));
-            creations |= self.is_made_by_new(&Resolved::Symbol(*symbol));
+            let search = self.search_name(*symbol);
+            let made_by_new = self.is_made_by_new(&Resolved::Symbol(*symbol));
+            all_names.insert(search.clone());
+            if let Some(trees) = self.private_scope_trees(*symbol) {
+                for scoped_tree in trees {
+                    scoped_names
+                        .entry(scoped_tree)
+                        .or_default()
+                        .insert(search.clone());
+                    if made_by_new {
+                        scoped_creations.insert(scoped_tree);
+                    }
+                }
+            } else {
+                project_names.insert(search);
+                project_creations |= made_by_new;
+            }
         }
         if declarations.is_empty() {
             return Some(Vec::new());
@@ -109,12 +127,20 @@ impl Semantic {
         }
 
         let edited = view.speculation.is_some();
-        let candidates: Vec<usize> = self
-            .paths
-            .keys()
-            .copied()
-            .filter(|&other| other != tree || !edited)
-            .collect();
+        let all_creations = project_creations || !scoped_creations.is_empty();
+        let candidates: Vec<usize> = if project_names.is_empty() && unnamed.is_empty() {
+            scoped_names
+                .keys()
+                .copied()
+                .filter(|&other| other != tree || !edited)
+                .collect()
+        } else {
+            self.paths
+                .keys()
+                .copied()
+                .filter(|&other| other != tree || !edited)
+                .collect()
+        };
         let per_file = parallel(candidates.len(), |index| {
             if stop() {
                 return Vec::new();
@@ -123,7 +149,16 @@ impl Semantic {
             let Some(text) = self.compilation.trees().source(tree).map(|s| s.text()) else {
                 return Vec::new();
             };
-            let named = names.iter().any(|name| mentions(text, name, creations));
+            let local = scoped_names.get(&tree);
+            let file_creations = project_creations || scoped_creations.contains(&tree);
+            let named = project_names
+                .iter()
+                .any(|name| mentions(text, name, file_creations))
+                || local.is_some_and(|extra| {
+                    extra
+                        .iter()
+                        .any(|name| mentions(text, name, file_creations))
+                });
             let bound =
                 !unnamed.is_empty() && owners.iter().any(|owner| text.contains(owner.as_str()));
             if !named && !bound {
@@ -133,7 +168,14 @@ impl Semantic {
                 return Vec::new();
             };
             let mut found = if named {
-                self.hits(&mut view, &names, creations, &slots, &family)
+                match local {
+                    Some(extra) => {
+                        let mut combined = project_names.clone();
+                        combined.extend(extra.iter().cloned());
+                        self.hits(&mut view, &combined, file_creations, &slots, &family)
+                    }
+                    None => self.hits(&mut view, &project_names, file_creations, &slots, &family),
+                }
             } else {
                 Vec::new()
             };
@@ -144,7 +186,7 @@ impl Semantic {
         });
         let mut counts = vec![0usize; slots.len()];
         let here = if edited {
-            let mut found = self.hits(&mut view, &names, creations, &slots, &family);
+            let mut found = self.hits(&mut view, &all_names, all_creations, &slots, &family);
             if !unnamed.is_empty() {
                 found.extend(unnamed_hits(&mut view, &unnamed, &family));
             }

@@ -513,23 +513,36 @@ impl Classifier<'_, '_> {
             return known;
         }
         let compilation = self.view.compilation();
-        let obsolete = compilation
-            .symbols()
-            .get(symbol)
-            .locations
-            .iter()
-            .any(|location| {
-                let Some(tree) = compilation.trees().get(location.tree) else {
-                    return false;
-                };
-                let Some(token) = tree.root().find_token(location.span.start()) else {
-                    return false;
-                };
-                let declaration = std::iter::once(token.parent().clone())
-                    .chain(token.parent().ancestors())
-                    .find(|node| is_attributable(node.kind()));
-                declaration.is_some_and(|declaration| has_obsolete_attribute(&declaration))
-            });
+        let info = compilation.symbols().get(symbol);
+        // Namespaces and type parameters cannot carry `[Obsolete]`, and a
+        // namespace's `locations` lists every file declaring into it (tens of
+        // thousands of files on a large project).
+        if matches!(
+            info.kind,
+            SymbolKind::Namespace | SymbolKind::TypeParameter | SymbolKind::Local
+        ) {
+            self.obsolete.insert(symbol, false);
+            return false;
+        }
+        let obsolete = info.locations.iter().any(|location| {
+            if !compilation
+                .trees()
+                .source(location.tree)
+                .is_some_and(|source| source.text().contains("Obsolete"))
+            {
+                return false;
+            }
+            let Some(tree) = compilation.trees().get(location.tree) else {
+                return false;
+            };
+            let Some(token) = tree.root().find_token(location.span.start()) else {
+                return false;
+            };
+            let declaration = std::iter::once(token.parent().clone())
+                .chain(token.parent().ancestors())
+                .find(|node| is_attributable(node.kind()));
+            declaration.is_some_and(|declaration| has_obsolete_attribute(&declaration))
+        });
         self.obsolete.insert(symbol, obsolete);
         obsolete
     }
@@ -849,5 +862,29 @@ mod tests {
         );
         // Generous for a shared machine; the figure it prints is the point.
         assert!(cold.as_millis() < 500, "{cold:?}");
+    }
+
+    #[test]
+    fn classifying_a_namespace_does_not_parse_other_files_in_it() {
+        let a = "namespace Shared.Sub { class A { } }\n";
+        let b = "namespace Shared.Sub { class B { } }\n";
+        let built = compile(&[("A.cs", a), ("B.cs", b)], false).expect("compiled");
+        let reloaded = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let b_tree = reloaded.tree_index(Path::new("/p/B.cs")).expect("B.cs");
+        assert!(!reloaded.compilation().trees().is_parsed(b_tree));
+
+        let found = reloaded
+            .semantic_tokens(Path::new("/p/A.cs"), TextSpan::new(0, a.len() as u32), None)
+            .expect("classified");
+        assert!(
+            found
+                .iter()
+                .any(|token| token.class == SemanticClass::NamespaceName),
+            "{found:?}"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(b_tree),
+            "classifying A.cs must not parse other files in the same namespace"
+        );
     }
 }

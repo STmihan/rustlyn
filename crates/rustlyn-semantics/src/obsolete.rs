@@ -423,16 +423,26 @@ fn obsolete(compilation: &Compilation, symbol: SymbolId) -> Option<Obsolete> {
 /// The text is asked before the tree: a compilation read back from disk
 /// parses a tree the first time it is asked for, and asking for every tree
 /// here parsed the whole project to find the handful of files that say
-/// `Obsolete` — seconds on a large one, and every tree kept after.
+/// `Obsolete` — seconds on a large one, and every tree kept after. On large
+/// projects, matching files are parsed in parallel via ephemeral trees so they
+/// do not flood the bounded `Trees` cache with hundreds of cold files.
 fn declared_obsolete(compilation: &Compilation) -> HashMap<SymbolId, Obsolete> {
-    let mut found = HashMap::new();
-    for tree in compilation.corlib_trees..compilation.trees().len() {
-        if !says(compilation, tree, "Obsolete") {
-            continue;
-        }
-        let Some(syntax) = compilation.trees().get(tree) else {
-            continue;
+    const EPHEMERAL_THRESHOLD: usize = 64;
+    let total = compilation.trees().len();
+    let use_ephemeral = total > EPHEMERAL_THRESHOLD;
+    let matching: Vec<usize> = (compilation.corlib_trees..total)
+        .filter(|&tree| says(compilation, tree, "Obsolete"))
+        .collect();
+    let per_tree = crate::parallel::map(&matching, |&tree| {
+        let syntax = if use_ephemeral {
+            compilation.trees().get_ephemeral(tree)
+        } else {
+            compilation.trees().get(tree)
         };
+        let Some(syntax) = syntax else {
+            return Vec::new();
+        };
+        let mut entries = Vec::new();
         for list in syntax
             .root()
             .descendants()
@@ -455,10 +465,15 @@ fn declared_obsolete(compilation: &Compilation) -> HashMap<SymbolId, Obsolete> {
             };
             for node in declared {
                 if let Some(symbol) = compilation.declared_symbol(tree, node.span()) {
-                    found.insert(symbol, obsolete.clone());
+                    entries.push((symbol, obsolete.clone()));
                 }
             }
         }
+        entries
+    });
+    let mut found = HashMap::new();
+    for (symbol, obsolete) in per_tree.into_iter().flatten() {
+        found.insert(symbol, obsolete);
     }
     found
 }

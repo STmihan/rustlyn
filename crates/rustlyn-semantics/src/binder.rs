@@ -1873,6 +1873,12 @@ impl<'a> Binder<'a> {
             .compilation
             .declaration_nodes(symbol)
             .iter()
+            .filter(|(tree, _)| {
+                self.compilation
+                    .trees()
+                    .source(*tree)
+                    .is_some_and(|source| source.text().contains("InlineArray"))
+            })
             .filter_map(|(tree, span)| self.compilation.trees().get(*tree)?.root().find_node(*span))
             .find_map(|node| inline_array_length(&node))?;
         let mut sink = Diagnostics::new();
@@ -1892,6 +1898,15 @@ impl<'a> Binder<'a> {
     pub fn conditional_symbols(&self, method: SymbolId) -> Option<Vec<String>> {
         if let Some(found) = self.compilation.metadata_conditions(method) {
             return Some(found.to_vec());
+        }
+        let &(tree, _) = self.compilation.declaration_nodes(method).first()?;
+        if !self
+            .compilation
+            .trees()
+            .source(tree)
+            .is_some_and(|source| source.text().contains("Conditional"))
+        {
+            return None;
         }
         let node = self.compilation.declaration_node(method)?;
         let mut found = Vec::new();
@@ -1934,6 +1949,14 @@ impl<'a> Binder<'a> {
         let Some(&(tree, span)) = self.compilation.declaration_nodes(indexer).first() else {
             return "Item".to_string();
         };
+        if !self
+            .compilation
+            .trees()
+            .source(tree)
+            .is_some_and(|source| source.text().contains("IndexerName"))
+        {
+            return "Item".to_string();
+        }
         let Some(node) = self
             .compilation
             .trees()
@@ -1995,6 +2018,12 @@ impl<'a> Binder<'a> {
         self.compilation
             .declaration_nodes(ty)
             .iter()
+            .filter(|(tree, _)| {
+                self.compilation
+                    .trees()
+                    .source(*tree)
+                    .is_some_and(|source| source.text().contains("ComImport"))
+            })
             .filter_map(|(tree, span)| {
                 self.compilation
                     .trees()
@@ -2035,6 +2064,14 @@ impl<'a> Binder<'a> {
             }
             let mut found = None;
             for (tree, span) in self.compilation.declaration_nodes(interface).to_vec() {
+                if !self
+                    .compilation
+                    .trees()
+                    .source(tree)
+                    .is_some_and(|source| source.text().contains("CoClass"))
+                {
+                    continue;
+                }
                 let Some(node) = self
                     .compilation
                     .trees()
@@ -2168,6 +2205,12 @@ impl<'a> Binder<'a> {
         self.compilation
             .declaration_nodes(task)
             .iter()
+            .filter(|(tree, _)| {
+                self.compilation
+                    .trees()
+                    .source(*tree)
+                    .is_some_and(|source| source.text().contains("AsyncMethodBuilder"))
+            })
             .find_map(|&(tree, span)| {
                 let node = self.compilation.trees().get(tree)?.root().find_node(span)?;
                 let written = crate::declare::parameter_attribute(&node, "AsyncMethodBuilder")?

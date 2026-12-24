@@ -2798,6 +2798,13 @@ impl BodyBinder<'_> {
     fn written_com_default(&mut self, parameter: SymbolId) -> Option<ComDefault> {
         let compilation = self.binder.compilation();
         let &(tree, at) = compilation.declaration_nodes(parameter).first()?;
+        let text = compilation.trees().source(tree)?.text();
+        if !text.contains("MarshalAs")
+            && !text.contains("IUnknownConstant")
+            && !text.contains("IDispatchConstant")
+        {
+            return None;
+        }
         let node = compilation.trees().get(tree)?.root().find_node(at)?;
         if let Some(attribute) = crate::declare::parameter_attribute(&node, "MarshalAs")
             && let Some(bound) = self.binder.bind_attribute(tree, &node, &attribute)

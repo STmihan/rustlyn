@@ -109,12 +109,22 @@ impl Semantic {
             found.extend(view.references_to(&names, creations, &targets, path, &here));
         }
         if !local {
-            let candidates: Vec<usize> = self
-                .paths
-                .keys()
-                .copied()
-                .filter(|&other| other != tree || view.speculation.is_none())
-                .collect();
+            let scoped = match targets.as_slice() {
+                [Resolved::Symbol(symbol)] => self.private_scope_trees(*symbol),
+                _ => None,
+            };
+            let candidates: Vec<usize> = match scoped {
+                Some(trees) => trees
+                    .into_iter()
+                    .filter(|&other| other != tree || view.speculation.is_none())
+                    .collect(),
+                None => self
+                    .paths
+                    .keys()
+                    .copied()
+                    .filter(|&other| other != tree || view.speculation.is_none())
+                    .collect(),
+            };
             let per_file = parallel(candidates.len(), |index| {
                 let tree = candidates[index];
                 let Some(text) = self.compilation.trees().source(tree).map(|s| s.text()) else {
@@ -1398,5 +1408,39 @@ mod tests {
             .map(|found| found.message)
             .collect();
         assert!(unread.is_empty(), "{unread:?}");
+    }
+
+    #[test]
+    fn a_private_member_of_a_partial_type_is_found_across_parts_without_parsing_other_files() {
+        let part1 = "partial class Worker { private void OnUpdate() { } }\n";
+        let part2 = "partial class Worker { public void Run() { OnUpdate(); } }\n";
+        let other = "class Unrelated { public void OnUpdate() { } void Call() { OnUpdate(); } }\n";
+        let built = compile(
+            &[
+                ("Part1.cs", part1),
+                ("Part2.cs", part2),
+                ("Other.cs", other),
+            ],
+            false,
+        )
+        .expect("compiled");
+        let reloaded = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let other_tree = reloaded
+            .tree_index(Path::new("/p/Other.cs"))
+            .expect("Other.cs");
+        assert!(!reloaded.compilation().trees().is_parsed(other_tree));
+
+        let (_, found) = reloaded
+            .references_detailed(Path::new("/p/Part1.cs"), at(part1, "OnUpdate", 0), None)
+            .expect("references");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.iter().any(|r| r.path == Path::new("/p/Part2.cs")),
+            "private member usage in another partial file must be found: {found:?}"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(other_tree),
+            "unrelated files mentioning the same name must not be parsed for a private member"
+        );
     }
 }
