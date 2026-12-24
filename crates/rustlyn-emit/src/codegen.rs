@@ -108,6 +108,10 @@ pub(crate) enum Place {
         /// The receiver's type where the property is an extension block's
         /// (C# 14): what a generic block's accessors are instantiated for.
         extension_receiver: Option<Type>,
+        /// Set where a constructor writes a property with no setter whose
+        /// getter is written over `field`: it is read through the getter and
+        /// written to the field.
+        stored: Option<Token>,
     },
 }
 
@@ -10163,12 +10167,14 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 // constructor: there is no setter to call, and there was never
                 // meant to be one. The store goes to the field the property
                 // reads, which is what the language means by it.
+                let written = self.overridden_here(*property, receiver.as_deref());
                 if let Some(token) = self.backing_field_to_write(
-                    *property,
+                    written,
                     receiver.as_ref().map(|receiver| &receiver.ty),
-                )? {
+                )? && self.emitter.fields.contains_key(&written)
+                {
                     let owner =
-                        self.owner_reached(*property, receiver.as_deref().map(|value| &value.ty));
+                        self.owner_reached(written, receiver.as_deref().map(|value| &value.ty));
                     let receiver = receiver.as_deref().filter(|value| !is_type_name(value));
                     return self.field_place(token, receiver, owner);
                 }
@@ -10191,6 +10197,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 };
                 let receiver_type = if extension { None } else { receiver_type };
                 let through = self.written_through(*property, &target.ty)?;
+                let stored = self.backing_field_to_write(written, receiver_type.as_ref())?;
                 Ok(Place::Property {
                     receiver,
                     arguments: Vec::new(),
@@ -10200,6 +10207,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     through,
                     direct,
                     extension_receiver,
+                    stored,
                 })
             }
             BoundExpressionKind::IndexerAccess {
@@ -10268,6 +10276,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     through,
                     direct: matches!(receiver.kind, BoundExpressionKind::Base),
                     extension_receiver: extension.then(|| receiver.ty.clone()),
+                    stored: None,
                 })
             }
             // `t[Swap(ref t)..] = 42` through a `Slice` returning a
@@ -10365,6 +10374,40 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         }
     }
 
+    /// The property a store to `this.P` is to: the override the type being
+    /// emitted declares of a `P` with no setter, where it has one. A read
+    /// finds the override by dispatch, but a constructor writes its field.
+    fn overridden_here(&self, property: SymbolId, receiver: Option<&BoundExpression>) -> SymbolId {
+        let symbols = self.emitter.compilation.symbols();
+        let settable = |property: SymbolId| {
+            symbols
+                .get(property)
+                .as_property()
+                .is_none_or(|detail| detail.has_set || detail.has_init)
+        };
+        if settable(property)
+            || !receiver.is_some_and(|value| matches!(value.kind, BoundExpressionKind::This))
+        {
+            return property;
+        }
+        self.self_type
+            .symbol()
+            .and_then(|own| {
+                symbols
+                    .lookup(own, &symbols.get(property).name)
+                    .iter()
+                    .copied()
+                    .find(|candidate| {
+                        symbols
+                            .get(*candidate)
+                            .modifiers
+                            .contains(Modifiers::OVERRIDE)
+                            && !settable(*candidate)
+                    })
+            })
+            .unwrap_or(property)
+    }
+
     /// The backing field of a property that has no setter, which is where a
     /// store to it has to go.
     ///
@@ -10388,6 +10431,12 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         if detail.has_set || detail.has_init {
             return Ok(None);
         }
+        // `{ get => field; }` keeps its value in the field the binder
+        // declared for `field`.
+        let property = match detail.backing_field {
+            Some(field) if !self.emitter.fields.contains_key(&property) => field,
+            _ => property,
+        };
         if !self.emitter.fields.contains_key(&property) {
             return Ok(None);
         }
@@ -10897,10 +10946,19 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 through,
                 direct,
                 extension_receiver,
+                stored,
                 ..
             } => {
                 if let Some(kind) = through {
                     self.stream.emit(Instruction::StoreIndirect(*kind));
+                    return Ok(());
+                }
+                if let Some(field) = stored {
+                    self.stream.emit(if receiver.is_some() {
+                        Instruction::StoreField(*field)
+                    } else {
+                        Instruction::StoreStaticField(*field)
+                    });
                     return Ok(());
                 }
                 if receiver.is_none()

@@ -31763,3 +31763,48 @@ class Program
          in In { Item = 6 }\n",
     );
 }
+
+/// `Count = n` in a constructor stores into the backing field of the
+/// override the type declares, not into the property it overrides. The
+/// output is `csc`'s.
+#[test]
+fn a_constructor_writes_the_field_of_a_get_only_override() {
+    check(
+        "OverriddenGetOnly",
+        r#"
+using System;
+
+abstract class Items<T>
+{
+    public abstract long Count { get; }
+    public virtual string Name { get; } = "base";
+    public class Lazy : Items<T>
+    {
+        public Lazy(long n) { Count = n; this.Name = "lazy"; Count += 0; }
+        public override long Count { get { if (field < 0) field = 7; return field; } }
+        public override string Name { get; }
+        public string BaseName => base.Name;
+    }
+    public class Plain : Items<T> { public Plain() { Count = 3; } public override long Count { get; } }
+}
+struct Lazily
+{
+    public int Once { get => field * 2; }
+    public static string Shared { get => field + "!"; }
+    static Lazily() { Shared = "shared"; }
+    public Lazily(int n) { Once = n; Once++; }
+}
+class Program
+{
+    static void Main()
+    {
+        var lazy = new Items<int>.Lazy(-1);
+        Console.WriteLine($"{lazy.Count} {lazy.Name} {lazy.BaseName} {new Items<int>.Lazy(2).Count} {new Items<string>.Plain().Count} {new Items<string>.Plain().Name}");
+        Console.WriteLine($"{new Lazily(4).Once} {Lazily.Shared}");
+    }
+}
+"#,
+        "7 lazy base 2 3 base\n\
+         18 shared!\n",
+    );
+}
