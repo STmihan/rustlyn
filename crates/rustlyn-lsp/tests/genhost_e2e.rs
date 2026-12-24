@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustlyn_lsp::genhost::{
@@ -130,10 +130,41 @@ public sealed class AutoTagGenerator : IIncrementalGenerator
         .join("TestGen.dll")
 }
 
-fn find_genhost() -> GenHostLaunch {
-    discover_genhost_binary(None).expect(
-        "rustlyn-genhost must be built under tools/genhost/bin/Release/net8.0 before running genhost_e2e tests",
-    )
+fn ensure_genhost_built() -> GenHostLaunch {
+    static BUILT: OnceLock<GenHostLaunch> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            if let Some(found) = discover_genhost_binary(None) {
+                return found;
+            }
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .and_then(Path::parent)
+                .expect("crates/rustlyn-lsp has workspace root grandparent");
+            let csproj = repo_root
+                .join("tools")
+                .join("genhost")
+                .join("rustlyn-genhost.csproj");
+            let output = Command::new("dotnet")
+                .args([
+                    "build",
+                    &csproj.to_string_lossy(),
+                    "-c",
+                    "Release",
+                    "--nologo",
+                ])
+                .output()
+                .expect("run dotnet build for tools/genhost");
+            assert!(
+                output.status.success(),
+                "failed to build rustlyn-genhost:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            discover_genhost_binary(None)
+                .expect("rustlyn-genhost must be discoverable after dotnet build -c Release")
+        })
+        .clone()
 }
 
 #[test]
@@ -152,7 +183,7 @@ fn genhost_load_update_content_diff_non_locking_and_unload() {
     );
     let out_dir = dir.0.join("out");
 
-    let launch = find_genhost();
+    let launch = ensure_genhost_built();
     let mut client = GenHostClient::spawn(&launch).expect("spawn rustlyn-genhost");
 
     let spec = AssemblySpec {
@@ -322,6 +353,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
     );
 
     let temp_generated = dir.0.join("Temp").join("GeneratedCode");
+    let _ = ensure_genhost_built();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_cb = hits.clone();
     let mut handle = GenHostHandle::start(

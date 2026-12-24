@@ -802,7 +802,11 @@ mod tests {
     fn virtual_schemes_round_trip_and_reject_file_conversion() {
         let temp = std::env::temp_dir().join("rustlyn-lsp-uri-test");
         let vdocs = VirtualDocs::new(true, &temp);
-        let dll = Path::new(r"C:\Unity\UnityEngine.CoreModule.dll");
+        let dll = if cfg!(windows) {
+            Path::new(r"C:\Unity\UnityEngine.CoreModule.dll")
+        } else {
+            Path::new("/unity/UnityEngine.CoreModule.dll")
+        };
         let uri = vdocs.uri_for_decompiled(dll, || None);
         assert_eq!(
             uri.as_str(),
@@ -829,7 +833,11 @@ mod tests {
             )))
         );
 
-        let root = Path::new(r"C:\clm\clm-client");
+        let root = if cfg!(windows) {
+            Path::new(r"C:\clm\clm-client")
+        } else {
+            Path::new("/clm/clm-client")
+        };
         let gen_path = root.join("obj/rustlyn-generated/Assembly-CSharp/Morpeh/Foo.g.cs");
         let gen_uri = vdocs.uri_for_generated(root, &gen_path, || None);
         assert_eq!(
