@@ -932,27 +932,29 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 }
             }
             MethodSource::StaticConstructor => this.emit_static_initializers(plan)?,
-            // `this` and every argument, as they came, to the member that
-            // answers for this one.
+            // `this`, where there is one, and every argument, as they came, to
+            // the member that answers for this one.
             MethodSource::Forwarding {
                 target,
                 implementation,
+                setter,
                 ..
             } => {
                 let target = match implementation {
                     Some(implementation) => {
                         let own = this.emitter.own_construction(plan.symbol);
-                        this.method_token_on(*implementation, own.as_ref())?
+                        this.forwarded_token(*implementation, own.as_ref(), *setter)?
                     }
                     None => *target,
                 };
-                let arguments = method.parameters.len();
-                for position in 0..=arguments {
+                let target = this.forwarded_instantiation(target, method)?;
+                let arguments = method.parameters.len() + usize::from(method.instance);
+                for position in 0..arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
                 }
                 let pushes = usize::from(!matches!(method.return_type, Type::Void));
                 this.stream
-                    .call_effect(Instruction::Call(target), arguments + 1, pushes);
+                    .call_effect(Instruction::Call(target), arguments, pushes);
             }
             // The same, to a base class's member: through its slot where it
             // has one, so that what overrides it further down answers.
@@ -980,6 +982,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 });
                 let target = match setter {
                     None => this.method_token_on(*implementation, through.as_ref())?,
+                    Some(setter) if through.is_some() => {
+                        this.forwarded_token(*implementation, through.as_ref(), *setter)?
+                    }
                     Some(setter) => {
                         let planned = if *setter {
                             &this.emitter.setters
@@ -1010,8 +1015,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     && (modifiers.contains(Modifiers::VIRTUAL)
                         || modifiers.contains(Modifiers::ABSTRACT)
                         || modifiers.contains(Modifiers::OVERRIDE));
-                let arguments = method.parameters.len();
-                for position in 0..=arguments {
+                let target = this.forwarded_instantiation(target, method)?;
+                let arguments = method.parameters.len() + usize::from(method.instance);
+                for position in 0..arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
                 }
                 let pushes = usize::from(!matches!(method.return_type, Type::Void));
@@ -1020,7 +1026,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 } else {
                     Instruction::Call(target)
                 };
-                this.stream.call_effect(call, arguments + 1, pushes);
+                this.stream.call_effect(call, arguments, pushes);
             }
             // A written class constructor runs the field initializers first:
             // C# says they happen before its body, and there is only one
@@ -6484,7 +6490,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             Some(S::Single) => Instruction::LoadElementR4,
             Some(S::Double) => Instruction::LoadElementR8,
             Some(S::String | S::Object) => Instruction::LoadElementRef,
-            _ if !matches!(element, Type::TypeParameter(_))
+            // A pointer is no value type to the language, and no object to
+            // the runtime either.
+            _ if !matches!(element, Type::TypeParameter(_) | Type::Pointer(_))
                 && element.is_reference_type(symbols) =>
             {
                 Instruction::LoadElementRef
@@ -12378,6 +12386,41 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             self.emitter.check_not_static_generic(method)?;
         }
         self.method_token(method)
+    }
+
+    /// The method, or the accessor of the property, a forwarding method calls
+    /// through a construction of the type that declares it.
+    fn forwarded_token(
+        &mut self,
+        implementation: SymbolId,
+        through: Option<&Type>,
+        setter: bool,
+    ) -> Result<Token, EmitError> {
+        let symbols = self.emitter.compilation.symbols();
+        if symbols.get(implementation).kind == SymbolKind::Property {
+            self.emitter
+                .property_accessor(implementation, through, setter)
+        } else {
+            self.method_token_on(implementation, through)
+        }
+    }
+
+    /// What a forwarding method calls: the method given, with the forwarder's
+    /// own type parameters for its type arguments where it is generic.
+    fn forwarded_instantiation(
+        &mut self,
+        target: Token,
+        forwarder: &MethodPlan,
+    ) -> Result<Token, EmitError> {
+        if forwarder.type_parameters.is_empty() {
+            return Ok(target);
+        }
+        let arguments: Vec<Type> = forwarder
+            .type_parameters
+            .iter()
+            .map(|parameter| Type::TypeParameter(*parameter))
+            .collect();
+        self.emitter.method_instantiation(target, &arguments)
     }
 
     /// The parameterless constructor of a type the language names by its

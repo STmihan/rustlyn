@@ -16904,6 +16904,306 @@ static class Program
 }
 
 #[test]
+fn a_generic_method_forwards_an_in_parameter_to_its_interface() {
+    // The forwarder of a generic method is as generic as it, constraints and
+    // all: on a generic struct, called constrained and boxed, and on a plain
+    // one with two overloads and a `ref readonly` return.
+    check(
+        "GenericMethodInForwarder",
+        r#"
+using System;
+public interface IEq<T> { bool Eq(T a, T b); }
+public struct IntEq : IEq<int> { public bool Eq(int a, int b) => a == b; }
+public interface IList2<T>
+{
+    int Add(in T item);
+    int Find<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>;
+}
+public struct L<T, TStack> : IList2<T> where TStack : struct
+{
+    T last; int count;
+    public int Add(in T item) { last = item; return count++; }
+    public int Find<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => eq.Eq(item, last) ? 7 : -1;
+}
+public interface IHandler { void Hit(int x); }
+public struct Handler : IHandler { public int Total; public void Hit(int x) { Total += x; } }
+public interface IShape
+{
+    void Ray<T>(in int pose, in long ray, ref float t, ref T handler) where T : struct, IHandler;
+    void Ray<T>(in int pose, ref string rays, ref T handler) where T : struct, IHandler;
+    ref readonly int At<T>(in T index);
+}
+public struct Shape : IShape
+{
+    static int held = 3;
+    public void Ray<T>(in int pose, in long ray, ref float t, ref T handler) where T : struct, IHandler { handler.Hit(pose + (int)ray); t = 2; }
+    public void Ray<T>(in int pose, ref string rays, ref T handler) where T : struct, IHandler { handler.Hit(pose * 100); rays = "z"; }
+    public ref readonly int At<T>(in T index) => ref held;
+}
+static class Program
+{
+    static int Find<TList>(ref TList list) where TList : IList2<int> { list.Add(5); return list.Find<IntEq>(5) * 10 + list.Find<IntEq>(6); }
+    static void Main()
+    {
+        var list = new L<int, long>();
+        Console.WriteLine(Find(ref list));
+        IList2<int> boxed = list;
+        Console.WriteLine(boxed.Find<IntEq>(5));
+        IShape shape = new Shape();
+        var handler = new Handler(); float t = 0; string rays = "a";
+        shape.Ray(1, 2, ref t, ref handler);
+        shape.Ray(4, ref rays, ref handler);
+        Console.WriteLine(handler.Total + " " + t + " " + rays + " " + shape.At("x"));
+    }
+}
+"#,
+        "69\n7\n403 2 z 3\n",
+    );
+}
+
+#[test]
+fn an_in_parameter_is_forwarded_by_the_overload_that_answers_the_interface() {
+    // Which overload answers `I<int>.M(in T)` is known only once the
+    // construction says what `T` is; an overload that answers nothing leaves
+    // a default implementation alone; and an explicit implementation speaks
+    // for its own interface, not for another's member of the same name.
+    check(
+        "InForwarderOverloads",
+        r#"
+using System;
+public interface I<T> { void M(in T x); void G<U>(in T x, U u); }
+public class C : I<int>
+{
+    public void M(in string x) => Console.WriteLine("M string");
+    public void M(int x) => Console.WriteLine("M by value");
+    public void M(in int x) => Console.WriteLine("M int");
+    public void G<U>(in string x, U u) => Console.WriteLine("G string");
+    public void G<U>(in int x, U u) => Console.WriteLine("G int");
+}
+public interface IDefault<T> { void D(in T x) => Console.WriteLine("default"); }
+public class E : IDefault<int> { public void D(in string x) => Console.WriteLine("D string"); }
+public interface IA { void M(in int x); void G<T>(in T x); }
+public interface IB { void M(in int x); void M(in string x); void G<T>(in T x); }
+public class F : IA, IB
+{
+    void IA.M(in int x) => Console.WriteLine("IA.M");
+    public void M(in int x) => Console.WriteLine("F.M int");
+    public void M(in string x) => Console.WriteLine("F.M string");
+    void IA.G<T>(in T x) => Console.WriteLine("IA.G");
+    public void G<T>(in T x) => Console.WriteLine("F.G");
+}
+static class Program
+{
+    static void Main()
+    {
+        I<int> i = new C(); i.M(1); i.G(1, "u");
+        ((IDefault<int>)new E()).D(1);
+        IA a = new F(); a.M(1); a.G(1);
+        IB b = new F(); b.M(1); b.M("s"); b.G(1);
+    }
+}
+"#,
+        "M int\nG int\ndefault\nIA.M\nIA.G\nF.M int\nF.M string\nF.G\n",
+    );
+}
+
+#[test]
+fn a_static_abstract_member_with_an_in_parameter_is_answered_through_a_forwarder() {
+    // The interface's `in` is under `modreq(InAttribute)` for a static member
+    // too, and a static method's is not: a private static method with the
+    // interface's signature is what the `MethodImpl` row names. A generic
+    // method is paired by its type parameters whatever they are called.
+    check(
+        "StaticInForwarder",
+        r#"
+using System;
+public interface IAdd<TSelf, TOther, TResult> where TSelf : IAdd<TSelf, TOther, TResult>
+{
+    static abstract TResult operator +(in TSelf a, in TOther b);
+    static virtual int Kind(in TSelf a) => 1;
+    static abstract int Count<U>(in TSelf a, U u);
+    static abstract int Plain<U>(U u);
+}
+public struct V<T> : IAdd<V<T>, int, long>, IAdd<V<T>, string, string>
+{
+    public int X;
+    public static long operator +(in V<T> a, in int b) => a.X + b;
+    public static string operator +(in V<T> a, in string b) => a.X + b;
+    public static int Kind(in V<T> a) => 2;
+    public static int Count<TItem>(in V<T> a, TItem u) => 3;
+    public static int Plain<TItem>(TItem u) => 4;
+}
+static class Program
+{
+    static R Add<S, O, R>(S s, O o) where S : IAdd<S, O, R>
+    {
+        Console.Write(S.Kind(s) + " " + S.Count(s, 'c') + " " + S.Plain(1.5) + " ");
+        return s + o;
+    }
+    static void Main()
+    {
+        var v = new V<byte> { X = 1 };
+        Console.WriteLine(Add<V<byte>, int, long>(v, 2));
+        Console.WriteLine(Add<V<byte>, string, string>(v, "s"));
+    }
+}
+"#,
+        "2 3 4 3\n2 3 4 1s\n",
+    );
+}
+
+#[test]
+fn an_element_of_an_array_of_pointers_is_not_loaded_as_a_reference() {
+    // `ldelem.ref` gives an object, which the runtime refuses to pass where
+    // a pointer goes: "Common Language Runtime detected an invalid program".
+    check(
+        "PointerArrayElement",
+        r#"
+static unsafe class Program
+{
+    static long Address(void* p) => (long)p;
+    static int Twice(int x) => x * 2;
+    static void Main()
+    {
+        var blocks = new byte*[2];
+        blocks[1] = (byte*)7;
+        System.Console.WriteLine(Address(blocks[1]));
+        byte* held = blocks[1];
+        System.Console.WriteLine(Address(held));
+        var functions = new delegate*<int, int>[] { &Twice };
+        delegate*<int, int> twice = functions[0];
+        System.Console.WriteLine(twice(4) + functions[0](1));
+    }
+}
+"#,
+        "7\n7\n10\n",
+    );
+}
+
+#[test]
+fn an_indexer_of_a_generic_type_forwards_its_in_parameter() {
+    // The accessors are called on the type's own construction, as a method
+    // of a generic type is.
+    check(
+        "GenericIndexerInForwarder",
+        r#"
+using System;
+public interface IMap<TKey, TValue> { TValue this[in TKey key] { get; set; } }
+public class Map<TKey, TValue> : IMap<TKey, TValue>
+{
+    TValue held;
+    public TValue this[in TKey key] { get => held; set => held = value; }
+}
+public struct Shared<T> : IMap<T, int>
+{
+    static int held;
+    public int this[in T key] { get { return held + 1; } set { held = value; } }
+}
+static class Program
+{
+    static void Main()
+    {
+        IMap<int, string> map = new Map<int, string>();
+        map[3] = "three";
+        IMap<string, int> shared = new Shared<string>();
+        shared["x"] = 5;
+        Console.WriteLine(map[3] + " " + shared["x"]);
+        Console.WriteLine(typeof(Map<int, int>).GetMethod("get_Item").IsVirtual);
+    }
+}
+"#,
+        "three 6\nFalse\n",
+    );
+}
+
+#[test]
+fn an_interface_is_answered_by_a_method_of_a_base_class_the_runtime_cannot_find() {
+    // The base's `in` has no modifier where the interface's has one, or the
+    // member is static and has no slot: the class that lists the interface
+    // calls the base's from a method of its own, generic where the base's
+    // is, with its constraints said in the class's terms.
+    check(
+        "InheritedInForwarder",
+        r#"
+using System;
+using System.Collections.Generic;
+public interface IEq<T> { }
+public struct Eq : IEq<int> { }
+public interface I<T>
+{
+    void M(in T x);
+    int F<U>(in T x, U u) where U : struct, IEq<T>;
+    T this[in T key] { get; set; }
+    int Default(in T x) => 0;
+}
+public class Base<TOther, T>
+{
+    T held;
+    public void M(in T x) => Console.WriteLine("Base.M " + x);
+    public int F<U>(in T x, U u) where U : struct, IEq<T> => 5;
+    public T this[in T key] { get => held; set => held = value; }
+    public int Default(in T x) => 7;
+}
+public class Middle<T> : Base<string, T> { }
+public class Derived<T> : Middle<T>, I<T> { public void M(string other, int more) { } public void M(long other) { } }
+public interface IStatic<T> where T : IStatic<T>
+{
+    static abstract int N { get; }
+    static abstract int Add(int x);
+    static abstract int Count<U>(in U u);
+    static virtual int Own => 1;
+}
+public class Statics { public static int N => 2; public static int Add(int x) => x + 1; public static int Count<U>(in U u) => 4; }
+public class E : Statics, IStatic<E> { public static int Own => 3; }
+public interface IConvert { List<TOut> ConvertAll<TOut>(Converter<int, TOut> converter); }
+public class Numbers : List<int>, IConvert { }
+static class Program
+{
+    static string Ask<T>() where T : IStatic<T> => T.N + " " + T.Add(9) + " " + T.Count("u") + " " + T.Own;
+    static void Main()
+    {
+        I<int> i = new Derived<int>();
+        i.M(1);
+        i[2] = 8;
+        Console.WriteLine(i.F(1, new Eq()) + " " + i[2] + " " + i.Default(1));
+        Console.WriteLine(Ask<E>());
+        IConvert numbers = new Numbers { 1, 2 };
+        Console.WriteLine(string.Join(",", numbers.ConvertAll(x => "n" + x)));
+    }
+}
+"#,
+        "Base.M 1\n5 8 7\n2 10 4 3\nn1,n2\n",
+    );
+}
+
+#[test]
+fn a_forwarder_is_named_for_the_constructed_interface() {
+    // Two constructions of one interface, and two interfaces of one name,
+    // each get a method of their own: `N.I<System.Int32>.M`, as an explicit
+    // implementation is named.
+    check(
+        "ForwarderNames",
+        r#"
+using System;
+using System.Linq;
+using System.Reflection;
+namespace N { public interface I<T> { void M(in int x); } public interface J { void M(in int x); } }
+namespace O { public interface J { void M(in int x); } }
+public class C : N.I<int>, N.I<string>, N.J, O.J { public void M(in int x) { } }
+static class Program
+{
+    static void Main()
+    {
+        var methods = typeof(C).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+        Console.WriteLine(string.Join(" ", methods.Select(m => m.Name).OrderBy(name => name, StringComparer.Ordinal)));
+    }
+}
+"#,
+        "M N.I<System.Int32>.M N.I<System.String>.M N.J.M O.J.M\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.
