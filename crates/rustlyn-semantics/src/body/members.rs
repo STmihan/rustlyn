@@ -625,7 +625,7 @@ impl<'a> BodyBinder<'a> {
                 })
                 .map_or(node.span(), |token| token.span());
             self.report_if_ambiguous(
-                constructor,
+                &(constructor, None),
                 &candidates,
                 written,
                 receiver,

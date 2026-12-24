@@ -962,6 +962,42 @@ impl Binder<'_> {
             .find_map(|base| self.constructed_through(base, definition, depth + 1, seen))
     }
 
+    /// Every construction of `definition` that `ty` is, in the order the
+    /// walk of [`Self::constructed_from`] meets them, so that its answer is
+    /// the first: `interface IBoth : IOne<int>, IOne<string>` is two of
+    /// `IOne<T>`. Two that differ only in tuple names or in `dynamic` are
+    /// one.
+    pub(crate) fn constructions_of(&self, ty: &Type, definition: SymbolId) -> Vec<Type> {
+        let mut found = Vec::new();
+        self.collect_constructions(ty, definition, 0, &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn collect_constructions(
+        &self,
+        ty: &Type,
+        definition: SymbolId,
+        depth: usize,
+        seen: &mut Vec<(Type, usize)>,
+        found: &mut Vec<Type>,
+    ) {
+        if depth > 16 {
+            return;
+        }
+        if ty.symbol() == Some(definition) {
+            if !found.iter().any(|known| self.identity_converts(known, ty)) {
+                found.push(ty.clone());
+            }
+            return;
+        }
+        if !first_visit(seen, ty, depth) {
+            return;
+        }
+        for base in self.direct_bases(ty) {
+            self.collect_constructions(&base, definition, depth + 1, seen, found);
+        }
+    }
+
     /// What a *type* directly derives from and implements, with its own
     /// construction put through.
     ///

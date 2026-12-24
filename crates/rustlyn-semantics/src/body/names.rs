@@ -2214,7 +2214,7 @@ impl BodyBinder<'_> {
         if unique
             && self
                 .certain_rival(
-                    resolved.method,
+                    &resolved.seen(),
                     &candidates,
                     &arguments,
                     &Type::Void,

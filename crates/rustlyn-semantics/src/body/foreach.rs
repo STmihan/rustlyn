@@ -1043,6 +1043,7 @@ impl BodyBinder<'_> {
                     method,
                     type_arguments,
                     substitution,
+                    ..
                 } =
                     self.resolve_with_lambdas(&candidates, &mut arguments, &Type::Void, &[], true)?;
                 let enumerator_type = self

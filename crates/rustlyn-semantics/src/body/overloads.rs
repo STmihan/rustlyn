@@ -10,12 +10,12 @@ use super::ElementKind;
 use super::inference::InferenceArgument;
 use super::{
     AddressOfGroup, Betterness, BodyBinder, Bound, BranchFunction, Evidence, Interpolated,
-    Resolved, Shape, TupleLiteralElement, arity_fits, generality,
+    Resolved, Seen, Shape, TupleLiteralElement, arity_fits, generality,
 };
 use crate::binder::Diagnostics;
-use crate::bound::{BoundExpression, BoundExpressionKind, ConstantValue};
+use crate::bound::{BoundExpression, BoundExpressionKind, ConstantValue, ConversionKind};
 use crate::corlib::SpecialType;
-use crate::symbol::{RefKind, SymbolId, Variance};
+use crate::symbol::{Modifiers, RefKind, SymbolId, SymbolKind, TypeKind, Variance};
 use crate::types::Type;
 
 impl BodyBinder<'_> {
@@ -814,7 +814,7 @@ impl BodyBinder<'_> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn report_if_ambiguous(
         &mut self,
-        chosen: SymbolId,
+        chosen: &Seen,
         candidates: &[SymbolId],
         arguments: &[BoundExpression],
         receiver: &Type,
@@ -836,13 +836,14 @@ impl BodyBinder<'_> {
                 .first()
                 .map(|location| (location.tree, location.span.start()))
         };
-        let (first, second) = if place(rival) < place(chosen) {
-            (rival, chosen)
+        let (first, second) = if place(rival.0) < place(chosen.0) {
+            (&rival, chosen)
         } else {
-            (chosen, rival)
+            (chosen, &rival)
         };
-        let display = |method: SymbolId| {
-            let frame = self.substitution_for(method, receiver);
+        let display = |(method, through): &Seen| {
+            let method = *method;
+            let frame = self.substitution_for(method, through.as_ref().unwrap_or(receiver));
             let shown = crate::checks::member_display(compilation, method, &frame, None);
             // Roslyn names the namespace too: `NsA.ExtA.Ext(int)`.
             let mut outer = symbols.get(method).container;
@@ -880,16 +881,22 @@ impl BodyBinder<'_> {
     /// default left unfilled or a lambda, it says nothing.
     pub(super) fn certain_rival(
         &self,
-        chosen: SymbolId,
+        chosen: &Seen,
         candidates: &[SymbolId],
         arguments: &[BoundExpression],
         receiver: &Type,
         explicit: &[Type],
         extension: bool,
-    ) -> Option<SymbolId> {
-        if !explicit.is_empty() || arguments.is_empty() || candidates.len() < 2 {
+    ) -> Option<Seen> {
+        if !explicit.is_empty() || arguments.is_empty() {
             return None;
         }
+        let candidates = self.seen_through(candidates, receiver);
+        if candidates.len() < 2 {
+            return None;
+        }
+        let chosen_seen = chosen;
+        let chosen = chosen.0;
         let compilation = self.binder.compilation();
         let symbols = compilation.symbols();
         fn closed(ty: &Type) -> bool {
@@ -959,7 +966,8 @@ impl BodyBinder<'_> {
         // call is not made in its normal one. A generic method is judged
         // where each type parameter is the whole type of one parameter, so
         // that what inference makes of it is the argument's own type.
-        let judge = |method: SymbolId| -> Option<Option<(Vec<Type>, bool)>> {
+        let judge = |(method, through): &Seen| -> Option<Option<(Vec<Type>, bool)>> {
+            let (method, receiver) = (*method, through.as_ref().unwrap_or(receiver));
             let detail = describe(method)?;
             // Extension methods are in different static classes, none of
             // which hides another's; instance methods of one type are the
@@ -1080,7 +1088,7 @@ impl BodyBinder<'_> {
             let fits = reaches(&expanded);
             (!doubtful.get()).then(|| fits.then_some((expanded, true)))
         };
-        let (chosen_parameters, chosen_expanded) = judge(chosen)??;
+        let (chosen_parameters, chosen_expanded) = judge(chosen_seen)??;
         // Whether a method could take this many arguments at all.
         let takes_count = |method: SymbolId| {
             describe(method).is_some_and(|detail| {
@@ -1101,14 +1109,14 @@ impl BodyBinder<'_> {
         };
         // Every other overload that could be meant has to be one this
         // judges too, or to be certainly out of the running.
-        let mut rivals: Vec<(SymbolId, Vec<Type>)> = Vec::new();
+        let mut rivals: Vec<(&Seen, Vec<Type>)> = Vec::new();
         let mut expanded_forms: Vec<bool> = Vec::new();
-        for candidate in candidates {
-            if *candidate == chosen || !takes_count(*candidate) {
+        for candidate in &candidates {
+            if candidate == chosen_seen || !takes_count(candidate.0) {
                 continue;
             }
-            if let Some((parameters, expanded)) = judge(*candidate)? {
-                rivals.push((*candidate, parameters));
+            if let Some((parameters, expanded)) = judge(candidate)? {
+                rivals.push((candidate, parameters));
                 expanded_forms.push(expanded);
             }
         }
@@ -1276,24 +1284,29 @@ impl BodyBinder<'_> {
                     symbols.qualified_name(mine) == symbols.qualified_name(theirs)
                 })
         };
-        let rival = rivals.iter().enumerate().find(|(at, (id, parameters))| {
+        let rival = rivals.iter().enumerate().find(|(at, (seen, parameters))| {
+            let id = seen.0;
             let (ours, theirs, sure, differ) = compare(&chosen_parameters, parameters);
             if extension && !differ {
-                return !same_place(*id)
+                return !same_place(id)
                     && expanded_forms[*at] == chosen_expanded
-                    && declared_alike(*id)
+                    && declared_alike(id)
                     && rivals.iter().enumerate().all(|(other, (_, third))| {
                         other == *at || dominates(&chosen_parameters, third)
                     });
             }
-            let ambiguous = (ours && theirs) || (differ && !ours && !theirs && sure);
+            // One method of two constructions that takes the same in both
+            // has nothing to be told apart by.
+            let ambiguous = (ours && theirs)
+                || (differ && !ours && !theirs && sure)
+                || (!differ && id == chosen);
             ambiguous
                 && !rivals.iter().any(|(_, third)| {
                     dominates(third, &chosen_parameters) && dominates(third, parameters)
                 })
         })?;
         let rival = rival.1;
-        Some(rival.0)
+        Some(rival.0.clone())
     }
 
     /// The order a candidate's parameters are in as the call's arguments
@@ -1737,9 +1750,88 @@ impl BodyBinder<'_> {
             && self.binder.nullable_underlying(taken).is_none()
     }
 
+    /// Each candidate, once for every construction the receiver reaches it
+    /// through. Only an instance method of a generic interface may have more
+    /// than one: `ILinear : ILinear<double>, ILinear<float>` has a
+    /// `Dot(double[])` and a `Dot(float[])`, which are one declaration and
+    /// two members of the overload set (§12.5).
+    pub(super) fn seen_through(&self, candidates: &[SymbolId], receiver: &Type) -> Vec<Seen> {
+        let symbols = self.binder.compilation().symbols();
+        // Overloads come from few interfaces, and each is looked for once.
+        let mut known: Vec<(SymbolId, Vec<Type>)> = Vec::new();
+        let mut seen = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
+            seen.push((*candidate, None));
+            let symbol = symbols.get(*candidate);
+            let Some(container) = symbol.container.filter(|container| {
+                symbol.kind == SymbolKind::Method
+                    && !symbol.modifiers.contains(Modifiers::STATIC)
+                    && receiver.symbol() != Some(*container)
+                    && symbols
+                        .get(*container)
+                        .as_named_type()
+                        .is_some_and(|detail| !detail.type_parameters.is_empty())
+                    && self.kind_of_type(*container) == Some(TypeKind::Interface)
+            }) else {
+                continue;
+            };
+            let at = known
+                .iter()
+                .position(|(interface, _)| *interface == container)
+                .unwrap_or_else(|| {
+                    known.push((container, self.binder.constructions_of(receiver, container)));
+                    known.len() - 1
+                });
+            let others = known[at].1.iter().skip(1);
+            seen.extend(others.map(|through| (*candidate, Some(through.clone()))));
+        }
+        seen
+    }
+
+    /// The receiver of a call to a method reached through one of several
+    /// constructions of its interface, as that construction: the call's
+    /// receiver is what says which one is called.
+    pub(super) fn receiver_through(
+        &self,
+        receiver: BoundExpression,
+        through: Option<Type>,
+    ) -> BoundExpression {
+        let Some(through) = through else {
+            return receiver;
+        };
+        let conversion = if matches!(receiver.ty, Type::TypeParameter(_)) {
+            ConversionKind::Boxing
+        } else {
+            ConversionKind::ImplicitReference
+        };
+        let span = receiver.span;
+        BoundExpression::new(
+            BoundExpressionKind::Conversion {
+                operand: Box::new(receiver),
+                conversion,
+                written: false,
+            },
+            through,
+            span,
+        )
+    }
+
     pub(super) fn resolve_call(
         &self,
         candidates: &[SymbolId],
+        arguments: &[Type],
+        evidence: &Evidence,
+        receiver: &Type,
+        explicit: &[Type],
+    ) -> Option<Resolved> {
+        self.resolve_call_without(candidates, &[], arguments, evidence, receiver, explicit)
+    }
+
+    /// The same, with some of the candidates set aside.
+    pub(super) fn resolve_call_without(
+        &self,
+        candidates: &[SymbolId],
+        aside: &[Seen],
         arguments: &[Type],
         evidence: &Evidence,
         receiver: &Type,
@@ -1751,7 +1843,8 @@ impl BodyBinder<'_> {
         let lenient = self
             .lenient_constraints
             .replace(candidates.len() == 1 && !evidence.extension);
-        let resolved = self.resolve_call_among(candidates, arguments, evidence, receiver, explicit);
+        let resolved =
+            self.resolve_call_among(candidates, aside, arguments, evidence, receiver, explicit);
         self.lenient_constraints.set(lenient);
         resolved
     }
@@ -1759,6 +1852,7 @@ impl BodyBinder<'_> {
     fn resolve_call_among(
         &self,
         candidates: &[SymbolId],
+        aside: &[Seen],
         arguments: &[Type],
         evidence: &Evidence,
         receiver: &Type,
@@ -1830,7 +1924,12 @@ impl BodyBinder<'_> {
                 _ => argument.clone(),
             })
             .collect();
-        for candidate in candidates {
+        for seen in &self.seen_through(candidates, receiver) {
+            if aside.contains(seen) {
+                continue;
+            }
+            let (candidate, through) = seen;
+            let receiver = through.as_ref().unwrap_or(receiver);
             let Some(shape) =
                 self.candidate_shape(*candidate, &inferring, receiver, explicit, &inference)
             else {
@@ -2095,6 +2194,7 @@ impl BodyBinder<'_> {
                     method: *candidate,
                     type_arguments,
                     substitution: method_substitution,
+                    through: through.clone(),
                 },
             ));
         }

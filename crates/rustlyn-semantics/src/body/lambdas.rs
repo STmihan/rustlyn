@@ -11,7 +11,8 @@ use super::Evidence;
 use super::inference::LambdaAnswer;
 use super::natural::invoke_parameters_ref_kinds;
 use super::{
-    BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, ThroughLambdas, arity_fits, generality,
+    BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, Seen, ThroughLambdas, arity_fits,
+    generality,
 };
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -92,8 +93,8 @@ impl BodyBinder<'_> {
         // `Program.M<int>` says what the method's type arguments are, and
         // only a method with that many is meant.
         let explicit = self.group_type_arguments(span);
-        let mut exact: Vec<(SymbolId, Vec<Type>)> = Vec::new();
-        let mut widened: Vec<(SymbolId, Vec<Type>, Vec<Type>)> = Vec::new();
+        let mut exact: Vec<(Seen, Vec<Type>)> = Vec::new();
+        let mut widened: Vec<(Seen, Vec<Type>, Vec<Type>)> = Vec::new();
         // A delegate that returns by reference takes a method returning a
         // reference to exactly its type, and nothing else (§10.8).
         let by_ref = |member: SymbolId| {
@@ -118,7 +119,9 @@ impl BodyBinder<'_> {
                 break;
             }
             from_extensions = pass == 1;
-            for candidate in candidates {
+            let on = receiver_type.as_ref().unwrap_or(&Type::Error);
+            for seen in self.seen_through(&candidates, on) {
+                let candidate = seen.0;
                 let Some(detail) = symbols.get(candidate).as_method() else {
                     continue;
                 };
@@ -159,6 +162,7 @@ impl BodyBinder<'_> {
                 // `HashSet<string>.Contains` takes a `string`, not the `T` it was
                 // declared with.
                 let through = match (&receiver_type, skip) {
+                    _ if let Some(through) = &seen.1 => through.clone(),
                     (Some(ty), 0) if !ty.is_error() => ty.clone(),
                     _ => symbols
                         .get(candidate)
@@ -242,7 +246,7 @@ impl BodyBinder<'_> {
                         self.binder.identity_converts(declared, expected)
                     })
                 {
-                    exact.push((candidate, type_arguments));
+                    exact.push((seen, type_arguments));
                     continue;
                 }
                 // §10.8: the method may take more than the delegate hands it —
@@ -256,7 +260,7 @@ impl BodyBinder<'_> {
                         && self.binder.converts_implicitly(expected, declared))
                         || declared == expected
                 }) {
-                    widened.push((candidate, type_arguments, declared));
+                    widened.push((seen, type_arguments, declared));
                 }
             }
         }
@@ -264,12 +268,12 @@ impl BodyBinder<'_> {
         // delegate's parameters reach, the exact and the widened alike.
         let reached: Vec<SymbolId> = exact
             .iter()
-            .map(|(method, _)| *method)
-            .chain(widened.iter().map(|(method, _, _)| *method))
+            .map(|((method, _), _)| *method)
+            .chain(widened.iter().map(|((method, _), _, _)| *method))
             .collect();
         let reached = self.highest_priority(&reached);
-        exact.retain(|(method, _)| reached.contains(method));
-        widened.retain(|(method, _, _)| reached.contains(method));
+        exact.retain(|((method, _), _)| reached.contains(method));
+        widened.retain(|((method, _), _, _)| reached.contains(method));
         // Of several that take more than the delegate hands them, the one
         // taking the least (§12.6.4.5): `M(Derived1)` over `M(Base)` for a
         // delegate handing over a `Derived2`.
@@ -287,7 +291,7 @@ impl BodyBinder<'_> {
                     best
                 }
             })
-            .map(|(method, type_arguments, _)| (method, type_arguments));
+            .map(|(seen, type_arguments, _)| (seen, type_arguments));
         // Of several that take exactly what the delegate hands them, a
         // derived type's own puts out what its bases declare — an override
         // counting as its base's — and one that is not generic comes first.
@@ -297,11 +301,11 @@ impl BodyBinder<'_> {
         }
         let kept = self
             .binder
-            .reduce_overloads(exact.iter().map(|(method, _)| *method).collect());
-        exact.retain(|(method, _)| kept.contains(method));
+            .reduce_overloads(exact.iter().map(|((method, _), _)| *method).collect());
+        exact.retain(|((method, _), _)| kept.contains(method));
         let exact = exact
             .iter()
-            .find(|(method, _)| {
+            .find(|((method, _), _)| {
                 symbols
                     .get(*method)
                     .as_method()
@@ -309,7 +313,7 @@ impl BodyBinder<'_> {
             })
             .or(exact.first())
             .cloned();
-        let Some((method, type_arguments)) = exact.or(widened) else {
+        let Some(((method, through), type_arguments)) = exact.or(widened) else {
             if let Some((on, name)) = fallback {
                 let extensions: Vec<SymbolId> = self
                     .extensions_here(&name)
@@ -374,7 +378,7 @@ impl BodyBinder<'_> {
         // Twice;` inside an instance method names an instance method, and a
         // delegate to one may not be made over a null.
         let receiver = match receiver {
-            Some(receiver) => Some(receiver),
+            Some(receiver) => Some(Box::new(self.receiver_through(*receiver, through))),
             None => self.implicit_receiver(method, span),
         };
         // The overload the delegate chose is what the group's name means
@@ -842,9 +846,11 @@ impl BodyBinder<'_> {
         // () => 1)` fits both `Run<T>(Func<T>)` and `Run<T>(Func<Task<T>>)`
         // exactly, and the second is the one that makes a `Task<int>`.
         let mut best: Option<(Fit, usize, ThroughLambdas)> = None;
-        for candidate in candidates {
+        for seen in self.seen_through(candidates, receiver) {
             let symbols = self.binder.compilation().symbols();
-            let substitution = self.substitution_for(*candidate, receiver);
+            let candidate = &seen.0;
+            let substitution =
+                self.substitution_for(*candidate, seen.1.as_ref().unwrap_or(receiver));
             let Some(detail) = symbols.get(*candidate).as_method() else {
                 continue;
             };
@@ -1001,7 +1007,7 @@ impl BodyBinder<'_> {
                 .map(|ty| generality(ty, &type_parameters, 0))
                 .sum();
             let found = ThroughLambdas {
-                candidate: *candidate,
+                candidate: seen,
                 type_parameters,
                 parameters,
                 inferred,
@@ -1025,7 +1031,7 @@ impl BodyBinder<'_> {
         arguments: &mut [BoundExpression],
     ) -> Resolved {
         let ThroughLambdas {
-            candidate,
+            candidate: (method, through),
             type_parameters,
             parameters,
             inferred,
@@ -1044,9 +1050,10 @@ impl BodyBinder<'_> {
             .map(|parameter| inferred.get(parameter).cloned().unwrap_or(Type::Error))
             .collect();
         Resolved {
-            method: candidate,
+            method,
             type_arguments,
             substitution: inferred,
+            through,
         }
     }
 
@@ -1747,6 +1754,7 @@ impl BodyBinder<'_> {
         receiver: &Type,
         explicit: &[Type],
     ) -> Fit {
+        let receiver = resolved.through.as_ref().unwrap_or(receiver);
         let types: Vec<Type> = arguments.iter().map(|a| a.ty.clone()).collect();
         let evidence = self.evidence(arguments);
         let Some(shape) = self.candidate_shape(
@@ -2200,13 +2208,15 @@ impl BodyBinder<'_> {
     pub(super) fn resolve_call_answering(
         &mut self,
         candidates: &[SymbolId],
+        aside: &[Seen],
         types: &[Type],
         evidence: &Evidence,
         receiver: &Type,
         explicit: &[Type],
     ) -> Option<Resolved> {
         for _ in 0..16 {
-            let found = self.resolve_call(candidates, types, evidence, receiver, explicit);
+            let found =
+                self.resolve_call_without(candidates, aside, types, evidence, receiver, explicit);
             let missing = match self.lambda_answers.borrow_mut().last_mut() {
                 Some(frame) => std::mem::take(&mut frame.missing),
                 None => return found,
@@ -2225,7 +2235,7 @@ impl BodyBinder<'_> {
                 }
             }
         }
-        self.resolve_call(candidates, types, evidence, receiver, explicit)
+        self.resolve_call_without(candidates, aside, types, evidence, receiver, explicit)
     }
 
     /// Binds a lambda against a delegate, to see what it returns and how
@@ -2298,6 +2308,23 @@ impl BodyBinder<'_> {
         LambdaAnswer { returns, fit }
     }
 
+    /// The candidates some way of reaching which is not set aside yet.
+    fn left_after(
+        &self,
+        aside: &[Seen],
+        candidates: &[SymbolId],
+        receiver: &Type,
+    ) -> Vec<SymbolId> {
+        let mut left: Vec<SymbolId> = self
+            .seen_through(candidates, receiver)
+            .into_iter()
+            .filter(|seen| !aside.contains(seen))
+            .map(|(candidate, _)| candidate)
+            .collect();
+        left.dedup();
+        left
+    }
+
     fn resolve_with_lambdas_answering(
         &mut self,
         candidates: &[SymbolId],
@@ -2315,7 +2342,7 @@ impl BodyBinder<'_> {
         };
         let evidence = evidence_for(self, arguments);
         let mut resolved =
-            self.resolve_call_answering(candidates, &types, &evidence, receiver, explicit);
+            self.resolve_call_answering(candidates, &[], &types, &evidence, receiver, explicit);
         if !holds_a_lambda(arguments) {
             return resolved;
         }
@@ -2323,23 +2350,20 @@ impl BodyBinder<'_> {
         // argument that has no type of its own yet — an `out var` beside a
         // lambda. That is not an answer, it is the question again, and the
         // pass below can settle it.
-        let mut excluded: Vec<SymbolId> = Vec::new();
+        let mut excluded: Vec<Seen> = Vec::new();
         // Nor is it applicable while that stays so: another candidate the
         // arguments do fit is still a choice. Before C# 10 a lambda has no
         // type of its own, so `F<T>(T t)` infers nothing from `() => i++`
         // and `F(Action)` beside it is the one that applies.
         while let Some(found) = resolved.take_if(|found| unsettled(found)) {
-            excluded.push(found.method);
-            let remaining: Vec<SymbolId> = candidates
-                .iter()
-                .copied()
-                .filter(|candidate| !excluded.contains(candidate))
-                .collect();
+            excluded.push(found.seen());
+            let remaining = self.left_after(&excluded, candidates, receiver);
             if remaining.is_empty() {
                 break;
             }
-            resolved = self.resolve_call(
+            resolved = self.resolve_call_without(
                 &remaining,
+                &excluded,
                 &types,
                 &evidence_for(self, arguments),
                 receiver,
@@ -2366,18 +2390,16 @@ impl BodyBinder<'_> {
             if first.is_none() {
                 first = Some(found.clone());
             }
-            excluded.push(found.method);
-            let remaining: Vec<SymbolId> = candidates
-                .iter()
-                .copied()
-                .filter(|candidate| !excluded.contains(candidate))
-                .collect();
+            excluded.push(found.seen());
+            let remaining = self.left_after(&excluded, candidates, receiver);
             if remaining.is_empty() {
                 break;
             }
             let evidence = evidence_for(self, arguments);
             resolved = self
-                .resolve_call_answering(&remaining, &types, &evidence, receiver, explicit)
+                .resolve_call_answering(
+                    &remaining, &excluded, &types, &evidence, receiver, explicit,
+                )
                 .filter(|resolved| !unsettled(resolved));
         }
         self.resolve_through_lambdas(candidates, arguments, receiver, explicit)

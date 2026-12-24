@@ -106,11 +106,17 @@ impl BodyBinder<'_> {
         candidates = keyed.into_iter().map(|(_, method)| method).collect();
         let types: Vec<Type> = arguments.iter().map(|value| value.ty.clone()).collect();
         let evidence = self.evidence(&arguments);
+        // The operator is called on the variable itself, which has nowhere
+        // to say which of several constructions of an interface it is.
         let Resolved {
             method,
             substitution,
+            through: None,
             ..
-        } = self.resolve_call(&candidates, &types, &evidence, &ty, &[])?;
+        } = self.resolve_call(&candidates, &types, &evidence, &ty, &[])?
+        else {
+            return None;
+        };
         let arguments = self.convert_arguments(method, arguments, &ty, &substitution, span);
         Some((method, arguments))
     }
