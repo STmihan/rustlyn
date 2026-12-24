@@ -928,6 +928,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         }) = resolved
         else {
             let types: Vec<Type> = arguments.iter().map(|a| a.ty.clone()).collect();

@@ -1300,6 +1300,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_call(
             &candidates,
             &types,
@@ -1947,7 +1948,8 @@ impl BodyBinder<'_> {
                 .children()
                 .find(|child| child.kind().is_type_node())
                 .map_or(node.span(), |name| name.span());
-            self.report_if_ambiguous(constructor, &candidates, written, &ty, &[], false, at);
+            let chosen = (constructor, None);
+            self.report_if_ambiguous(&chosen, &candidates, written, &ty, &[], false, at);
         }
         // Resolution keeps to the constructors this code may call wherever
         // one of them takes the arguments; one it may not call is chosen

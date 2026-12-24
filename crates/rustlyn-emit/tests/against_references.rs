@@ -31042,3 +31042,199 @@ class Program {
         "True\n",
     );
 }
+
+/// An interface that is several constructions of one generic interface is
+/// called through the one the arguments pick, on the variable itself where
+/// it is a type parameter's. The output is `csc`'s.
+#[test]
+fn a_call_reaches_the_construction_its_arguments_pick() {
+    check(
+        "Constructions",
+        r#"
+using System;
+using System.Linq.Expressions;
+using System.Threading.Tasks;
+
+interface IOne<T>
+{
+    string M(T value);
+    T Sum(T[] items);
+    string Map(Func<T, T> map, T value);
+    string Two(T first, T second);
+    string Gen<U>(T value, U other);
+    string Pick<U>(T value, Func<T, U> pick);
+    string All(params T[] items);
+}
+interface IBoth : IOne<int>, IOne<string>, IOne<double[]> { string Own(); }
+interface ISelf : IOne<int>, IOne<string>
+{
+    string Inside() => M("in") + M(7);
+}
+class Impl : IBoth, ISelf
+{
+    public string M(int value) => "int " + value;
+    public string M(string value) => "string " + value;
+    public string M(double[] value) => "doubles " + value.Length;
+    public int Sum(int[] items) => items.Length;
+    public string Sum(string[] items) => string.Join("+", items);
+    public double[] Sum(double[][] items) => items[0];
+    public string Map(Func<int, int> map, int value) => "int " + map(value);
+    public string Map(Func<string, string> map, string value) => "string " + map(value);
+    public string Map(Func<double[], double[]> map, double[] value) => "doubles " + map(value).Length;
+    public string Two(int first, int second) => "int " + first + second;
+    public string Two(string first, string second) => "string " + first + second;
+    public string Two(double[] first, double[] second) => "doubles";
+    public string Gen<U>(int value, U other) => "int " + typeof(U).Name;
+    public string Gen<U>(string value, U other) => "string " + typeof(U).Name;
+    public string Gen<U>(double[] value, U other) => "doubles " + typeof(U).Name;
+    public string Pick<U>(int value, Func<int, U> pick) => "int " + pick(value) + typeof(U).Name;
+    public string Pick<U>(string value, Func<string, U> pick) => "string " + pick(value) + typeof(U).Name;
+    public string Pick<U>(double[] value, Func<double[], U> pick) => "doubles " + pick(value) + typeof(U).Name;
+    public string All(params int[] items) => "ints " + items.Length;
+    public string All(params string[] items) => "strings " + items.Length;
+    public string All(params double[][] items) => "doubles " + items.Length;
+    public string Own() => "own";
+}
+interface ICount<T> { void Add(T value); }
+struct Counter : ICount<int>, ICount<string>
+{
+    public int Total;
+    void ICount<int>.Add(int value) => Total += value;
+    void ICount<string>.Add(string value) => Total += value.Length * 100;
+}
+class Program
+{
+    static void Fill<T>(ref T counter) where T : ICount<int>, ICount<string>
+    {
+        counter.Add("abc");
+        counter.Add(7);
+    }
+    static async Task<T> FillAsync<T>(T counter) where T : ICount<int>, ICount<string>
+    {
+        counter.Add(await Task.FromResult("abcd"));
+        counter.Add(await Task.FromResult(5));
+        return counter;
+    }
+    static string Through<T>(T both) where T : class, IOne<int>, IOne<string> => both.M("t") + both.M(1);
+    static string Loose<T>(T both) where T : IOne<int>, IOne<string>
+    {
+        Func<string, string> f = both.M;
+        return f("loose") + both?.M("q");
+    }
+    static async Task Main()
+    {
+        IBoth both = new Impl();
+        Console.WriteLine(both.M(1));
+        Console.WriteLine(both.M("a"));
+        Console.WriteLine(both.M(new double[3]));
+        Console.WriteLine(both.Sum(new[] { 1, 2 }) + 1);
+        Console.WriteLine(both.Sum(new[] { "x", "y" }).Length);
+        Console.WriteLine(both.Sum(new[] { new double[4] }).Length);
+        Console.WriteLine(both.Map(x => x + "!", "s"));
+        Console.WriteLine(both.Map(x => x + 1, 4));
+        Console.WriteLine(both.Map(x => new double[x.Length + 1], new double[1]));
+        Console.WriteLine(both.Two(second: "b", first: "a"));
+        Console.WriteLine(both.Gen("g", 1.5) + both.Gen(1, "u"));
+        Console.WriteLine(both.Gen<long>("g", 1));
+        Console.WriteLine(both.Pick("pick", s => s.Length) + both.Pick(3, n => n * 0.5));
+        Console.WriteLine(both.All("a", "b", "c") + both.All(1, 2));
+        Console.WriteLine(both?.M("cond") + both.Own());
+        Func<string, string> group = both.M;
+        Func<double[], string> other = new Func<double[], string>(both.M);
+        Console.WriteLine(group("group") + other(new double[2]));
+        Console.WriteLine(((ISelf)both).Inside());
+        Expression<Func<IBoth, string>> tree = b => b.M("tree");
+        Console.WriteLine(tree + " " + tree.Compile()(both));
+        var counter = new Counter();
+        Fill(ref counter);
+        Console.WriteLine(counter.Total);
+        Console.WriteLine((await FillAsync(new Counter())).Total);
+        Console.WriteLine(Through(new Impl()));
+        Console.WriteLine(Loose(new Impl()));
+    }
+}
+"#,
+        "int 1\n\
+         string a\n\
+         doubles 3\n\
+         3\n\
+         3\n\
+         4\n\
+         string s!\n\
+         int 5\n\
+         doubles 2\n\
+         string ab\n\
+         string Doubleint String\n\
+         string Int64\n\
+         string 4Int32int 1.5Double\n\
+         strings 3ints 2\n\
+         string condown\n\
+         string groupdoubles 2\n\
+         string inint 7\n\
+         b => b.M(\"tree\") string tree\n\
+         307\n\
+         405\n\
+         string tint 1\n\
+         string loosestring q\n",
+    );
+}
+
+/// A collection that lists `IList` before `IList<T>` is walked as the
+/// sequence of `T`, and one seen as a plain `IList` through the plain
+/// enumerator. The output is `csc`'s.
+#[test]
+fn a_loop_walks_the_generic_sequence_listed_after_a_plain_one() {
+    check(
+        "GenericSequence",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+
+class Sequence<T> : IList, IList<T>
+{
+    readonly List<T> items = new List<T>();
+    public Sequence(params T[] values) { items.AddRange(values); }
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => items.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => throw new Exception("walked as objects");
+    int IList.Add(object value) => 0;
+    void IList.Clear() { }
+    bool IList.Contains(object value) => false;
+    int IList.IndexOf(object value) => -1;
+    void IList.Insert(int index, object value) { }
+    void IList.Remove(object value) { }
+    void IList.RemoveAt(int index) { }
+    bool IList.IsFixedSize => false;
+    bool IList.IsReadOnly => false;
+    object IList.this[int index] { get => items[index]; set { } }
+    void ICollection.CopyTo(Array array, int index) { }
+    int ICollection.Count => items.Count;
+    bool ICollection.IsSynchronized => false;
+    object ICollection.SyncRoot => this;
+    int IList<T>.IndexOf(T item) => -1;
+    void IList<T>.Insert(int index, T item) { }
+    void IList<T>.RemoveAt(int index) { }
+    T IList<T>.this[int index] { get => items[index]; set { } }
+    void ICollection<T>.Add(T item) { }
+    void ICollection<T>.Clear() { }
+    bool ICollection<T>.Contains(T item) => false;
+    void ICollection<T>.CopyTo(T[] array, int index) { }
+    bool ICollection<T>.Remove(T item) => false;
+    int ICollection<T>.Count => items.Count;
+    bool ICollection<T>.IsReadOnly => false;
+}
+class Program
+{
+    static void Main()
+    {
+        var total = 1.0;
+        foreach (var item in new Sequence<double>(1.5, 2)) total *= item;
+        Console.WriteLine(total);
+        IList plain = new Sequence<int>();
+        try { foreach (var item in plain) { } } catch (Exception e) { Console.WriteLine(e.Message); }
+    }
+}
+"#,
+        "3\nwalked as objects\n",
+    );
+}

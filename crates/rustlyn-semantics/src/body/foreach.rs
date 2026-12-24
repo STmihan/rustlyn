@@ -17,6 +17,9 @@ use crate::corlib::SpecialType;
 use crate::symbol::{Modifiers, SymbolId, SymbolKind, TypeKind};
 use crate::types::Type;
 
+const GENERIC_ENUMERABLE: &str = "System.Collections.Generic.IEnumerable`1";
+const ENUMERABLE: &str = "System.Collections.IEnumerable";
+
 impl BodyBinder<'_> {
     pub(super) fn bind_foreach(&mut self, node: &SyntaxNode) -> BoundStatementKind {
         self.push_scope();
@@ -997,26 +1000,29 @@ impl BodyBinder<'_> {
         // declares: `new void GetEnumerator()` beside an explicit
         // `IEnumerable.GetEnumerator` walks the collection through the
         // interface (Roslyn warns that the pattern's signature is wrong).
+        let declared_by = |method: SymbolId, interface: &str| {
+            let symbols = self.binder.compilation().symbols();
+            symbols
+                .get(method)
+                .container
+                .is_some_and(|container| symbols.qualified_name(container) == interface)
+        };
+        let through_interface = |interface: &str| {
+            self.member_through_where(collection, "GetEnumerator", SymbolKind::Method, |method| {
+                declared_by(method, interface)
+            })
+        };
         let parameterless = match parameterless {
             Some((method, through)) if matches!(self.member_type(method, &through), Type::Void) => {
-                [
-                    "System.Collections.Generic.IEnumerable`1",
-                    "System.Collections.IEnumerable",
-                ]
-                .iter()
-                .find_map(|interface| {
-                    self.member_through_where(
-                        collection,
-                        "GetEnumerator",
-                        SymbolKind::Method,
-                        |method| {
-                            let symbols = self.binder.compilation().symbols();
-                            symbols.get(method).container.is_some_and(|container| {
-                                symbols.qualified_name(container) == *interface
-                            })
-                        },
-                    )
-                })
+                [GENERIC_ENUMERABLE, ENUMERABLE]
+                    .into_iter()
+                    .find_map(through_interface)
+            }
+            // `class V<T> : IList, IList<T>` lists the plain interface first,
+            // and is a sequence of `T` all the same: the generic one is
+            // walked wherever there is one (§13.9.5.2).
+            Some((method, through)) if declared_by(method, ENUMERABLE) => {
+                through_interface(GENERIC_ENUMERABLE).or(Some((method, through)))
             }
             other => other,
         };
@@ -1043,6 +1049,7 @@ impl BodyBinder<'_> {
                     method,
                     type_arguments,
                     substitution,
+                    ..
                 } =
                     self.resolve_with_lambdas(&candidates, &mut arguments, &Type::Void, &[], true)?;
                 let enumerator_type = self

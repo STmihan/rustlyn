@@ -654,7 +654,7 @@ impl BodyBinder<'_> {
                     &[chosen.method],
                     &argument_names,
                     arguments,
-                    &receiver_type,
+                    chosen.through.as_ref().unwrap_or(&receiver_type),
                 );
             }
             resolved
@@ -842,6 +842,7 @@ impl BodyBinder<'_> {
                     method,
                     type_arguments,
                     mut substitution,
+                    through,
                 } = resolved;
                 let introduced = method;
                 let method = match &receiver {
@@ -908,7 +909,7 @@ impl BodyBinder<'_> {
                 // neither the better. The first declared was called, and
                 // nothing said that the other could have been meant.
                 self.report_if_ambiguous(
-                    introduced,
+                    &(introduced, through.clone()),
                     &candidates,
                     &arguments,
                     &receiver_type,
@@ -926,6 +927,9 @@ impl BodyBinder<'_> {
                 {
                     self.report_object_required(method, name_node.span());
                 }
+                // From here on the receiver is the construction the method
+                // was found in, where it has several.
+                let receiver_type = through.clone().unwrap_or(receiver_type);
                 let mut ty = self
                     .member_type(method, &receiver_type)
                     .substitute(&substitution);
@@ -1023,7 +1027,10 @@ impl BodyBinder<'_> {
                 let arguments =
                     self.convert_arguments(method, arguments, &receiver_type, &substitution, span);
                 let receiver = match receiver {
-                    Some(receiver) => Some(Box::new(self.capture_receiver(*receiver))),
+                    Some(receiver) => {
+                        let receiver = self.capture_receiver(*receiver);
+                        Some(Box::new(self.receiver_through(receiver, through)))
+                    }
                     None => {
                         self.pending_receiver = None;
                         None
@@ -1122,6 +1129,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_with_lambdas(candidates, &mut arguments, &Type::Void, &explicit, false)?;
         self.body
             .references
@@ -1325,7 +1333,7 @@ impl BodyBinder<'_> {
                     // leave the judging to the resolution.
                     if names.iter().all(Option::is_none) {
                         self.report_if_ambiguous(
-                            resolved.method,
+                            &resolved.seen(),
                             candidates,
                             &unbound,
                             &Type::Void,
@@ -1353,6 +1361,7 @@ impl BodyBinder<'_> {
                 method,
                 type_arguments,
                 substitution,
+                ..
             },
             arguments,
         ) = settled?;
@@ -1449,6 +1458,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_with_lambdas(&candidates, &mut arguments, &Type::Void, &[], true)?;
         let ty = self
             .member_type(method, &Type::Void)
@@ -3186,6 +3196,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            through,
         }) = self.resolve_call(
             &candidates,
             &types,
@@ -3196,9 +3207,11 @@ impl BodyBinder<'_> {
         else {
             return self.extension_call_with(name, receiver, arguments, span);
         };
+        let ty = through.as_ref().unwrap_or(ty);
         let result = self.member_type(method, ty).substitute(&substitution);
         let arguments = self.convert_arguments(method, arguments, ty, &substitution, span);
         let receiver = self.capture_receiver(receiver);
+        let receiver = self.receiver_through(receiver, through);
         Some(BoundExpression::new(
             BoundExpressionKind::Call {
                 receiver: Some(Box::new(receiver)),
@@ -3264,6 +3277,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_call(&candidates, &types, &evidence, ty, explicit)?;
         let result = self.member_type(method, ty).substitute(&substitution);
         let arguments = self.convert_arguments(method, arguments, ty, &substitution, span);
@@ -3301,6 +3315,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_call(&candidates, &types, &evidence, ty, &[])?;
         let result = self.member_type(method, ty).substitute(&substitution);
         let arguments = self.convert_arguments(method, arguments, ty, &substitution, span);
@@ -3339,13 +3354,16 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            through,
         } = self.resolve_call(&candidates, &types, &evidence, &receiver_type, &[])?;
+        let receiver_type = through.clone().unwrap_or(receiver_type);
         let result = self
             .member_type(method, &receiver_type)
             .substitute(&substitution);
         let arguments =
             self.convert_arguments(method, arguments, &receiver_type, &substitution, span);
         let receiver = self.capture_receiver(receiver);
+        let receiver = self.receiver_through(receiver, through);
         Some(BoundExpression::new(
             BoundExpressionKind::Call {
                 receiver: Some(Box::new(receiver)),

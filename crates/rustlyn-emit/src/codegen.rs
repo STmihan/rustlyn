@@ -6759,6 +6759,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // method of it, and whatever the call site named as a receiver is not
         // what it is called on: the class is where what it reads lives.
         let display_receiver = self.in_display(method);
+        let (receiver, seen_as) = match receiver.and_then(constrained_operand) {
+            Some(operand) => (Some(operand), receiver.map(|value| &value.ty)),
+            None => (receiver, None),
+        };
         let value_receiver = receiver
             .filter(|receiver| !is_type_name(receiver))
             .filter(|_| display_receiver.is_none());
@@ -6846,7 +6850,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         } else {
             None
         };
-        let through = receiver.map(|value| &value.ty).or(standing_in.as_ref());
+        let through = seen_as
+            .or(receiver.map(|value| &value.ty))
+            .or(standing_in.as_ref());
         let token = if let Some((_, construction)) = &constrained_type {
             self.constraint_member(method, construction)?
         } else if let Some((_, construction)) = &constrained_static {
@@ -12710,6 +12716,21 @@ fn constant_condition(condition: &BoundExpression) -> Option<bool> {
 
 fn is_type_name(expression: &BoundExpression) -> bool {
     matches!(expression.kind, BoundExpressionKind::TypeExpression(_))
+}
+
+/// The value of a type parameter behind a call's receiver that the binder
+/// made one of its interfaces, to say which construction the method is of:
+/// `t.M("")` on a `T : IOne<int>, IOne<string>`. The call is made on the
+/// variable, `constrained.`, and not on a box of what it holds.
+pub(crate) fn constrained_operand(receiver: &BoundExpression) -> Option<&BoundExpression> {
+    match &receiver.kind {
+        BoundExpressionKind::Conversion {
+            operand,
+            conversion: ConversionKind::Boxing,
+            written: false,
+        } if matches!(operand.ty, Type::TypeParameter(_)) => Some(operand),
+        _ => None,
+    }
 }
 
 /// Whether a type names a type parameter of some method other than this one.

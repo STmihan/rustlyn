@@ -445,9 +445,15 @@ impl Bound {
     }
 }
 
+/// A candidate, and which construction of the interface declaring it the call
+/// reaches it through, where the receiver has several: an `IBoth : IOne<int>,
+/// IOne<string>` has two `IOne<T>.M(T)`, told apart by nothing else. `None`
+/// is the construction the receiver's type alone leads to.
+type Seen = (SymbolId, Option<Type>);
+
 /// A candidate settled through its lambdas, ready to be committed to.
 struct ThroughLambdas {
-    candidate: SymbolId,
+    candidate: Seen,
     type_parameters: Vec<SymbolId>,
     /// The parameters with every type argument filled in.
     parameters: Vec<Type>,
@@ -494,6 +500,14 @@ struct Resolved {
     type_arguments: Vec<Type>,
     /// The same, as a substitution to apply to the signature.
     substitution: HashMap<SymbolId, Type>,
+    /// The construction the method is reached through; see [`Seen`].
+    through: Option<Type>,
+}
+
+impl Resolved {
+    fn seen(&self) -> Seen {
+        (self.method, self.through.clone())
+    }
 }
 
 impl<'a> BodyBinder<'a> {

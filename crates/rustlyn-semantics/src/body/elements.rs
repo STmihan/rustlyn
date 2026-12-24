@@ -653,7 +653,7 @@ impl BodyBinder<'_> {
                 // better, as two methods do.
                 if skip == 0 && names.iter().all(Option::is_none) {
                     self.report_if_ambiguous(
-                        indexer,
+                        &(indexer, None),
                         &indexers,
                         &indices,
                         &other,

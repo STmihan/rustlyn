@@ -26,7 +26,7 @@ use rustlyn_semantics::{
 };
 use rustlyn_text::TextSpan;
 
-use crate::codegen::{BodyEmitter, DisplayAt};
+use crate::codegen::{BodyEmitter, DisplayAt, constrained_operand};
 use crate::emitter::{
     Closure, ClosureHost, DisplayClass, DisplayView, EmitError, Emitter, FieldPlan, MachineKey,
     MethodPlan, MethodSource, ParameterPlan, TypePlan,
@@ -4506,6 +4506,17 @@ impl Spiller<'_> {
                 if writes_variable(target, value)
         );
         let mut children = children_mut(expression);
+        // A type parameter's value seen as one of its interfaces, to say
+        // which construction the method is of, is still the variable the
+        // call is made on: what is kept is that, and not a box of it.
+        if has_receiver
+            && children
+                .first()
+                .is_some_and(|first| constrained_operand(first).is_some())
+            && let BoundExpressionKind::Conversion { operand, .. } = &mut children.remove(0).kind
+        {
+            children.insert(0, operand);
+        }
         let Some(last) = children.iter().rposition(|child| self.holds(child)) else {
             return Ok(());
         };
