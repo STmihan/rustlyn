@@ -16962,6 +16962,52 @@ static class Program
 }
 
 #[test]
+fn an_in_parameter_is_forwarded_by_the_overload_that_answers_the_interface() {
+    // Which overload answers `I<int>.M(in T)` is known only once the
+    // construction says what `T` is; an overload that answers nothing leaves
+    // a default implementation alone; and an explicit implementation speaks
+    // for its own interface, not for another's member of the same name.
+    check(
+        "InForwarderOverloads",
+        r#"
+using System;
+public interface I<T> { void M(in T x); void G<U>(in T x, U u); }
+public class C : I<int>
+{
+    public void M(in string x) => Console.WriteLine("M string");
+    public void M(int x) => Console.WriteLine("M by value");
+    public void M(in int x) => Console.WriteLine("M int");
+    public void G<U>(in string x, U u) => Console.WriteLine("G string");
+    public void G<U>(in int x, U u) => Console.WriteLine("G int");
+}
+public interface IDefault<T> { void D(in T x) => Console.WriteLine("default"); }
+public class E : IDefault<int> { public void D(in string x) => Console.WriteLine("D string"); }
+public interface IA { void M(in int x); void G<T>(in T x); }
+public interface IB { void M(in int x); void M(in string x); void G<T>(in T x); }
+public class F : IA, IB
+{
+    void IA.M(in int x) => Console.WriteLine("IA.M");
+    public void M(in int x) => Console.WriteLine("F.M int");
+    public void M(in string x) => Console.WriteLine("F.M string");
+    void IA.G<T>(in T x) => Console.WriteLine("IA.G");
+    public void G<T>(in T x) => Console.WriteLine("F.G");
+}
+static class Program
+{
+    static void Main()
+    {
+        I<int> i = new C(); i.M(1); i.G(1, "u");
+        ((IDefault<int>)new E()).D(1);
+        IA a = new F(); a.M(1); a.G(1);
+        IB b = new F(); b.M(1); b.M("s"); b.G(1);
+    }
+}
+"#,
+        "M int\nG int\ndefault\nIA.M\nIA.G\nF.M int\nF.M string\nF.G\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.

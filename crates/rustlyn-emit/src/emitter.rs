@@ -9917,13 +9917,69 @@ impl Emitter<'_> {
                 .as_parameter()
                 .map(|detail| detail.ref_kind)
         };
+        // `Find<TEq>(TEq)` of a class answers `Find<TOther>(TOther)` of the
+        // interface: each method has type parameters of its own.
+        let generics = |member: SymbolId| -> &[SymbolId] {
+            symbols
+                .get(member)
+                .as_method()
+                .map(|detail| detail.type_parameters.as_slice())
+                .unwrap_or_default()
+        };
+        let (own, others) = (generics(member), generics(declared));
+        let renamed: HashMap<SymbolId, Type> = others
+            .iter()
+            .zip(own)
+            .map(|(theirs, ours)| (*theirs, Type::TypeParameter(*ours)))
+            .collect();
+        let asked = |member: SymbolId| self.member_type(member, interface).substitute(&renamed);
         let (mine, theirs) = (parameters(member), parameters(declared));
-        seen(member) == self.member_type(declared, interface)
+        own.len() == others.len()
             && mine.len() == theirs.len()
+            && same_return(&seen(member), &asked(declared))
             && mine.iter().zip(&theirs).all(|(mine, theirs)| {
-                ref_kind(*mine) == ref_kind(*theirs)
-                    && seen(*mine) == self.member_type(*theirs, interface)
+                ref_kind(*mine) == ref_kind(*theirs) && same_return(&seen(*mine), &asked(*theirs))
             })
+    }
+
+    /// The member a type declares itself that answers an interface's
+    /// `member` implicitly: of the same name, taking and giving back exactly
+    /// what it does through `interface`.
+    fn implicit_implementation(
+        &self,
+        class: SymbolId,
+        member: SymbolId,
+        interface: &Type,
+    ) -> Option<SymbolId> {
+        let symbols = self.compilation.symbols();
+        let wanted = symbols.get(member);
+        symbols
+            .lookup(class, &wanted.name)
+            .iter()
+            .copied()
+            .find(|candidate| {
+                let found = symbols.get(*candidate);
+                found.kind == wanted.kind
+                    && found.modifiers.contains(Modifiers::STATIC)
+                        == wanted.modifiers.contains(Modifiers::STATIC)
+                    && self.same_signature(*candidate, member)
+                    && self.answers_exactly(*candidate, member, interface)
+            })
+    }
+
+    /// Whether a type implements an interface's `member` explicitly:
+    /// `void I.M()` answers `I.M` and leaves the `M` of another interface,
+    /// and another overload of `I`'s, to a public `M`.
+    fn answered_explicitly(&self, class: SymbolId, member: SymbolId, interface: &Type) -> bool {
+        let symbols = self.compilation.symbols();
+        let suffix = format!(".{}", symbols.get(member).name);
+        symbols.get(class).members.iter().any(|other| {
+            symbols.get(*other).name.ends_with(&suffix)
+                && self
+                    .explicit_interface(*other)
+                    .is_some_and(|named| same_return(&named, interface))
+                && self.interface_member(*other, interface) == Some(member)
+        })
     }
 
     /// Whether two members could be the same member of the same type.
@@ -12778,6 +12834,23 @@ impl Emitter<'_> {
             && self.in_attribute_type(left) != self.in_attribute_type(right)
     }
 
+    /// Whether the signatures of an interface's member and of the one that
+    /// answers it differ in the modifiers on an `in` parameter or on a `ref
+    /// readonly` return, which the runtime matches by and C# does not.
+    fn signature_modifiers_differ(&self, member: SymbolId, implementation: SymbolId) -> bool {
+        let symbols = self.compilation.symbols();
+        match (
+            member_parameters(symbols, member),
+            member_parameters(symbols, implementation),
+        ) {
+            (Some(wanted), Some(found)) => {
+                self.in_modifiers_differ(wanted, found)
+                    || self.return_modifier_differs(member, implementation)
+            }
+            _ => false,
+        }
+    }
+
     /// Whether a method that implements an interface member implicitly is
     /// answered through a forwarding method (see [`MethodSource::Forwarding`]):
     /// it is then a method of its own and not the slot, as Roslyn writes it.
@@ -12786,35 +12859,21 @@ impl Emitter<'_> {
         let Some(class) = symbols.get(method).container else {
             return false;
         };
-        let Some(found) = symbols.get(method).as_method() else {
-            return false;
-        };
-        let name = symbols.get(method).name.clone();
-        let explicit = format!(".{name}");
-        if symbols
-            .get(class)
-            .members
-            .iter()
-            .any(|other| symbols.get(*other).name.ends_with(&explicit))
-        {
-            return false;
-        }
-        self.implemented_interfaces(class)
-            .iter()
-            .filter_map(Type::symbol)
-            .any(|interface| {
-                symbols.get(interface).members.iter().any(|member| {
-                    let symbol = symbols.get(*member);
-                    symbol.kind == SymbolKind::Method
-                        && symbol.name == name
-                        && !symbol.modifiers.contains(Modifiers::STATIC)
-                        && self.same_signature(method, *member)
-                        && symbol.as_method().is_some_and(|wanted| {
-                            self.in_modifiers_differ(&wanted.parameters, &found.parameters)
-                                || self.return_modifier_differs(*member, method)
-                        })
-                })
+        let name = &symbols.get(method).name;
+        self.implemented_interfaces(class).iter().any(|interface| {
+            let Some(declared) = interface.symbol() else {
+                return false;
+            };
+            symbols.lookup(declared, name).iter().any(|member| {
+                let symbol = symbols.get(*member);
+                symbol.kind == SymbolKind::Method
+                    && !symbol.modifiers.contains(Modifiers::STATIC)
+                    && self.same_signature(method, *member)
+                    && self.signature_modifiers_differ(*member, method)
+                    && self.answers_exactly(method, *member, interface)
+                    && !self.answered_explicitly(class, *member, interface)
             })
+        })
     }
 
     /// The methods that answer an interface member for the member of this
@@ -12838,12 +12897,6 @@ impl Emitter<'_> {
         // among them, each once and constructed as the class sees it:
         // `IIdx<!0>` under `R<T> : IDb<T>`, not `IDb`'s own `IIdx<T>`.
         let interfaces = self.implemented_interfaces(class);
-        let differs = |this: &Self, left: &[SymbolId], right: &[SymbolId]| {
-            this.in_modifiers_differ(left, right)
-        };
-        let return_differs = |this: &Self, left: SymbolId, right: SymbolId| {
-            this.return_modifier_differs(left, right)
-        };
         let mut plans = Vec::new();
         for interface in interfaces {
             let Some(declared) = interface.symbol() else {
@@ -12855,31 +12908,16 @@ impl Emitter<'_> {
                 if symbol.modifiers.contains(Modifiers::STATIC) {
                     continue;
                 }
-                // Written explicitly, the member is answered already.
-                let explicit = format!(".{}", symbol.name);
-                if symbols
-                    .get(class)
-                    .members
-                    .iter()
-                    .any(|other| symbols.get(*other).name.ends_with(&explicit))
-                {
-                    continue;
-                }
-                let Some(implementation) = symbols
-                    .lookup(class, &symbol.name)
-                    .iter()
-                    .copied()
-                    .find(|candidate| {
-                        symbols.get(*candidate).kind == symbol.kind
-                            && !symbols
-                                .get(*candidate)
-                                .modifiers
-                                .contains(Modifiers::STATIC)
-                            && self.same_signature(*candidate, member)
-                    })
+                let Some(implementation) = self.implicit_implementation(class, member, &interface)
                 else {
                     continue;
                 };
+                // Written explicitly, the member is answered already.
+                if !self.signature_modifiers_differ(member, implementation)
+                    || self.answered_explicitly(class, member, &interface)
+                {
+                    continue;
+                }
                 match symbol.kind {
                     SymbolKind::Method => {
                         let (Some(wanted), Some(found)) =
@@ -12887,11 +12925,6 @@ impl Emitter<'_> {
                         else {
                             continue;
                         };
-                        if !differs(self, &wanted.parameters, &found.parameters)
-                            && !return_differs(self, member, implementation)
-                        {
-                            continue;
-                        }
                         let Some(target) = self.methods.get(&implementation).copied() else {
                             continue;
                         };
@@ -12946,11 +12979,6 @@ impl Emitter<'_> {
                         ) else {
                             continue;
                         };
-                        if !differs(self, &wanted.parameters, &found.parameters)
-                            && !return_differs(self, member, implementation)
-                        {
-                            continue;
-                        }
                         let ty = self.type_of(implementation);
                         let name = if wanted.is_indexer {
                             "Item".to_string()
