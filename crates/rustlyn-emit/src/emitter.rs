@@ -123,7 +123,8 @@ pub(crate) enum MethodSource {
     /// `member`'s, the interface's. In a generic class the call names the
     /// method on the class's own construction, `implementation` being that
     /// method, since a `MethodDef` of a generic type cannot be called
-    /// directly.
+    /// directly; a generic method is called with the forwarder's own type
+    /// parameters.
     Forwarding {
         target: Token,
         member: SymbolId,
@@ -9440,6 +9441,13 @@ impl Emitter<'_> {
                         .overridden_method(symbol)
                         .and_then(|base| self.compilation.symbols().get(base).as_method())
                         .map(|detail| detail.type_parameters.clone()),
+                    // A forwarder's are named as the interface names them.
+                    MethodSource::Forwarding { member, .. } => self
+                        .compilation
+                        .symbols()
+                        .get(member)
+                        .as_method()
+                        .map(|detail| detail.type_parameters.clone()),
                     _ => None,
                 };
                 for (number, own) in method.type_parameters.clone().iter().enumerate() {
@@ -12781,9 +12789,6 @@ impl Emitter<'_> {
         let Some(found) = symbols.get(method).as_method() else {
             return false;
         };
-        if !found.type_parameters.is_empty() {
-            return false;
-        }
         let name = symbols.get(method).name.clone();
         let explicit = format!(".{name}");
         if symbols
@@ -12882,9 +12887,8 @@ impl Emitter<'_> {
                         else {
                             continue;
                         };
-                        if !found.type_parameters.is_empty()
-                            || !(differs(self, &wanted.parameters, &found.parameters)
-                                || return_differs(self, member, implementation))
+                        if !differs(self, &wanted.parameters, &found.parameters)
+                            && !return_differs(self, member, implementation)
                         {
                             continue;
                         }
@@ -12920,7 +12924,9 @@ impl Emitter<'_> {
                             instance: true,
                             return_type: self.type_of(implementation),
                             parameters,
-                            type_parameters: Vec::new(),
+                            // A generic method's forwarder is as generic, in
+                            // terms of the parameters its signature is in.
+                            type_parameters: found.type_parameters.clone(),
                             impl_flags: 0,
                             signature: None,
                         });

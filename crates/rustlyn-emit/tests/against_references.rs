@@ -16904,6 +16904,64 @@ static class Program
 }
 
 #[test]
+fn a_generic_method_forwards_an_in_parameter_to_its_interface() {
+    // The forwarder of a generic method is as generic as it, constraints and
+    // all: on a generic struct, called constrained and boxed, and on a plain
+    // one with two overloads and a `ref readonly` return.
+    check(
+        "GenericMethodInForwarder",
+        r#"
+using System;
+public interface IEq<T> { bool Eq(T a, T b); }
+public struct IntEq : IEq<int> { public bool Eq(int a, int b) => a == b; }
+public interface IList2<T>
+{
+    int Add(in T item);
+    int Find<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>;
+}
+public struct L<T, TStack> : IList2<T> where TStack : struct
+{
+    T last; int count;
+    public int Add(in T item) { last = item; return count++; }
+    public int Find<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => eq.Eq(item, last) ? 7 : -1;
+}
+public interface IHandler { void Hit(int x); }
+public struct Handler : IHandler { public int Total; public void Hit(int x) { Total += x; } }
+public interface IShape
+{
+    void Ray<T>(in int pose, in long ray, ref float t, ref T handler) where T : struct, IHandler;
+    void Ray<T>(in int pose, ref string rays, ref T handler) where T : struct, IHandler;
+    ref readonly int At<T>(in T index);
+}
+public struct Shape : IShape
+{
+    static int held = 3;
+    public void Ray<T>(in int pose, in long ray, ref float t, ref T handler) where T : struct, IHandler { handler.Hit(pose + (int)ray); t = 2; }
+    public void Ray<T>(in int pose, ref string rays, ref T handler) where T : struct, IHandler { handler.Hit(pose * 100); rays = "z"; }
+    public ref readonly int At<T>(in T index) => ref held;
+}
+static class Program
+{
+    static int Find<TList>(ref TList list) where TList : IList2<int> { list.Add(5); return list.Find<IntEq>(5) * 10 + list.Find<IntEq>(6); }
+    static void Main()
+    {
+        var list = new L<int, long>();
+        Console.WriteLine(Find(ref list));
+        IList2<int> boxed = list;
+        Console.WriteLine(boxed.Find<IntEq>(5));
+        IShape shape = new Shape();
+        var handler = new Handler(); float t = 0; string rays = "a";
+        shape.Ray(1, 2, ref t, ref handler);
+        shape.Ray(4, ref rays, ref handler);
+        Console.WriteLine(handler.Total + " " + t + " " + rays + " " + shape.At("x"));
+    }
+}
+"#,
+        "69\n7\n403 2 z 3\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.

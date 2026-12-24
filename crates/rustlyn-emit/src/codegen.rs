@@ -946,6 +946,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     }
                     None => *target,
                 };
+                let target = this.forwarded_instantiation(target, method)?;
                 let arguments = method.parameters.len();
                 for position in 0..=arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
@@ -12378,6 +12379,24 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             self.emitter.check_not_static_generic(method)?;
         }
         self.method_token(method)
+    }
+
+    /// What a forwarding method calls: the method given, with the forwarder's
+    /// own type parameters for its type arguments where it is generic.
+    fn forwarded_instantiation(
+        &mut self,
+        target: Token,
+        forwarder: &MethodPlan,
+    ) -> Result<Token, EmitError> {
+        if forwarder.type_parameters.is_empty() {
+            return Ok(target);
+        }
+        let arguments: Vec<Type> = forwarder
+            .type_parameters
+            .iter()
+            .map(|parameter| Type::TypeParameter(*parameter))
+            .collect();
+        self.emitter.method_instantiation(target, &arguments)
     }
 
     /// The parameterless constructor of a type the language names by its
