@@ -541,6 +541,18 @@ impl Binder<'_> {
         if from.symbol().is_none() && to.symbol().is_none() {
             return None;
         }
+        // Nor does one lead from an interface or to one, not even where an
+        // operator of a generic type is constructed to: what converts to an
+        // interface is the same object seen another way. As Roslyn, both
+        // ends are looked at, and not what the operator itself takes and
+        // gives.
+        let symbols = self.compilation().symbols();
+        if [from, to].into_iter().any(|ty| {
+            ty.symbol()
+                .is_some_and(|symbol| symbols.get(symbol).type_kind() == Some(TypeKind::Interface))
+        }) {
+            return None;
+        }
         let key = (from.clone(), to.clone());
         if let Some(cached) = self.compilation().cached_conversion(&key) {
             return cached;

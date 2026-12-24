@@ -1625,6 +1625,25 @@ fn a_long_chain_of_additions_binds_in_time_proportional_to_it() {
     );
 }
 
+/// No conversion a type declares leads from an interface or to one, not even
+/// one of a generic type constructed over the interface; what a conversion
+/// takes may be an interface, where the value given is not of one.
+#[test]
+fn no_declared_conversion_leads_from_an_interface_or_to_one() {
+    let source = "
+        interface I { }
+        class Impl : I { }
+        struct Value : I { }
+        class Holder<T> { public static implicit operator Holder<T>(T t) => null; }
+        class Giver { public static implicit operator Impl(Giver g) => null; }
+        class C {
+            Holder<I> FromInterface(I x) => x;
+            I ToInterface(Giver x) => x;
+            Holder<I> FromValue(Value x) => x;
+        }";
+    assert_eq!(codes(source), ["CS0266", "CS0266"]);
+}
+
 /// Generated code writes chains and ladders of thousands, which compile; the
 /// parser stops reading a tree it cannot hand on safely (CS8078, as Roslyn
 /// reports when it runs out of stack), and what was read is still bound.
