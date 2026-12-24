@@ -3309,6 +3309,48 @@ pub(crate) fn parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) 
     results.into_iter().map(|(_, value)| value).collect()
 }
 
+/// Runs `work` across every core for each index in `0..count`, stopping as
+/// soon as `stop()` returns true. Used by streaming queries that emit batches
+/// as individual files complete.
+pub(crate) fn parallel_for_each(
+    count: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    work: impl Fn(usize) + Sync,
+) {
+    if count == 0 || stop() {
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(count);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .name("rustlyn-worker".into())
+                    .stack_size(64 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            if stop() {
+                                break;
+                            }
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= count {
+                                break;
+                            }
+                            work(index);
+                        }
+                    })
+                    .expect("a worker thread")
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+}
+
 /// A symbol's kind, in the terms of an outline.
 fn declaration_kind(
     compilation: &Compilation,

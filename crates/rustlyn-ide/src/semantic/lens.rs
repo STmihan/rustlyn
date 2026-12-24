@@ -106,11 +106,10 @@ impl Semantic {
         // in the family of: a file that declares both an interface and its
         // implementation counts a use of either for both.
         let mut family: HashMap<SymbolId, Vec<usize>> = HashMap::new();
-        let mut derived = None;
         let in_source = |symbol: SymbolId| !self.compilation.is_from_metadata(symbol);
         let declared_unnamed = unnamed.clone();
         for (&symbol, &slot) in &slots {
-            for related in self.cascade_where(symbol, &mut derived, &in_source) {
+            for related in self.cascade_where(symbol, &in_source) {
                 let slots = family.entry(related).or_default();
                 if !slots.contains(&slot) {
                     slots.push(slot);

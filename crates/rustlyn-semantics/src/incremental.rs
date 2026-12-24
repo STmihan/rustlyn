@@ -365,6 +365,8 @@ impl Compilation {
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: self.options.clone(),
             priorities: std::sync::OnceLock::new(),
+            source_derivation: std::sync::OnceLock::new(),
+            metadata_derivation: std::sync::OnceLock::new(),
             assembly_references: self.assembly_references.clone(),
             namespaces_seen: RwLock::new(HashMap::new()),
             source_friends: self.source_friends.clone(),
@@ -456,6 +458,102 @@ impl Compilation {
                 }
             }
             let _ = compilation.priorities.set(updated);
+        }
+
+        // Incrementally carry over direct source derivation edges when no
+        // `global using` file was edited, re-resolving only the types whose
+        // base-type list lies in an edited file.
+        let global_using_edited = self
+            .global_using_trees
+            .iter()
+            .any(|tree| moves.contains_key(tree))
+            || compilation
+                .global_using_trees
+                .iter()
+                .any(|tree| moves.contains_key(tree));
+        if !global_using_edited && let Some(previous) = self.source_derivation.get() {
+            let mut affected: HashSet<crate::symbol::SymbolId> = HashSet::new();
+            let mut by_tree: HashMap<usize, Vec<(crate::symbol::SymbolId, TextSpan)>> =
+                HashMap::new();
+            for symbol in &compilation.symbols.symbols[..compilation.metadata_floor] {
+                if symbol.kind != crate::symbol::SymbolKind::NamedType
+                    || symbol.locations.is_empty()
+                {
+                    continue;
+                }
+                let Some(detail) = symbol.as_named_type() else {
+                    continue;
+                };
+                let touches_edited = detail.base_types.iter().any(|reference| {
+                    reference.loaded_symbol().is_none() && moves.contains_key(&reference.0.tree)
+                });
+                if !touches_edited {
+                    continue;
+                }
+                affected.insert(symbol.id);
+                for reference in &detail.base_types {
+                    if reference.loaded_symbol().is_none() {
+                        by_tree
+                            .entry(reference.0.tree)
+                            .or_default()
+                            .push((symbol.id, reference.0.span));
+                    }
+                }
+            }
+            if affected.is_empty() {
+                let _ = compilation.source_derivation.set(previous.clone());
+            } else {
+                let mut updated = previous.clone();
+                updated.retain(|_, derived| {
+                    derived.retain(|id| !affected.contains(id));
+                    !derived.is_empty()
+                });
+                let mut touched_bases = HashSet::new();
+                for (tree, items) in by_tree {
+                    let edges = if let Some(syntax) = new_trees.get(&tree) {
+                        compilation.direct_base_edges_in_tree(tree, syntax, &items)
+                    } else if let Some(syntax) = compilation.trees.get_ephemeral(tree) {
+                        compilation.direct_base_edges_in_tree(tree, &syntax, &items)
+                    } else {
+                        Vec::new()
+                    };
+                    for (base, derived) in edges {
+                        updated.entry(base).or_default().push(derived);
+                        touched_bases.insert(base);
+                    }
+                }
+                let equatable = compilation.type_by_metadata_name("System.IEquatable`1");
+                let union_iface =
+                    compilation.type_by_metadata_name("System.Runtime.CompilerServices.IUnion");
+                for &ty in &affected {
+                    let Some(detail) = compilation.symbols.get(ty).as_named_type() else {
+                        continue;
+                    };
+                    if matches!(
+                        detail.type_kind,
+                        Some(
+                            crate::symbol::TypeKind::Record | crate::symbol::TypeKind::RecordStruct
+                        )
+                    ) && let Some(base) = equatable
+                    {
+                        updated.entry(base).or_default().push(ty);
+                        touched_bases.insert(base);
+                    }
+                    if detail.union_declaration
+                        && let Some(base) = union_iface
+                    {
+                        updated.entry(base).or_default().push(ty);
+                        touched_bases.insert(base);
+                    }
+                }
+                for base in touched_bases {
+                    if let Some(derived) = updated.get_mut(&base) {
+                        derived.sort_unstable_by_key(|id| id.0);
+                        derived.dedup();
+                    }
+                }
+                let _ = compilation.source_derivation.set(updated);
+            }
         }
 
         drop(timing);
@@ -617,6 +715,77 @@ mod tests {
         assert!(
             !updated.trees().is_parsed(old_index),
             "untouched Old.cs must remain unparsed after incremental save"
+        );
+    }
+
+    #[test]
+    fn derivation_map_survives_snapshot_and_incremental_edits_without_parsing_untouched_files() {
+        let iface = parse(SourceText::new(
+            "Base.cs",
+            "namespace N { public interface IRoot { } public abstract class Base : IRoot { } }",
+        ));
+        let alias_user = parse(SourceText::new(
+            "Leaf.cs",
+            "using AliasBase = N.Base;\nnamespace M { public class Leaf : AliasBase { public int F() => 1; } }",
+        ));
+        let unrelated = parse(SourceText::new(
+            "Other.cs",
+            "namespace N { public class Sibling : IRoot { } }",
+        ));
+        let built = Compilation::create(vec![iface, alias_user, unrelated]);
+        let reloaded =
+            Compilation::read_snapshot(&built.write_snapshot()).expect("snapshot reads back");
+
+        let base_idx = reloaded.trees().len() - 3;
+        let leaf_idx = reloaded.trees().len() - 2;
+        let other_idx = reloaded.trees().len() - 1;
+        assert_eq!(reloaded.trees().cached_count(), 0);
+
+        let iroot = reloaded.type_by_metadata_name("N.IRoot").expect("IRoot");
+        let base = reloaded.type_by_metadata_name("N.Base").expect("Base");
+        let leaf = reloaded.type_by_metadata_name("M.Leaf").expect("Leaf");
+        let sibling = reloaded
+            .type_by_metadata_name("N.Sibling")
+            .expect("Sibling");
+
+        let direct = reloaded.derived_source_types(iroot, false);
+        assert!(
+            direct.contains(&base) && direct.contains(&sibling),
+            "{direct:?}"
+        );
+        assert!(!direct.contains(&leaf), "{direct:?}");
+
+        let transitive = reloaded.derived_source_types(iroot, true);
+        assert!(
+            transitive.contains(&base)
+                && transitive.contains(&sibling)
+                && transitive.contains(&leaf),
+            "{transitive:?}"
+        );
+        // Querying derived types after snapshot reload must not parse any file.
+        assert_eq!(reloaded.trees().cached_count(), 0);
+        assert!(!reloaded.trees().is_parsed(base_idx));
+        assert!(!reloaded.trees().is_parsed(leaf_idx));
+        assert!(!reloaded.trees().is_parsed(other_idx));
+
+        // Body edit on Leaf.cs carries over the derivation map without parsing Other.cs.
+        let edited_leaf = parse(SourceText::new(
+            "Leaf.cs",
+            "using AliasBase = N.Base;\nnamespace M { public class Leaf : AliasBase { public int F() => 42; } }",
+        ));
+        let updated = reloaded
+            .with_tree_replaced(leaf_idx, edited_leaf)
+            .expect("body edit succeeds");
+        let transitive_after = updated.derived_source_types(iroot, true);
+        assert!(
+            transitive_after.contains(&base)
+                && transitive_after.contains(&sibling)
+                && transitive_after.contains(&leaf),
+            "{transitive_after:?}"
+        );
+        assert!(
+            !updated.trees().is_parsed(other_idx),
+            "untouched Other.cs must remain unparsed after incremental save"
         );
     }
 }

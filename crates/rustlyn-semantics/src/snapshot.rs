@@ -38,7 +38,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 29;
+const FORMAT: u32 = 30;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -185,6 +185,13 @@ impl Compilation {
             out.id(*id);
             out.u32(*priority as u32);
         }
+        let mut source_derivation: Vec<_> = self.source_derivation_map().iter().collect();
+        source_derivation.sort_by_key(|(base, _)| base.0);
+        out.usize(source_derivation.len());
+        for (base, derived) in source_derivation {
+            out.id(*base);
+            out.ids(derived);
+        }
         out.finish()
     }
 
@@ -306,6 +313,13 @@ impl Compilation {
             let priority = input.u32()? as i32;
             source_priorities.insert(id, priority);
         }
+        let derivation_count = input.usize()?;
+        let mut source_derivation = HashMap::with_capacity(derivation_count);
+        for _ in 0..derivation_count {
+            let base = input.id()?;
+            let derived = input.ids()?;
+            source_derivation.insert(base, derived);
+        }
         if !input.is_eof() || symbols.symbols.len() <= global.index() {
             return None;
         }
@@ -338,6 +352,8 @@ impl Compilation {
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: crate::compilation::CompilationOptions::default(),
             priorities: std::sync::OnceLock::from(source_priorities),
+            source_derivation: std::sync::OnceLock::from(source_derivation),
+            metadata_derivation: std::sync::OnceLock::new(),
             assembly_references,
             namespaces_seen: RwLock::new(HashMap::new()),
             source_friends,
