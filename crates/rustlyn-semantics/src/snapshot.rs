@@ -38,7 +38,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 27;
+const FORMAT: u32 = 28;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -1151,10 +1151,16 @@ impl Writer {
     fn option_type_ref(&mut self, reference: Option<TypeSyntaxRef>) {
         match reference {
             None => self.u8(0),
-            Some(reference) => {
-                self.u8(1);
-                self.location(reference.0);
-            }
+            Some(reference) => match reference.loaded_symbol() {
+                Some(symbol) => {
+                    self.u8(2);
+                    self.id(symbol);
+                }
+                None => {
+                    self.u8(1);
+                    self.location(reference.0);
+                }
+            },
         }
     }
 
@@ -1384,6 +1390,7 @@ impl<'a> Reader<'a> {
         Some(match self.u8()? {
             0 => None,
             1 => Some(TypeSyntaxRef(self.location()?)),
+            2 => Some(TypeSyntaxRef::loaded(self.id()?)),
             _ => return None,
         })
     }
@@ -1561,5 +1568,28 @@ namespace Game {
             "another format"
         );
         assert!(Compilation::read_snapshot(b"nonsense").is_none());
+    }
+
+    #[test]
+    fn a_loaded_extension_type_ref_survives_a_snapshot_round_trip() {
+        let mut writer = Writer::default();
+        let loaded = TypeSyntaxRef::loaded(SymbolId(42));
+        writer.option_type_ref(Some(loaded));
+        let source = TypeSyntaxRef(Location::new(3, TextSpan::new(10, 5)));
+        writer.option_type_ref(Some(source));
+        writer.option_type_ref(None);
+
+        let mut reader = Reader {
+            bytes: &writer.bytes,
+            at: 0,
+        };
+        let read_loaded = reader
+            .option_type_ref()
+            .expect("loaded ref reads back")
+            .expect("Some");
+        assert_eq!(read_loaded.loaded_symbol(), Some(SymbolId(42)));
+        assert_eq!(reader.option_type_ref(), Some(Some(source)));
+        assert_eq!(reader.option_type_ref(), Some(None));
+        assert_eq!(reader.at, writer.bytes.len());
     }
 }
