@@ -31936,3 +31936,50 @@ class Program
          True Monday 12\n",
     );
 }
+
+/// `ma.Map` leaves out the extension methods of other receivers, and
+/// `Bind(identity)` the overloads whose delegate returns what `identity`
+/// would not. The output is `csc`'s.
+#[test]
+fn a_method_group_is_of_the_methods_its_receiver_and_its_delegate_take() {
+    check(
+        "GroupsByReceiverAndReturn",
+        r#"
+using System;
+using System.Collections.Generic;
+
+class Fail { }
+class Fin<A>
+{
+    public A Value;
+    public Fin<B> Bind<B>(Func<A, Fin<B>> f) => f(Value);
+    public Fin<A> Bind(Func<A, Fail> f) => this;
+}
+static class OfTuples { public static ValueTuple<B> Map<A, B>(this ValueTuple<A> t, Func<A, B> f) => new ValueTuple<B>(f(t.Item1)); }
+static class OfLists { public static List<B> Map<A, B>(this List<A> l, Func<A, B> f) => l.ConvertAll(x => f(x)); }
+static class OfFins { public static Fin<B> Map<A, B>(this Fin<A> l, Func<A, B> f) => new Fin<B> { Value = f(l.Value) }; }
+class Program
+{
+    static T Identity<T>(T t) => t;
+    static R Give<T, R>(Func<T, R> f, T t) => f(t);
+    static Fin<A> First<A>(List<Fin<A>> l) => l[0];
+    static List<A> First<A>(List<List<A>> l) => l[0];
+
+    static void Main()
+    {
+        var nested = new Fin<Fin<string>> { Value = new Fin<string> { Value = "inner" } };
+        Fin<string> flat = nested.Bind(Identity);
+        Console.WriteLine(flat.Value);
+        Func<Func<int, string>, List<string>> map = new List<int> { 1, 2 }.Map;
+        Console.WriteLine(string.Join(",", map(x => "m" + x)));
+        Console.WriteLine(Give(new Fin<int> { Value = 3 }.Map, (int x) => x + 0.5).Value);
+        Console.WriteLine(Give(First, new List<List<int>> { new() { 7 } })[0]);
+    }
+}
+"#,
+        "inner\n\
+         m1,m2\n\
+         3.5\n\
+         7\n",
+    );
+}

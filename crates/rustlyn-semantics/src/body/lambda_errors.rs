@@ -178,7 +178,7 @@ impl BodyBinder<'_> {
 
     /// Whether an extension method is one for this receiver, as far as the
     /// receiver alone says.
-    fn extends(&self, method: SymbolId, receiver: &Type) -> bool {
+    pub(super) fn extends(&self, method: SymbolId, receiver: &Type) -> bool {
         let symbols = self.binder.compilation().symbols();
         let Some(detail) = symbols
             .get(method)
@@ -191,9 +191,11 @@ impl BodyBinder<'_> {
             return false;
         };
         let wanted = self.binder.type_of(*first, &mut Diagnostics::new());
+        let wanted = wanted.value();
         let mut inferred = std::collections::HashMap::new();
-        self.infer_into(&wanted, receiver, &detail.type_parameters, &mut inferred);
-        self.binder
-            .converts_implicitly(receiver, &wanted.substitute(&inferred))
+        self.infer_into(wanted, receiver, &detail.type_parameters, &mut inferred);
+        let wanted = wanted.substitute(&inferred);
+        self.binder.converts_implicitly(receiver, &wanted)
+            && self.receiver_converts(receiver, &wanted)
     }
 }

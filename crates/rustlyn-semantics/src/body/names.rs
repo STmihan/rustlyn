@@ -318,10 +318,21 @@ impl BodyBinder<'_> {
         {
             return None;
         }
+        // The group is of the methods that extend the receiver, of all that
+        // go by the name; where none does, they are what the error is about.
+        let extending: Vec<SymbolId> = extensions
+            .iter()
+            .copied()
+            .filter(|method| self.extends(*method, &receiver.ty))
+            .collect();
         Some(BoundExpression::new(
             BoundExpressionKind::MethodGroup {
                 receiver: Some(Box::new(receiver.clone())),
-                candidates: extensions,
+                candidates: if extending.is_empty() {
+                    extensions
+                } else {
+                    extending
+                },
             },
             Type::Error,
             span,

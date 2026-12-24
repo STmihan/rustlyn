@@ -1498,6 +1498,13 @@ impl BodyBinder<'_> {
                 .type_parameters
                 .iter()
                 .any(|parameter| !inferred.contains_key(parameter))
+                || !self.satisfies_constraints(&detail.type_parameters, &inferred)
+                || parameters.iter().zip(taken).any(|(parameter, given)| {
+                    !given.is_error()
+                        && !self
+                            .binder
+                            .converts_implicitly(given, &parameter.substitute(&inferred))
+                })
             {
                 continue;
             }
@@ -1592,6 +1599,7 @@ impl BodyBinder<'_> {
                     })
                     && self.group_return_fits(*method, parameter, &wanted_return)
                     && self.generic_method_takes(detail, skip, &taken)
+                    && self.generic_method_gives(*method, detail, skip, &taken, &wanted_return)
                     // A method takes what a delegate hands it by identity or
                     // reference conversion (§10.8), and `dynamic` has only
                     // `object` for either: `F(string)` is no `In<dynamic>`.
@@ -1647,6 +1655,44 @@ impl BodyBinder<'_> {
                     .iter()
                     .any(|parameter| mentions_any(parameter, std::slice::from_ref(own)))
         })
+    }
+
+    /// Whether what a generic method of a group returns, once what a delegate
+    /// hands it says what its type parameters are, is what the delegate
+    /// returns: the `identity` of a `Func<R, Fail>` would give an `R`.
+    fn generic_method_gives(
+        &self,
+        method: SymbolId,
+        detail: &crate::symbol::Method,
+        skip: usize,
+        taken: &[Type],
+        wanted: &Type,
+    ) -> bool {
+        let settled = |ty: &Type| !ty.is_error() && !self.mentions_foreign_type_parameter(ty);
+        if detail.type_parameters.is_empty()
+            || skip != 0
+            || !settled(wanted)
+            || !taken.iter().all(settled)
+        {
+            return true;
+        }
+        let Some(gives) = self
+            .group_member_return(&[method], None, taken, &[])
+            .filter(settled)
+        else {
+            return true;
+        };
+        match (&gives, wanted) {
+            (Type::Void, Type::Void) => true,
+            (Type::Void, _) | (_, Type::Void) => false,
+            _ => {
+                self.identical(&gives, wanted)
+                    || (self.binder.held_by_reference(&gives)
+                        && self.binder.held_by_reference(wanted)
+                        && self.binder.converts_implicitly(&gives, wanted)
+                        && self.binder.implicit_operator(&gives, wanted).is_none())
+            }
+        }
     }
 
     /// How much of the body has been built, for undoing a speculative binding.
