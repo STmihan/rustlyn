@@ -418,7 +418,7 @@ impl BodyBinder<'_> {
                     self.takes_a_function_here(parameter) && arity_fits(*arity, parameter, symbols)
                 }
                 BranchFunction::Group(methods, closed) => {
-                    self.group_fits(methods, *closed, parameter)
+                    self.group_fits(methods, *closed, &[], parameter)
                 }
             })
         })
@@ -2337,6 +2337,7 @@ impl BodyBinder<'_> {
                                         || self.group_fits(
                                             group_methods.get(index).map_or(&[], Vec::as_slice),
                                             group_closed.get(index).copied().unwrap_or(false),
+                                            written_type_arguments(evidence, index),
                                             parameter,
                                         ))))
                             && self.functions_fit(functions, index, parameter)
@@ -2397,6 +2398,7 @@ impl BodyBinder<'_> {
                                         || self.group_fits(
                                             group_methods.get(index).map_or(&[], Vec::as_slice),
                                             group_closed.get(index).copied().unwrap_or(false),
+                                            written_type_arguments(evidence, index),
                                             parameter,
                                         ))))
                     })
@@ -3917,5 +3919,14 @@ pub(super) fn mentions_any(ty: &Type, parameters: &[SymbolId]) -> bool {
             .any(|element| mentions_any(&element.ty, parameters)),
         Type::FunctionPointer(pointer) => pointer.types().any(|ty| mentions_any(ty, parameters)),
         Type::Null | Type::Void | Type::Error | Type::Dynamic => false,
+    }
+}
+
+/// The type arguments written on a method group among the arguments, as in
+/// `Fail<A>`.
+fn written_type_arguments(evidence: &Evidence, index: usize) -> &[Type] {
+    match evidence.inference.get(index) {
+        Some(InferenceArgument::Group { explicit, .. }) => explicit,
+        _ => &[],
     }
 }

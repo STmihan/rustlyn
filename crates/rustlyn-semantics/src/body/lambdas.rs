@@ -97,6 +97,10 @@ impl BodyBinder<'_> {
         let explicit = self.group_type_arguments(span);
         let mut exact: Vec<(Seen, Vec<Type>)> = Vec::new();
         let mut widened: Vec<(Seen, Vec<Type>, Vec<Type>)> = Vec::new();
+        // Those of them that give back what the delegate does: the others
+        // are candidates only where there is none (C# 7.3).
+        let wanted_return = self.member_type(invoke, target);
+        let mut suiting: Vec<Seen> = Vec::new();
         // A delegate that returns by reference takes a method returning a
         // reference to exactly its type, and nothing else (§10.8).
         let by_ref = |member: SymbolId| {
@@ -241,6 +245,18 @@ impl BodyBinder<'_> {
                         .map(|parameter| parameter.substitute(&inferred))
                         .collect();
                 }
+                let gives = {
+                    let substitution: HashMap<SymbolId, Type> = own
+                        .iter()
+                        .copied()
+                        .zip(type_arguments.iter().cloned())
+                        .collect();
+                    self.member_type(candidate, &through)
+                        .substitute(&substitution)
+                };
+                if self.returned_as(&gives, &wanted_return) {
+                    suiting.push(seen.clone());
+                }
                 // `F<(int, dynamic)>` is an `Action<(int X, object Y)>`: the
                 // names and the `dynamic` are the compiler's, not the type's.
                 if declared == wanted
@@ -265,6 +281,15 @@ impl BodyBinder<'_> {
                     widened.push((seen, type_arguments, declared));
                 }
             }
+        }
+        if exact
+            .iter()
+            .map(|(seen, _)| seen)
+            .chain(widened.iter().map(|(seen, _, _)| seen))
+            .any(|seen| suiting.contains(seen))
+        {
+            exact.retain(|(seen, _)| suiting.contains(seen));
+            widened.retain(|(seen, _, _)| suiting.contains(seen));
         }
         // `[OverloadResolutionPriority]` puts out the lower ones of what the
         // delegate's parameters reach, the exact and the widened alike.
@@ -313,7 +338,22 @@ impl BodyBinder<'_> {
                     .as_method()
                     .is_some_and(|detail| detail.type_parameters.is_empty())
             })
-            .or(exact.first())
+            // Of generic ones, the one whose parameters say most.
+            .or_else(|| {
+                exact.iter().min_by_key(|((method, _), _)| {
+                    let Some(detail) = symbols.get(*method).as_method() else {
+                        return 0;
+                    };
+                    detail
+                        .parameters
+                        .iter()
+                        .map(|parameter| {
+                            let written = self.binder.type_of(*parameter, &mut Diagnostics::new());
+                            generality(&written, &detail.type_parameters, 0)
+                        })
+                        .sum::<usize>()
+                })
+            })
             .cloned();
         let Some(((method, through), type_arguments)) = exact.or(widened) else {
             if let Some((on, name)) = fallback {
@@ -336,6 +376,44 @@ impl BodyBinder<'_> {
             }
             return BoundExpression::error(span);
         };
+        // What the method gives back has to be what the delegate does.
+        if !suiting.contains(&(method, through.clone())) {
+            let substitution: HashMap<SymbolId, Type> = symbols
+                .get(method)
+                .as_method()
+                .map(|detail| detail.type_parameters.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .zip(type_arguments.iter().cloned())
+                .collect();
+            let seen_on = through
+                .clone()
+                .or_else(|| receiver_type.clone().filter(|ty| !ty.is_error()))
+                .unwrap_or(Type::Void);
+            let gives = self
+                .member_type(method, &seen_on)
+                .value()
+                .substitute(&substitution);
+            if !gives.is_error()
+                && !wanted_return.is_error()
+                && !self.mentions_foreign_type_parameter(&wanted_return)
+            {
+                let frame: HashMap<SymbolId, Type> = self
+                    .substitution_for(method, &seen_on)
+                    .into_iter()
+                    .chain(substitution)
+                    .collect();
+                let member =
+                    crate::checks::member_display(self.binder.compilation(), method, &frame, None);
+                let shown = self.display(&gives);
+                self.report(
+                    rustlyn_diagnostics::ErrorCode::ErrBadRetType,
+                    span,
+                    &[&member, &shown],
+                );
+                return BoundExpression::error(span);
+            }
+        }
         // A delegate closed over a value would close over a copy of it, and
         // an extension method on a value type gets none (CS1113): `x.Goo`
         // with `x` an `int` makes no delegate.
@@ -820,8 +898,9 @@ impl BodyBinder<'_> {
         arguments: &mut [BoundExpression],
         receiver: &Type,
         explicit: &[Type],
+        extension: bool,
     ) -> Option<Resolved> {
-        self.settle_through_lambdas(candidates, arguments, receiver, explicit)
+        self.settle_through_lambdas(candidates, arguments, receiver, explicit, extension)
             .map(|(_, found)| self.commit_through_lambdas(found, arguments))
     }
 
@@ -835,6 +914,7 @@ impl BodyBinder<'_> {
         arguments: &[BoundExpression],
         receiver: &Type,
         explicit: &[Type],
+        extension: bool,
     ) -> Option<(Fit, ThroughLambdas)> {
         if !arguments
             .iter()
@@ -958,6 +1038,13 @@ impl BodyBinder<'_> {
             if type_parameters
                 .iter()
                 .any(|parameter| inferred.get(parameter).is_none_or(Type::is_error))
+            {
+                continue;
+            }
+            // As in `resolve_call_without`: one method that is all there is
+            // to call is called, and its constraints reported on.
+            if (extension || candidates.len() > 1)
+                && !self.satisfies_constraints(&type_parameters, &inferred)
             {
                 continue;
             }
@@ -1449,6 +1536,9 @@ impl BodyBinder<'_> {
             );
         }
         let symbols = self.binder.compilation().symbols();
+        // Of those that take it, the one whose parameters say most:
+        // `Any<A>(List<Fork<A>>)` before `Any<A>(List<A>)` (§12.6.4.5).
+        let mut best: Option<(usize, Type)> = None;
         for method in group {
             let Some(detail) = symbols.get(*method).as_method() else {
                 continue;
@@ -1508,16 +1598,31 @@ impl BodyBinder<'_> {
             {
                 continue;
             }
-            let mut sink = Diagnostics::new();
-            return Some(
-                self.binder
-                    .type_of(*method, &mut sink)
+            let how_generic = detail
+                .parameters
+                .iter()
+                .skip(skip)
+                .map(|parameter| {
+                    let written = self.binder.type_of(*parameter, &mut Diagnostics::new());
+                    generality(&written, &detail.type_parameters, 0)
+                })
+                .sum();
+            if best
+                .as_ref()
+                .is_some_and(|(known, _)| *known <= how_generic)
+            {
+                continue;
+            }
+            let returns = self.binder.type_of(*method, &mut Diagnostics::new());
+            best = Some((
+                how_generic,
+                returns
                     .value()
                     .substitute(&substitution)
                     .substitute(&inferred),
-            );
+            ));
         }
-        None
+        best.map(|(_, returns)| returns)
     }
 
     /// What the method of a group written with type arguments returns,
@@ -1565,7 +1670,14 @@ impl BodyBinder<'_> {
     /// delegates of three and of five parameters, and which `EnqueueLocal`
     /// was meant is settled by counting: a group becomes a delegate only
     /// through a method that takes as many arguments as the delegate does.
-    pub(super) fn group_fits(&self, group: &[SymbolId], closed: bool, parameter: &Type) -> bool {
+    /// `explicit` are the type arguments written on it, if any.
+    pub(super) fn group_fits(
+        &self,
+        group: &[SymbolId],
+        closed: bool,
+        explicit: &[Type],
+        parameter: &Type,
+    ) -> bool {
         let symbols = self.binder.compilation().symbols();
         if !self.takes_a_function_here(parameter) {
             return false;
@@ -1599,7 +1711,14 @@ impl BodyBinder<'_> {
                     })
                     && self.group_return_fits(*method, parameter, &wanted_return)
                     && self.generic_method_takes(detail, skip, &taken)
-                    && self.generic_method_gives(*method, detail, skip, &taken, &wanted_return)
+                    && self.generic_method_gives(
+                        *method,
+                        detail,
+                        skip,
+                        &taken,
+                        explicit,
+                        &wanted_return,
+                    )
                     // A method takes what a delegate hands it by identity or
                     // reference conversion (§10.8), and `dynamic` has only
                     // `object` for either: `F(string)` is no `In<dynamic>`.
@@ -1666,6 +1785,7 @@ impl BodyBinder<'_> {
         detail: &crate::symbol::Method,
         skip: usize,
         taken: &[Type],
+        explicit: &[Type],
         wanted: &Type,
     ) -> bool {
         let settled = |ty: &Type| !ty.is_error() && !self.mentions_foreign_type_parameter(ty);
@@ -1677,20 +1797,31 @@ impl BodyBinder<'_> {
             return true;
         }
         let Some(gives) = self
-            .group_member_return(&[method], None, taken, &[])
+            .group_member_return(&[method], None, taken, explicit)
             .filter(settled)
         else {
             return true;
         };
-        match (&gives, wanted) {
+        self.returned_as(&gives, wanted)
+    }
+
+    /// Whether a method that returns `gives` may stand for a delegate that
+    /// returns `wanted`: by identity or a reference conversion (§10.8).
+    fn returned_as(&self, gives: &Type, wanted: &Type) -> bool {
+        match (gives, wanted) {
             (Type::Void, Type::Void) => true,
             (Type::Void, _) | (_, Type::Void) => false,
             _ => {
-                self.identical(&gives, wanted)
-                    || (self.binder.held_by_reference(&gives)
+                self.identical(gives, wanted)
+                    || self.binder.identity_converts(gives, wanted)
+                    || (self.binder.held_by_reference(gives)
                         && self.binder.held_by_reference(wanted)
-                        && self.binder.converts_implicitly(&gives, wanted)
-                        && self.binder.implicit_operator(&gives, wanted).is_none())
+                        && self.binder.converts_implicitly(gives, wanted)
+                        // Not through an operator, but for what needs none:
+                        // `string` declares one, and is an `object` anyway.
+                        && (self.binder.object_type().as_ref() == Some(wanted)
+                            || self.binder.inherits_from_public(gives, wanted)
+                            || self.binder.implicit_operator(gives, wanted).is_none()))
             }
         }
     }
@@ -2548,7 +2679,7 @@ impl BodyBinder<'_> {
                 )
                 .filter(|resolved| !unsettled(resolved));
         }
-        self.resolve_through_lambdas(candidates, arguments, receiver, explicit)
+        self.resolve_through_lambdas(candidates, arguments, receiver, explicit, extension)
             .or(weak)
             .or(first)
     }

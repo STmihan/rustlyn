@@ -31983,3 +31983,96 @@ class Program
          7\n",
     );
 }
+
+/// `Select` of a nearer namespace asks for an `F : Functor<F>` and is
+/// passed over, lambda or not; a method group gives its most specific
+/// overload to inference. The output is `csc`'s.
+#[test]
+fn a_lone_nearer_extension_method_whose_constraint_is_broken_gives_way() {
+    check(
+        "NearerExtensionThatDoesNotApply",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Near
+{
+    public interface K<F, A> { }
+    public interface Functor<F> { }
+    public class Range { }
+    public class Range<A> : K<Range, A>, IEnumerable<A>
+    {
+        public IEnumerator<A> GetEnumerator() { yield return default; }
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+    public class Fork<A> { public A Value; }
+    public static class FunctorExtensions
+    {
+        public static K<F, B> Select<F, A, B>(this K<F, A> k, Func<A, B> f) where F : Functor<F> => null;
+        public static string Only<T>(this T t, Func<T, int> f) where T : class => "class";
+    }
+    class Program
+    {
+        static A Any<A>(List<A> forks) => forks[0];
+        static A Any<A>(List<Fork<A>> forks) => forks[0].Value;
+        static R Give<T, R>(T t, Func<T, R> f) => f(t);
+
+        static void Main()
+        {
+            foreach (var s in new Range<int>().Select(x => "lambda" + x)) Console.WriteLine(s);
+            Func<int, string> f = x => "delegate" + x;
+            foreach (var s in new Range<int>().Select(f)) Console.WriteLine(s);
+            Console.WriteLine(5.Only(x => x) + " " + "s".Only(x => 1));
+            Console.WriteLine(Give(new List<Fork<int>> { new Fork<int> { Value = 4 } }, Any) + 1);
+        }
+    }
+}
+static class Far { public static string Only<T>(this T t, Func<T, int> f) => "any" + f(t); }
+"#,
+        "lambda0\n\
+         delegate0\n\
+         any5 class\n\
+         5\n",
+    );
+}
+
+/// Overloads that return something else are no candidates (C# 7.3), and of
+/// generic ones the most specific is taken. The output is `csc`'s.
+#[test]
+fn a_method_group_becomes_a_delegate_through_a_method_that_returns_what_it_does() {
+    check(
+        "GroupsByReturn",
+        r#"
+using System;
+using System.Collections.Generic;
+
+class Program
+{
+    static int F(object o) => 1;
+    static string F(string s) => "s";
+    static T Same<T>(T t) => t;
+    static List<T> Of<T>(T t) => new List<T> { t };
+    static T Of<T>(T t, int d = 0) => t;
+    static object R(string s) => "r" + s;
+    static string R(object s) => "R" + s;
+    static A Any<A>(List<A> l) => l[0];
+    static A Any<A>(List<List<A>> l) => l[0][0];
+
+    static void Main()
+    {
+        Func<string, int> a = F; Func<string, string> b = F; Func<string, object> c = F;
+        Console.WriteLine($"{a("")} {b("")} {c("")}");
+        Func<int, List<int>> d = Of; Func<string, string> e = R; Func<string, object> f = R; Func<string, IEnumerable<char>> g = Same;
+        Console.WriteLine($"{d(1).Count} {e("x")} {f("x")} {g("q")}");
+        Func<List<List<int>>, int> h = Any; Func<List<List<int>>, List<int>> i = Any;
+        Console.WriteLine($"{h(new() { new() { 5 } })} {i(new() { new() { 5, 6 } }).Count}");
+    }
+}
+"#,
+        "1 s s\n\
+         1 Rx rx q\n\
+         5 2\n",
+    );
+}

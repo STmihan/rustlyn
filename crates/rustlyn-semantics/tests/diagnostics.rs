@@ -3366,3 +3366,26 @@ class P {
         assert!(found.starts_with(expected), "{found}\n{expected}");
     }
 }
+
+#[test]
+fn a_method_group_whose_method_returns_another_type_is_cs0407() {
+    let found = diagnose(
+        "using System;
+class P {
+    static long G(int x) => x; static int H(int x) => x; static T Same<T>(T t) => t; static void V(int x) { }
+    static void Main() {
+        Func<int, int> a = G; Func<int, string> b = H; Func<int, object> c = H; Func<int, long> d = Same;
+        Action<int> e = H; Func<int, int> f = V; Func<int, int> g = H; Func<string, object> h = Same; Action<int> i = V;
+    }
+}",
+    );
+    let refused: Vec<&String> = found
+        .iter()
+        .filter(|line| line.starts_with("CS0407"))
+        .collect();
+    assert_eq!(refused.len(), 6, "{found:#?}");
+    assert!(
+        refused[0].contains("'long P.G(int)' has the wrong return type"),
+        "{found:#?}"
+    );
+}
