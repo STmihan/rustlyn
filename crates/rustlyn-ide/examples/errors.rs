@@ -136,7 +136,7 @@ fn main() {
             Some(path) if is_package(path) => 1,
             _ => 0,
         };
-        let code = entry.diagnostic.code().to_string();
+        let code = entry.diagnostic.id();
         by_code.entry(code.clone()).or_default()[group] += 1;
         total[group] += 1;
         *messages

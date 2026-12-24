@@ -47,6 +47,13 @@ pub(crate) fn is_identifier_part(ch: char) -> bool {
     }
 }
 
+/// Whether `text` is an identifier, keyword or not.
+#[must_use]
+pub fn is_valid_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(is_identifier_start) && chars.all(is_identifier_part)
+}
+
 /// Whether `ch` is a formatting character (category `Cf`), which an
 /// identifier may contain and which is no part of the name it spells.
 #[must_use]

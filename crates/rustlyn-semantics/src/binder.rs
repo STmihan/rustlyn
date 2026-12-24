@@ -105,6 +105,9 @@ pub struct Binder<'a> {
     compilation: &'a Compilation,
     /// A file being edited, which the compilation has the old text of.
     speculation: Option<std::sync::Arc<Speculation>>,
+    /// Whether a body may ask what is obsolete or experimental: not while
+    /// that is being found out, from attributes whose arguments are bound.
+    knows_notices: bool,
 }
 
 /// One file of a compilation as it is now, rather than as it was compiled.
@@ -359,6 +362,7 @@ impl<'a> Binder<'a> {
         Self {
             compilation,
             speculation: None,
+            knows_notices: true,
         }
     }
 
@@ -368,6 +372,7 @@ impl<'a> Binder<'a> {
         Self {
             compilation,
             speculation: Some(std::sync::Arc::new(speculation)),
+            knows_notices: true,
         }
     }
 
@@ -1895,6 +1900,18 @@ impl<'a> Binder<'a> {
             Type::Error => None,
             ty => Some(ty),
         }
+    }
+
+    /// The binder that finds out what is obsolete or experimental.
+    pub(crate) const fn before_notices(compilation: &'a Compilation) -> Self {
+        let mut binder = Self::new(compilation);
+        binder.knows_notices = false;
+        binder
+    }
+
+    /// Whether what is obsolete or experimental can be asked for.
+    pub(crate) const fn knows_notices(&self) -> bool {
+        self.knows_notices
     }
 
     /// Binds an attribute written on a declaration: which constructor of

@@ -80,7 +80,9 @@ type with the same name in two projects is not a duplicate. Unity's built copy o
 assembly (`Library/ScriptAssemblies/*.dll`) that is compiled here from source is not
 treated as a reference. Warnings follow `-warn:`/`-nowarn:` from the `.rsp` or the
 project's `<WarningLevel>`/`<NoWarn>`: Unity builds packages with `-warn:0`, so they
-have no warnings. `[Obsolete]` is read from assemblies too.
+have no warnings. `[Obsolete]` is read from assemblies too, and so is `[Experimental("ID")]`:
+a use of such an API is an error reported under that id, which `#pragma warning disable ID`
+and `<NoWarn>` turn off as they do a warning.
 
 On a large production Unity project (45,510 files including packages) there are no
 false errors and 44 unresolved names, all of them members of `dynamic`; of the 5,505

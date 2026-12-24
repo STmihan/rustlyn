@@ -1006,7 +1006,7 @@ fn an_attribute_argument_must_be_a_constant() {
         ["CS0103"]
     );
     assert_clean(&format!(
-        "{attribute}enum E {{ P, Q }} class C {{ const int K = 2; [A(K + 1)] [A(E.P | E.Q)] [A(typeof(int))] [A(new int[] {{ 1, 2 }})] [A(\"a\" + \"b\")] [A(nameof(M))] [A(null)] void M() {{ }} }}"
+        "{attribute}enum E {{ P, Q }} class C {{ const int K = 2; [A(K + 1)] int M; [A(E.P | E.Q)] int N; [A(typeof(int))] int O; [A(new int[] {{ 1, 2 }})] int P; [A(\"a\" + \"b\")] int Q; [A(nameof(M))] int R; [A(null)] int S; }}"
     ));
 }
 
@@ -3516,4 +3516,153 @@ class P { static void M(int x) {
         .map(String::from)
         .to_vec()
     );
+}
+
+/// What is on the framework's side of the attribute checks.
+const ATTRIBUTES: &str = "namespace System {
+    public enum AttributeTargets { All = 32767 }
+    public class AttributeUsageAttribute : Attribute { public AttributeUsageAttribute(AttributeTargets on) { } public bool AllowMultiple { get; set; } }
+}
+namespace System.Diagnostics.CodeAnalysis {
+    public class ExperimentalAttribute : Attribute { public ExperimentalAttribute(string id) { } public string UrlFormat { get; set; } public string Message { get; set; } }
+}
+";
+
+/// Every error of a file compiled beside [`ATTRIBUTES`] and `others`, as
+/// `line: id message`.
+fn reported(source: &str, others: &[&str]) -> Vec<String> {
+    let trees = std::iter::once(source)
+        .chain(others.iter().copied())
+        .chain(std::iter::once(ATTRIBUTES))
+        .enumerate()
+        .map(|(at, text)| parse(SourceText::new(format!("{at}.cs"), text)))
+        .collect();
+    let compilation = Compilation::create(trees);
+    let first = compilation.trees().len() - others.len() - 2;
+    let mut found: Vec<(usize, u32, String)> = compilation
+        .semantic_diagnostics()
+        .iter()
+        .filter(|entry| entry.tree == first && entry.diagnostic.is_error())
+        .map(|entry| {
+            let start = entry.diagnostic.span().start();
+            let line = source[..start as usize].matches('\n').count() + 1;
+            let shown = format!(
+                "{line}: {} {}",
+                entry.diagnostic.id(),
+                entry.diagnostic.message()
+            );
+            (line, start, shown)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, _, shown)| shown).collect()
+}
+
+#[test]
+fn an_attribute_that_may_be_given_once_and_is_given_twice_is_cs0579() {
+    let found = reported(
+        "using System;
+[module: Once]
+[module: Once]
+[assembly: Many, Many, Heir, Heir]
+[AttributeUsage(AttributeTargets.All, AllowMultiple = true)] class ManyAttribute : Attribute { }
+class HeirAttribute : ManyAttribute { }
+class OnceAttribute : Attribute { }
+class GenAttribute<T> : Attribute { }
+[Once, OnceAttribute] class A { }
+[Gen<int>, Gen<string>] class B { }
+class C {
+    [field: Once] [Once] [property: Once] int P { get; set; }
+    [return: Once] [method: Once] int M([Once, Once] int a) => a;
+}
+[Once] partial class D { [Once] partial void Q(); }
+[Once] partial class D { [Once] partial void Q() { } }",
+        &[],
+    );
+    assert_eq!(
+        found,
+        [
+            "3: CS0579 Duplicate 'Once' attribute",
+            "9: CS0579 Duplicate 'OnceAttribute' attribute",
+            "10: CS0579 Duplicate 'Gen<>' attribute",
+            "12: CS0579 Duplicate 'Once' attribute",
+            "13: CS0579 Duplicate 'Once' attribute",
+            "16: CS0579 Duplicate 'Once' attribute",
+            "16: CS0579 Duplicate 'Once' attribute",
+        ]
+    );
+}
+
+#[test]
+fn an_attribute_whose_usage_is_not_known_may_be_given_twice() {
+    let found = codes(
+        "[System.AttributeUsage(System.AttributeTargets.All, AllowMultiple = true)] class A : System.Attribute { }
+[A, A] class C { }",
+    );
+    assert!(!found.iter().any(|code| code == "CS0579"), "{found:?}");
+}
+
+#[test]
+fn an_experimental_api_is_reported_under_its_own_id() {
+    let source = "using System.Diagnostics.CodeAnalysis;
+namespace N;
+class Ids { public const string A = \"EXP1\"; }
+[Experimental(Ids.A, UrlFormat = \"https://x/{0}\")] class X { public static void S() { } }
+class C {
+    [Experimental(\"EXP2\", Message = \"use Q\")] public static int P { get; set; }
+    [Experimental(\"EXP3\")] public static C operator +(C a, C b) => a;
+}
+class D {
+    X field;
+    [Experimental(\"EXP4\")] void Quiet() { X.S(); C.P = 1; }
+    void M(C c) {
+        C.P = 1;
+        var sum = c + c;
+#pragma warning disable EXP2
+        C.P = 2;
+#pragma warning restore EXP2
+    }
+}
+[Experimental(\"not an id\")] class Y { }";
+    let tail =
+        "is for evaluation purposes only and is subject to change or removal in future updates";
+    assert_eq!(
+        reported(source, &[]),
+        [
+            format!("10: EXP1 'N.X' {tail}. Suppress this diagnostic to proceed. (https://x/EXP1)"),
+            format!("13: EXP2 'N.C.P' {tail}: 'use Q'. Suppress this diagnostic to proceed."),
+            format!(
+                "14: EXP3 'N.C.operator +(N.C, N.C)' {tail}. Suppress this diagnostic to proceed."
+            ),
+            "20: CS9211 The diagnosticId argument to the 'Experimental' attribute must be a valid identifier"
+                .to_string(),
+        ]
+    );
+    // Code of an experimental assembly uses its own freely.
+    let all = "[assembly: System.Diagnostics.CodeAnalysis.Experimental(\"ALL\")]";
+    assert_eq!(reported(source, &[all]).len(), 1);
+}
+
+#[test]
+fn a_type_named_as_a_variable_of_it_is_not_reported() {
+    let found = reported(
+        "using System.Diagnostics.CodeAnalysis;
+[Experimental(\"T\")] enum Kind { A }
+class C {
+    [Experimental(\"P\")] Kind Kind { get; set; }
+    void M() {
+        var a = Kind.A;
+        var b = Kind;
+        var c = b == Kind.A;
+        var d = nameof(Kind);
+    }
+}
+class D { object o = Kind.A; }",
+        &[],
+    );
+    let ids: Vec<&str> = found
+        .iter()
+        .map(|line| line.split(" '").next().unwrap_or_default())
+        .collect();
+    assert_eq!(ids, ["7: P", "9: P", "12: T"]);
 }

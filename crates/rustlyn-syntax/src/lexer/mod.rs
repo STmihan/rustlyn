@@ -11,6 +11,8 @@
 //! into a [`SyntaxKind::BadToken`] plus a diagnostic, and lexing continues.
 
 mod chars;
+
+pub use chars::is_valid_identifier;
 mod directives;
 mod identifier;
 mod interpolation;

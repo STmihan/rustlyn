@@ -101,6 +101,7 @@ fn run() -> std::process::ExitCode {
             .last()
             .is_some_and(|value| matches!(value.as_str(), "enable" | "annotations")),
         writes_readonly_fields: false,
+        suppressed_warnings: rustlyn_semantics::WarningCodes::parse(&values("--nowarn").join(",")),
     };
     // `--path <k> <path>`: the name source `k` goes by.
     let mut names: Vec<(usize, String)> = Vec::new();

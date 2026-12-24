@@ -1522,7 +1522,7 @@ impl Session {
                         rustlyn_diagnostics::Severity::Warning => 2,
                         rustlyn_diagnostics::Severity::Error => 3,
                     },
-                    code: diagnostic.code().to_string(),
+                    code: diagnostic.id(),
                     message: diagnostic.message().to_owned(),
                     // Roslyn tags these compiler warnings the same way its
                     // analyzers tag theirs: unreachable code fades, a use of

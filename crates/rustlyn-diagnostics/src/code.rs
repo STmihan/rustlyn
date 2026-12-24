@@ -171,6 +171,12 @@ error_codes! {
     ErrTaskRetNoObjectRequiredLambda = 8031, Error, "Async lambda expression converted to a '{0}' returning delegate cannot return a value";
     ErrDeconstructRequiresExpression = 8131, Error, "Deconstruct assignment requires an expression with a type on the right-hand-side.";
     ErrSwitchExpressionNoBestType = 8506, Error, "No best type was found for the switch expression.";
+    ErrDuplicateAttribute = 579, Error, "Duplicate '{0}' attribute";
+    ErrInvalidExperimentalDiagID = 9211, Error, "The diagnosticId argument to the 'Experimental' attribute must be a valid identifier";
+    // Two warnings `csc` counts as errors unless told otherwise, reported
+    // under the id the attribute gives.
+    WrnExperimental = 9204, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.";
+    WrnExperimentalWithMessage = 9268, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates: '{1}'. Suppress this diagnostic to proceed.";
     ErrBadRetType = 407, Error, "'{1} {0}' has the wrong return type";
     ErrCantConvAsyncAnonFuncReturns = 4010, Error, "Cannot convert async {0} to delegate type '{1}'. An async {0} may return void, Task or Task<T>, none of which are convertible to '{1}'.";
     ErrAnonymousReturnExpected = 1643, Error, "Not all code paths return a value in lambda expression of type '{0}'";

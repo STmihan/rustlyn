@@ -1270,6 +1270,19 @@ impl BoundBody {
         }
     }
 
+    /// Calls `visit` on every statement in the body, its lambdas and its
+    /// local functions, nested ones included.
+    pub(crate) fn each_statement(&self, visit: &mut impl FnMut(&BoundStatement)) {
+        let statements = self
+            .statements
+            .iter()
+            .chain(self.lambdas.iter().map(|lambda| &lambda.body))
+            .chain(self.local_functions.iter().map(|function| &function.body));
+        for statement in statements {
+            crate::definite::each_nested_statement(statement, visit);
+        }
+    }
+
     #[must_use]
     pub fn type_at(&self, span: TextSpan) -> Option<&Type> {
         self.types.get(&span)

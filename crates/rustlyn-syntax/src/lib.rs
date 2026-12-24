@@ -15,7 +15,9 @@ mod token;
 
 pub use kind::{SyntaxKind, contextual_keyword_kind, kind_from_text, reserved_keyword_kind};
 pub use language_version::{LanguageVersion, UnknownLanguageVersion};
-pub use lexer::{LexResult, Lexer, LexerState, ParseOptions, tokenize, tokenize_with};
+pub use lexer::{
+    LexResult, Lexer, LexerState, ParseOptions, is_valid_identifier, tokenize, tokenize_with,
+};
 pub use parser::{parse, parse_with};
 pub use red::{
     Ancestors, ChildElements, DescendantTokens, Descendants, SyntaxElement, SyntaxNode,

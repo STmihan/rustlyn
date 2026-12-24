@@ -79,7 +79,18 @@ fn main() {
     let parse_time = started.elapsed();
 
     let started = std::time::Instant::now();
-    let compilation = Compilation::create_with_references(trees, &images);
+    let compilation = Compilation::create_with_references(trees, &images).with_options(
+        rustlyn_semantics::CompilationOptions {
+            // `--nowarn A,B`: what `/nowarn:` turns off.
+            suppressed_warnings: arguments
+                .iter()
+                .position(|argument| argument == "--nowarn")
+                .and_then(|at| arguments.get(at + 1))
+                .map(|list| rustlyn_semantics::WarningCodes::parse(list))
+                .unwrap_or_default(),
+            ..Default::default()
+        },
+    );
     let declare_time = started.elapsed();
 
     // `--only <substring>`: bind the bodies of the matching files alone

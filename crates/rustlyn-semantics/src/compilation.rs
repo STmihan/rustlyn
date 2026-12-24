@@ -55,6 +55,8 @@ pub struct CompilationOptions {
     /// static method of another assembly. The runtime does not hold a
     /// store to an `initonly` field against it; only C# does.
     pub writes_readonly_fields: bool,
+    /// The warnings turned off everywhere (`/nowarn:`).
+    pub suppressed_warnings: crate::WarningCodes,
 }
 
 /// Everything being compiled together.
@@ -142,7 +144,7 @@ pub struct Compilation {
     pub(crate) extension_members: HashMap<String, Vec<SymbolId>>,
     /// Every declaration of the source marked `[Obsolete]`, found once
     /// when a body first asks.
-    pub(crate) obsolete: std::sync::OnceLock<HashMap<SymbolId, crate::obsolete::Obsolete>>,
+    pub(crate) obsolete: std::sync::OnceLock<crate::obsolete::Declared>,
     /// What each metadata name asked about so far names.
     ///
     /// `System.Object` is asked for at every step of every inheritance walk;
@@ -1465,16 +1467,17 @@ impl Compilation {
         sink.into_iter()
             .filter(|(tree, _)| *tree >= self.corlib_trees)
             .filter(|(tree, diagnostic)| {
-                diagnostic.is_error()
-                    || !pragmas
-                        .entry(*tree)
-                        .or_insert_with(|| {
-                            self.trees
-                                .get(*tree)
-                                .map(|syntax| crate::pragma::WarningState::of(&syntax.root()))
-                                .unwrap_or_default()
-                        })
-                        .is_suppressed(diagnostic)
+                !diagnostic.can_be_suppressed()
+                    || !self.options.suppressed_warnings.names(diagnostic)
+                        && !pragmas
+                            .entry(*tree)
+                            .or_insert_with(|| {
+                                self.trees
+                                    .get(*tree)
+                                    .map(|syntax| crate::pragma::WarningState::of(&syntax.root()))
+                                    .unwrap_or_default()
+                            })
+                            .is_suppressed(diagnostic)
             })
             .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic })
             .collect()

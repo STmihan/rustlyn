@@ -18917,6 +18917,27 @@ class CheckedNative {
 /// `CS0000 'underlined'`, in the order of where they are; `None` where there
 /// is no framework to bind against.
 fn errors_with_library(name: &str, library: &str, source: &str) -> Option<Vec<String>> {
+    Some(
+        diagnosed_with_library(name, library, source)?
+            .iter()
+            .map(|diagnostic| {
+                let span = diagnostic.span();
+                format!(
+                    "{} '{}'",
+                    diagnostic.code(),
+                    &source[span.start() as usize..span.end() as usize]
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The errors [`errors_with_library`] names.
+fn diagnosed_with_library(
+    name: &str,
+    library: &str,
+    source: &str,
+) -> Option<Vec<rustlyn_diagnostics::Diagnostic>> {
     let mut bytes = references()?;
     let library_name = format!("{name}Library");
     let compilation = compiled(&library_name, library, &bytes);
@@ -18935,19 +18956,7 @@ fn errors_with_library(name: &str, library: &str, source: &str) -> Option<Vec<St
         .filter(rustlyn_diagnostics::Diagnostic::is_error)
         .collect();
     found.sort_by_key(|diagnostic| (diagnostic.span().start(), diagnostic.code()));
-    Some(
-        found
-            .iter()
-            .map(|diagnostic| {
-                let span = diagnostic.span();
-                format!(
-                    "{} '{}'",
-                    diagnostic.code(),
-                    &source[span.start() as usize..span.end() as usize]
-                )
-            })
-            .collect(),
-    )
+    Some(found)
 }
 
 /// What a library keeps for the types derived from its own.
@@ -32250,5 +32259,50 @@ class P { static string F<T>(T t) where T : AR<T, int>, AR<T, string> { var a = 
  static void Main() { Console.WriteLine(F(new M(10))); } }
 "#,
         "316m215Int32text\n",
+    );
+}
+
+/// What another assembly says is experimental is reported under the id it
+/// gives, on a member, on a type and on the assembly as a whole; and an
+/// attribute of an assembly is held to its own `AllowMultiple`.
+#[test]
+fn what_an_assembly_says_of_its_api_is_read() {
+    let marked = "
+using System.Diagnostics.CodeAnalysis;
+[Experimental(\"L1\", UrlFormat = \"https://x/{0}\", Message = \"soon\")] public class A { public static void M() { } }
+public class B { [Experimental(\"L2\")] public static void M() { } public static void N() { } }
+";
+    let uses = "
+[module: System.Runtime.CompilerServices.SkipLocalsInit]
+[module: System.Runtime.CompilerServices.SkipLocalsInit]
+[assembly: System.Reflection.AssemblyMetadata(\"a\", \"b\")]
+[assembly: System.Reflection.AssemblyMetadata(\"a\", \"b\")]
+class P { static void Main() { A.M(); B.M(); B.N(); } }
+";
+    let shown = |name: &str, library: &str, source: &str| -> Option<Vec<String>> {
+        let found = diagnosed_with_library(name, library, source)?;
+        Some(found.iter().map(ToString::to_string).collect())
+    };
+    let Some(found) = shown("Experimental", marked, uses) else {
+        return;
+    };
+    let has = |found: &[String], text: &str| found.iter().any(|line| line.contains(text));
+    assert_eq!(found.len(), 3, "{found:#?}");
+    assert!(has(&found, "CS0579"), "{found:#?}");
+    assert!(
+        has(&found, "L1: 'A' is for evaluation purposes only")
+            && has(&found, "'soon'")
+            && has(&found, "(https://x/L1)"),
+        "{found:#?}"
+    );
+    assert!(has(&found, "L2: 'B.M()' is for"), "{found:#?}");
+
+    let whole = "[assembly: System.Diagnostics.CodeAnalysis.Experimental(\"ALL\")]
+public class A { public static void M() { } }";
+    let uses = "class P { static void Main() { A.M(); } }";
+    let found = shown("ExperimentalWhole", whole, uses).expect("a framework");
+    assert!(
+        has(&found, "ALL: 'A' is for") && has(&found, "ALL: 'A.M()' is for"),
+        "{found:#?}"
     );
 }

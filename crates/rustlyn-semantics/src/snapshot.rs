@@ -29,6 +29,7 @@ use crate::compilation::Compilation;
 use crate::corlib::SpecialType;
 use crate::fxhash::FxHashMap;
 use crate::metadata::{ComDefault, Loaded, Reference};
+use crate::obsolete::Notice;
 use crate::symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Local, Location, Method, MethodKind,
     Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,
@@ -38,7 +39,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 28;
+const FORMAT: u32 = 29;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -655,10 +656,29 @@ fn write_loaded(out: &mut Writer<'_>, loaded: &Loaded) {
     let mut obsolete: Vec<_> = loaded.obsolete.iter().collect();
     obsolete.sort_by_key(|(id, _)| id.0);
     out.usize(obsolete.len());
-    for (id, (message, error)) in obsolete {
+    for (id, notice) in obsolete {
         out.id(*id);
-        out.u8(u8::from(message.is_some()) | (u8::from(*error) << 1));
-        out.str(message.as_deref().unwrap_or(""));
+        let texts = match notice {
+            Notice::Obsolete { message, error } => {
+                out.u8(u8::from(*error));
+                [message, &None, &None]
+            }
+            Notice::Experimental { id, url, message } => {
+                out.u8(2);
+                [message, id, url]
+            }
+        };
+        for text in texts {
+            out.u8(u8::from(text.is_some()));
+            out.str(text.as_deref().unwrap_or(""));
+        }
+    }
+    let mut allow_multiple: Vec<_> = loaded.allow_multiple.iter().collect();
+    allow_multiple.sort_by_key(|(id, _)| id.0);
+    out.usize(allow_multiple.len());
+    for (id, allowed) in allow_multiple {
+        out.id(*id);
+        out.u8(u8::from(*allowed));
     }
     let mut modifier_types: Vec<_> = loaded.modifier_types.iter().collect();
     modifier_types.sort_by_key(|(id, _)| id.0);
@@ -832,11 +852,30 @@ fn read_loaded(input: &mut Reader<'_>) -> Option<Loaded> {
     }
     for _ in 0..input.usize()? {
         let id = input.id()?;
-        let flags = input.u8()?;
-        let message = input.string()?;
-        loaded
-            .obsolete
-            .insert(id, ((flags & 1 != 0).then_some(message), flags & 2 != 0));
+        let kind = input.u8()?;
+        let mut text = || {
+            let given = input.u8()? != 0;
+            let text = input.string()?;
+            Some(given.then_some(text))
+        };
+        let (message, own_id, url) = (text()?, text()?, text()?);
+        let notice = if kind == 2 {
+            Notice::Experimental {
+                id: own_id,
+                url,
+                message,
+            }
+        } else {
+            Notice::Obsolete {
+                message,
+                error: kind == 1,
+            }
+        };
+        loaded.obsolete.insert(id, notice);
+    }
+    for _ in 0..input.usize()? {
+        let id = input.id()?;
+        loaded.allow_multiple.insert(id, input.u8()? != 0);
     }
     for _ in 0..input.usize()? {
         let id = input.id()?;

@@ -2936,7 +2936,7 @@ struct Through<'a> {
 }
 
 /// What a snapshot starts with.
-const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-3";
+const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-4";
 
 /// A file's length and modification time: enough to say it is the file it
 /// was, without reading it.
@@ -3021,7 +3021,10 @@ fn write_project(out: &mut Writer, project: &Project) {
     });
     out.seq(&project.assembly_warnings, |out, warnings| {
         out.u64(warnings.level.map_or(u64::MAX, u64::from));
-        out.seq(&warnings.suppressed, |out, code| out.u64(u64::from(*code)));
+        out.seq(&warnings.suppressed.numbers, |out, code| {
+            out.u64(u64::from(*code));
+        });
+        out.seq(&warnings.suppressed.ids, |out, id| out.str(id));
     });
     out.seq(&project.assembly_nullable, |out, enabled| {
         out.u8(u8::from(*enabled))
@@ -3064,7 +3067,10 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         let level = input.u64()?;
         Some(crate::project::WarningOptions {
             level: u8::try_from(level).ok(),
-            suppressed: input.seq(|input| u32::try_from(input.u64()?).ok())?,
+            suppressed: rustlyn_semantics::WarningCodes {
+                numbers: input.seq(|input| u32::try_from(input.u64()?).ok())?,
+                ids: input.seq(Reader::string)?,
+            },
         })
     })?;
     let assembly_nullable = input.seq(|input| Some(input.u8()? != 0))?;
@@ -3855,14 +3861,34 @@ mod tests {
         assert_eq!(errors(Vec::new()), ["CS0618", "CS0029"]);
         let none = crate::project::WarningOptions {
             level: Some(0),
-            suppressed: Vec::new(),
+            suppressed: rustlyn_semantics::WarningCodes::default(),
         };
         assert_eq!(errors(vec![none]), ["CS0029"]);
         let without = crate::project::WarningOptions {
             level: None,
-            suppressed: vec![618],
+            suppressed: rustlyn_semantics::WarningCodes::parse("618"),
         };
         assert_eq!(errors(vec![without]), ["CS0029"]);
+    }
+
+    /// The use of an experimental API is reported under the API's own id, and
+    /// turned off by it as a warning is, though it is an error.
+    #[test]
+    fn a_projects_warning_options_hide_an_experimental_api_by_its_id() {
+        let diagnostic = rustlyn_diagnostics::Diagnostic::new(
+            rustlyn_diagnostics::ErrorCode::WrnExperimental,
+            rustlyn_text::TextSpan::new(0, 1),
+            &["X"],
+        )
+        .with_id("EXP1");
+        assert!(diagnostic.is_error());
+        let options = |list: &str| crate::project::WarningOptions {
+            level: None,
+            suppressed: rustlyn_semantics::WarningCodes::parse(list),
+        };
+        assert!(options("").reports_diagnostic(&diagnostic));
+        assert!(options("9204;EXP2").reports_diagnostic(&diagnostic));
+        assert!(!options("$(NoWarn);EXP1").reports_diagnostic(&diagnostic));
     }
 
     /// A generator writes the same internal attribute into every assembly it

@@ -8,6 +8,8 @@ use crate::{ErrorCode, Severity};
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Diagnostic {
     code: ErrorCode,
+    /// The id it is reported under instead of the code's own.
+    id: Option<Box<str>>,
     severity: Severity,
     span: TextSpan,
     message: String,
@@ -19,6 +21,7 @@ impl Diagnostic {
     pub fn new(code: ErrorCode, span: TextSpan, args: &[&str]) -> Self {
         Self {
             code,
+            id: None,
             severity: code.default_severity(),
             span,
             message: format_template(code.message_template(), args),
@@ -44,6 +47,45 @@ impl Diagnostic {
     pub const fn with_span(mut self, span: TextSpan) -> Self {
         self.span = span;
         self
+    }
+
+    /// Reports it under an id of its own, as `[Experimental("ID")]` asks.
+    #[must_use]
+    pub fn with_id(mut self, id: &str) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Adds where to read more, the way `csc` prints a link of its own.
+    #[must_use]
+    pub fn with_link(mut self, link: &str) -> Self {
+        self.message.push_str(&format!(" ({link})"));
+        self
+    }
+
+    /// The id it is reported under: `CS0103`, or one an attribute gave.
+    #[must_use]
+    pub fn id(&self) -> String {
+        self.id
+            .as_deref()
+            .map_or_else(|| self.code.to_string(), str::to_string)
+    }
+
+    /// The id an attribute gave, where one did.
+    #[must_use]
+    pub fn own_id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    /// Whether `#pragma warning disable` and `/nowarn` can turn it off: a
+    /// warning, or an experimental API's error, which is one in name only.
+    #[must_use]
+    pub fn can_be_suppressed(&self) -> bool {
+        self.severity != Severity::Error
+            || matches!(
+                self.code,
+                ErrorCode::WrnExperimental | ErrorCode::WrnExperimentalWithMessage
+            )
     }
 
     #[must_use]
@@ -84,7 +126,7 @@ impl Diagnostic {
 
 impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {}: {}", self.severity, self.code, self.message)
+        write!(f, "{} {}: {}", self.severity, self.id(), self.message)
     }
 }
 
@@ -106,7 +148,7 @@ impl fmt::Display for DiagnosticDisplay<'_> {
             position.line + 1,
             position.character + 1,
             self.diagnostic.severity,
-            self.diagnostic.code,
+            self.diagnostic.id(),
             self.diagnostic.message,
         )
     }

@@ -21,6 +21,7 @@ use rustlyn_metadata::{Assembly, Token, table};
 
 use crate::bound::{ConstantValue, SpecialConstant};
 use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::obsolete::Notice;
 use crate::symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Method, MethodKind, Modifiers, NamedType,
     Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols, TypeKind, TypeSyntaxRef,
@@ -66,9 +67,12 @@ pub(crate) struct Loaded {
     pub(crate) priorities: FxHashMap<SymbolId, i32>,
     /// What an `[Obsolete]` on a type or member says: its message, if it
     /// gave one, and whether a use is an error. One that names a
-    /// `DiagnosticId` is reported under that id, which no `ErrorCode` is,
-    /// and is left out.
-    pub(crate) obsolete: FxHashMap<SymbolId, (Option<String>, bool)>,
+    /// `DiagnosticId` is reported under that id, and is left out. Or what an
+    /// `[Experimental]` says, on it or on its whole module or assembly.
+    pub(crate) obsolete: FxHashMap<SymbolId, Notice>,
+    /// Whether an attribute class may be applied more than once to one
+    /// thing, where its `[AttributeUsage]` is its own.
+    pub(crate) allow_multiple: FxHashMap<SymbolId, bool>,
     /// The `InAttribute` a parameter's or a member's return `modreq` names,
     /// where it is not the one the framework defines: the modifier is part of
     /// the signature, and a reference that names another type of that name
@@ -563,6 +567,9 @@ impl Loaded {
         for (id, obsolete) in staged.obsolete {
             self.obsolete.insert(relocated(id, base), obsolete);
         }
+        for (id, allowed) in staged.allow_multiple {
+            self.allow_multiple.insert(relocated(id, base), allowed);
+        }
         for (id, attribute) in staged.modifier_types {
             self.modifier_types
                 .insert(relocated(id, base), relocated(attribute, base));
@@ -680,13 +687,16 @@ struct Loader<'a> {
     visiting: HashSet<(usize, u32)>,
     /// Which assemblies show the one being compiled their internals.
     friends: Arc<Vec<bool>>,
+    /// The `[Experimental]` on each assembly or on its module, which is on
+    /// everything in it.
+    experimental: Arc<Vec<Option<Notice>>>,
 }
 
 impl<'a> Loader<'a> {
     fn new(assemblies: &'a [Assembly<'a>]) -> Self {
         let indexes = crate::parallel::map(assemblies, index_of);
         let references = assemblies.iter().map(reference_of).collect();
-        Self {
+        let mut loader = Self {
             assemblies,
             indexes: Arc::new(indexes),
             references: Arc::new(references),
@@ -708,7 +718,17 @@ impl<'a> Loader<'a> {
             by_assembly: Arc::new(FxHashMap::default()),
             loaded: Loaded::default(),
             visiting: HashSet::new(),
-        }
+            experimental: Arc::new(Vec::new()),
+        };
+        let experimental = (0..assemblies.len())
+            .map(|index| {
+                loader
+                    .experimental_of(index, table::MODULE, 1)
+                    .or_else(|| loader.experimental_of(index, table::ASSEMBLY, 1))
+            })
+            .collect();
+        loader.experimental = Arc::new(experimental);
+        loader
     }
 
     /// A loader for filling one assembly's members beside the others: it
@@ -742,6 +762,7 @@ impl<'a> Loader<'a> {
             loaded: Loaded::default(),
             visiting: HashSet::new(),
             friends: Arc::clone(&self.friends),
+            experimental: Arc::clone(&self.experimental),
         }
     }
 
@@ -1047,6 +1068,9 @@ impl<'a> Loader<'a> {
             self.fill_constraints(symbols, index, row, id, table::TYPE_DEF, &[]);
             if let Some(obsolete) = self.obsolete_of(index, table::TYPE_DEF, row) {
                 self.loaded.obsolete.insert(id, obsolete);
+            }
+            if let Some(allowed) = self.allows_multiple(index, row) {
+                self.loaded.allow_multiple.insert(id, allowed);
             }
             self.fill_fields(symbols, index, row, id);
             self.fill_properties(symbols, index, row, id);
@@ -2437,19 +2461,33 @@ impl<'a> Loader<'a> {
     /// `(string)` or `(string, bool)`, told apart by what follows the
     /// string — a `bool` byte before the two-byte count of named arguments,
     /// or the count itself.
-    fn obsolete_of(&self, index: usize, table: u8, row: u32) -> Option<(Option<String>, bool)> {
-        let applied = self.indexes[index].attributes.get(&(table, row))?;
-        let blob = applied.iter().find_map(|(constructor, blob)| {
-            self.is_attribute(index, *constructor, "System.ObsoleteAttribute")
-                .then_some(*blob)
-        })?;
+    ///
+    /// Without one, what `[Experimental]` says there or on the assembly.
+    fn obsolete_of(&self, index: usize, table: u8, row: u32) -> Option<Notice> {
+        let obsolete = self.indexes[index]
+            .attributes
+            .get(&(table, row))
+            .and_then(|applied| {
+                applied.iter().find_map(|(constructor, blob)| {
+                    self.is_attribute(index, *constructor, "System.ObsoleteAttribute")
+                        .then_some(*blob)
+                })
+            });
+        let Some(blob) = obsolete else {
+            return self
+                .experimental_of(index, table, row)
+                .or_else(|| self.experimental[index].clone());
+        };
         let bytes = self.assemblies[index].heaps().blob(blob).ok()?;
         if bytes.windows(12).any(|window| window == b"DiagnosticId") {
             return None;
         }
         let rest = bytes.strip_prefix(&[0x01, 0x00])?;
         if rest == [0x00, 0x00] {
-            return Some((None, false));
+            return Some(Notice::Obsolete {
+                message: None,
+                error: false,
+            });
         }
         let null = rest.first() == Some(&0xFF);
         let (message, next) = serialized_string(rest)?;
@@ -2471,7 +2509,59 @@ impl<'a> Loader<'a> {
         // right after the count: two bytes on, or three after a `bool`.
         let named = |at: usize| next.get(at).is_none_or(|byte| matches!(byte, 0x53 | 0x54));
         let error = next.len() >= 3 && next[0] == 1 && named(3) && !named(2);
-        Some((message, error))
+        Some(Notice::Obsolete { message, error })
+    }
+
+    /// What `[Experimental("ID", UrlFormat = "...", Message = "...")]` on a
+    /// row says.
+    fn experimental_of(&self, index: usize, table: u8, row: u32) -> Option<Notice> {
+        const NAME: &str = "System.Diagnostics.CodeAnalysis.ExperimentalAttribute";
+        let applied = self.indexes[index].attributes.get(&(table, row))?;
+        let blob = applied.iter().find_map(|(constructor, blob)| {
+            self.is_attribute(index, *constructor, NAME)
+                .then_some(*blob)
+        })?;
+        let bytes = self.assemblies[index].heaps().blob(blob).ok()?;
+        let (id, mut rest) = serialized_string(bytes.strip_prefix(&[0x01, 0x00])?)?;
+        rest = rest.get(2..)?;
+        let (mut url, mut message) = (None, None);
+        // Each a property (0x54) of type string (0x0E), its name and value.
+        while let Some(named) = rest.strip_prefix(&[0x54, 0x0E]) {
+            let (name, value) = serialized_string(named)?;
+            let (value, next) = serialized_string(value)?;
+            match name.as_str() {
+                "UrlFormat" => url = Some(value),
+                "Message" => message = Some(value),
+                _ => {}
+            }
+            rest = next;
+        }
+        Some(Notice::experimental(id, url, message))
+    }
+
+    /// The `AllowMultiple` of a type's own `[AttributeUsage]`, which is
+    /// `false` where it says nothing of it.
+    fn allows_multiple(&self, index: usize, row: u32) -> Option<bool> {
+        let applied = self.indexes[index]
+            .attributes
+            .get(&(table::TYPE_DEF, row))?;
+        let blob = applied.iter().find_map(|(constructor, blob)| {
+            self.is_attribute(index, *constructor, "System.AttributeUsageAttribute")
+                .then_some(*blob)
+        })?;
+        let bytes = self.assemblies[index].heaps().blob(blob).ok()?;
+        // The prolog, the targets as an `int`, and the count of what follows:
+        // each a property (0x54) of type bool (0x02), its name and value.
+        let mut rest = bytes.get(8..)?;
+        while let Some(named) = rest.strip_prefix(&[0x54, 0x02]) {
+            let (name, value) = serialized_string(named)?;
+            let (value, next) = value.split_first()?;
+            if name == "AllowMultiple" {
+                return Some(*value != 0);
+            }
+            rest = next;
+        }
+        Some(false)
     }
 
     /// The `int` an attribute was given as its one argument.

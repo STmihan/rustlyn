@@ -56,7 +56,7 @@ pub use delegates::{DelegateParameter, DelegateSignature};
 pub use metadata::{ComDefault, Reference, SignatureModifier};
 pub use model::{SemanticModel, is_body_owner};
 pub use nullable::NullableContexts;
-pub use pragma::WarningState;
+pub use pragma::{WarningCodes, WarningState};
 pub use symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Local, Location, Method, MethodKind,
     Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,
