@@ -554,6 +554,9 @@ enum Declaration {
     },
 }
 
+/// The bound body of each member asked for, or `None` where it has none.
+type Bodies = HashMap<SymbolId, Option<std::sync::Arc<BoundBody>>>;
+
 /// The state every part of emission shares.
 pub(crate) struct Emitter<'a> {
     pub(crate) compilation: &'a Compilation,
@@ -633,7 +636,7 @@ pub(crate) struct Emitter<'a> {
     /// stands behind because no source writes one.
     pub(crate) constructors: HashMap<SymbolId, Token>,
     /// Bound bodies, kept so that planning and emitting see the same tree.
-    bodies: HashMap<SymbolId, Option<std::sync::Arc<BoundBody>>>,
+    bodies: Bodies,
     /// The bodies being bound on other threads while the plan is made.
     ahead: Option<Ahead>,
     /// The method each lambda became, by the member it was written in and its
@@ -833,7 +836,9 @@ fn emit_assembly(
     library: bool,
     main_type: Option<&str>,
 ) -> Result<Emitted, EmitError> {
-    // Lowering and generating code walk each body as deep as it nests.
+    // Lowering and generating code walk each body as deep as it nests, here
+    // and in every other way of asking for them below: whoever asks may be
+    // on a main thread's one megabyte.
     rustlyn_semantics::parallel::deep(|| {
         emit_assembly_here(compilation, name, resources, library, main_type)
     })
@@ -864,11 +869,7 @@ fn emit_assembly_here(
         emitter.entry_point(&plans, main_type)?
     };
     emitter.write_rows(&plans, &bodies)?;
-    // Every body of the compilation is in there, and freeing tens of
-    // thousands of trees takes long enough to be worth doing beside the
-    // rest rather than before it.
-    let bodies_bound = std::mem::take(&mut emitter.bodies);
-    std::thread::spawn(move || drop(bodies_bound));
+    free_beside(std::mem::take(&mut emitter.bodies));
 
     let resources = embed_resources(&mut emitter.metadata, resources);
     let metadata = emitter.metadata.write(il_rva(emitter.mapped_data.len()));
@@ -883,6 +884,19 @@ fn emit_assembly_here(
         assembly,
         runtime_config: runtime_config(emitter.references.framework_major()),
     })
+}
+
+/// Frees the bodies on a thread of their own: every body of the compilation
+/// is in there, and freeing tens of thousands of trees takes long enough to
+/// be worth doing beside the rest rather than before it.
+///
+/// A tree is freed as deep as it nests, so the thread has the stack one that
+/// binds has. Where there is no room for another of those, the bodies are
+/// freed here, which is on such a stack already.
+fn free_beside(bodies: Bodies) {
+    let _ = std::thread::Builder::new()
+        .stack_size(rustlyn_semantics::parallel::STACK)
+        .spawn(move || drop(bodies));
 }
 
 /// The body of a method a survey could not write: it throws, saying which.
@@ -932,6 +946,14 @@ pub fn survey_with_resources(
     name: &str,
     resources: &[Resource],
 ) -> Result<(Emitted, Vec<(String, String)>), EmitError> {
+    rustlyn_semantics::parallel::deep(|| survey_here(compilation, name, resources))
+}
+
+fn survey_here(
+    compilation: &Compilation,
+    name: &str,
+    resources: &[Resource],
+) -> Result<(Emitted, Vec<(String, String)>), EmitError> {
     let mut emitter = Emitter::new(compilation, name, true);
 
     let planning = rustlyn_semantics::timing::phase("plan");
@@ -947,11 +969,7 @@ pub fn survey_with_resources(
     // A library has no entry point, and a survey is of a library.
     let entry_point = emitter.entry_point(&plans, None).unwrap_or(Token(0));
     emitter.write_rows(&plans, &bodies)?;
-    // Every body of the compilation is in there, and freeing tens of
-    // thousands of trees takes long enough to be worth doing beside the
-    // rest rather than before it.
-    let bodies_bound = std::mem::take(&mut emitter.bodies);
-    std::thread::spawn(move || drop(bodies_bound));
+    free_beside(std::mem::take(&mut emitter.bodies));
 
     let resources = embed_resources(&mut emitter.metadata, resources);
     let metadata = emitter.metadata.write(il_rva(emitter.mapped_data.len()));
@@ -993,6 +1011,16 @@ impl std::fmt::Debug for Incremental<'_> {
             .field("types", &self.plans.len())
             .field("il_bytes", &self.il.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Incremental<'_> {
+    /// The trees it kept are freed as deep as they nest, and whoever lets go
+    /// of it may be on a small stack.
+    fn drop(&mut self) {
+        let bodies = std::mem::take(&mut self.emitter.bodies);
+        let async_bodies = std::mem::take(&mut self.emitter.async_bodies);
+        rustlyn_semantics::parallel::deep(move || drop((bodies, async_bodies)));
     }
 }
 
@@ -1048,6 +1076,14 @@ pub fn incremental_with<'a>(
     name: &str,
     options: IncrementalOptions,
 ) -> Result<Started<'a>, EmitError> {
+    rustlyn_semantics::parallel::deep(|| incremental_here(compilation, name, &options))
+}
+
+fn incremental_here<'a>(
+    compilation: &'a Compilation,
+    name: &str,
+    options: &IncrementalOptions,
+) -> Result<Started<'a>, EmitError> {
     let mut emitter = Emitter::new(compilation, name, true);
     emitter.struct_tails = options.struct_tails.clone();
     emitter.getter_only_setters = options.widen_for_patches;
@@ -1067,8 +1103,7 @@ pub fn incremental_with<'a>(
         let unity_owned = emitter.unity_object_fields();
         emitter.metadata.widen_for_patches(&unity_owned);
     }
-    let bodies_bound = std::mem::take(&mut emitter.bodies);
-    std::thread::spawn(move || drop(bodies_bound));
+    free_beside(std::mem::take(&mut emitter.bodies));
 
     let metadata = emitter.metadata.write(il_rva(emitter.mapped_data.len()));
     let assembly = crate::pe::write(&PeLayout {
@@ -1134,6 +1169,14 @@ impl<'a> Incremental<'a> {
     /// When a changed body needs something the plan did not make for it — a
     /// `dynamic` call site's container — and so only a full build will do.
     pub fn rebuild(
+        &mut self,
+        compilation: &'a Compilation,
+        changed: &[SymbolId],
+    ) -> Result<Rebuilt, EmitError> {
+        rustlyn_semantics::parallel::deep(|| self.rebuild_here(compilation, changed))
+    }
+
+    fn rebuild_here(
         &mut self,
         compilation: &'a Compilation,
         changed: &[SymbolId],
@@ -1231,6 +1274,10 @@ impl<'a> Incremental<'a> {
 /// Returns an error only when the plan itself cannot be made — when nothing
 /// can be attempted at all. A body that fails is counted, not returned.
 pub fn coverage(compilation: &Compilation, name: &str) -> Result<Coverage, EmitError> {
+    rustlyn_semantics::parallel::deep(|| coverage_here(compilation, name))
+}
+
+fn coverage_here(compilation: &Compilation, name: &str) -> Result<Coverage, EmitError> {
     let mut emitter = Emitter::new(compilation, name, true);
 
     let plans = emitter.plan()?;
