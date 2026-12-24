@@ -316,15 +316,167 @@ impl Semantic {
             let paths: Vec<&Path> = sources.iter().map(|(path, _)| path.as_path()).collect();
             project.owners_of(&paths)
         };
-        let mut options: HashMap<u16, ParseOptions> = owners
+        let mut options: HashMap<u16, Arc<ParseOptions>> = owners
             .iter()
-            .map(|&owner| (owner, project.parse_options(owner)))
+            .map(|&owner| (owner, Arc::new(project.parse_options(owner))))
             .collect();
+        // Without a core library among the references there is no
+        // `System.Object`, and nothing would bind at all. The synthesised one
+        // is small, but everything in it is real.
+        let has_core = references.iter().any(|(path, _)| is_core_library(path));
+
+        // Fast streaming path when no custom source generators need parsed
+        // syntax trees up front: either patch only edited files into `previous`
+        // or stream all files through `ParseQueue`'s bounded window without
+        // ever materializing thousands of syntax trees in memory at once.
+        if generation.generators.is_empty() && has_core {
+            let generated = std::collections::HashSet::new();
+            let generated_by = Vec::new();
+            let files = sources.len();
+            let friends = if project.assemblies.is_empty() {
+                Vec::new()
+            } else {
+                source_friends(&project, &sources, &owners)
+            };
+            let quick = previous.and_then(|previous| {
+                let reference_stamps: Vec<(PathBuf, Stamp)> = references
+                    .iter()
+                    .map(|(path, _)| (path.clone(), Stamp::of(path)))
+                    .collect();
+                if previous.project != project
+                    || previous.generated_by != generated_by
+                    || previous.references != references.len()
+                    || previous.reference_stamps != reference_stamps
+                    || previous.paths.len() != files
+                {
+                    return None;
+                }
+                let earlier = previous.compilation.trees();
+                let offset = earlier.len() - files - usize::from(!project.generated.is_empty());
+                let mut edited = Vec::new();
+                for (index, (path, text)) in sources.iter().enumerate() {
+                    if previous.paths.get(&(offset + index)) != Some(path) {
+                        return None;
+                    }
+                    if earlier.source(offset + index)?.text() != text.as_str() {
+                        let tree = parse_with(
+                            SourceText::new(path.to_string_lossy(), text.as_str()),
+                            &options[&owners[index]],
+                        );
+                        edited.push((offset + index, tree));
+                    }
+                }
+                previous.compilation.with_trees_replaced(edited)
+            });
+            let (source_paths, mut compilation) = match quick {
+                Some(compilation) => (
+                    sources
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect::<Vec<_>>(),
+                    compilation,
+                ),
+                None => {
+                    let mut source_paths = Vec::with_capacity(sources.len());
+                    let mut paired: Vec<(SourceText, Arc<ParseOptions>)> = Vec::with_capacity(
+                        sources.len() + usize::from(!project.generated.is_empty()),
+                    );
+                    for ((path, text), &owner) in sources.into_iter().zip(&owners) {
+                        let name = path.to_string_lossy().into_owned();
+                        source_paths.push(path);
+                        paired.push((SourceText::new(name, text), options[&owner].clone()));
+                    }
+                    if !project.generated.is_empty() {
+                        paired.push((
+                            SourceText::new("<generated>", project.generated.as_str()),
+                            Arc::new(project.parse_options(u16::MAX)),
+                        ));
+                    }
+                    let images: Vec<&[u8]> =
+                        references.iter().map(|(_, bytes)| &bytes[..]).collect();
+                    let names: Vec<&str> = project.assemblies.iter().map(String::as_str).collect();
+                    let compilation = Compilation::parse_with_options_and_references_as_any(
+                        paired, &images, &names,
+                    );
+                    (source_paths, compilation)
+                }
+            };
+            let offset =
+                compilation.trees().len() - files - usize::from(!project.generated.is_empty());
+            if !project.assemblies.is_empty() {
+                let mut by_tree = vec![u16::MAX; compilation.trees().len()];
+                for (index, owner) in owners.iter().enumerate() {
+                    by_tree[offset + index] = *owner;
+                }
+                compilation.set_tree_assemblies(by_tree);
+                compilation.set_assembly_references(project.assembly_references.clone());
+                compilation.set_metadata_references(project.assembly_metadata.clone());
+                compilation.set_assembly_nullable(project.assembly_nullable.clone());
+                compilation.set_source_friends(friends);
+                let shared: HashMap<&Path, Vec<u16>> = project.shared_files.iter().fold(
+                    HashMap::new(),
+                    |mut shared, (path, owner)| {
+                        shared
+                            .entry(path.as_path())
+                            .or_insert_with(Vec::new)
+                            .push(*owner);
+                        shared
+                    },
+                );
+                let also: HashMap<usize, Vec<u16>> = source_paths
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, path)| {
+                        Some((offset + index, shared.get(path.as_path())?.clone()))
+                    })
+                    .collect();
+                compilation.set_tree_assemblies_also(also);
+            }
+            let mut tree_of = HashMap::with_capacity(source_paths.len());
+            let mut paths = HashMap::with_capacity(source_paths.len());
+            for (index, path) in source_paths.into_iter().enumerate() {
+                tree_of.insert(path.clone(), offset + index);
+                paths.insert(offset + index, path);
+            }
+            let assemblies = references
+                .iter()
+                .filter_map(|(path, _)| {
+                    let stem = path.file_stem()?.to_string_lossy().to_ascii_lowercase();
+                    Some((stem, path.clone()))
+                })
+                .collect();
+            return Self {
+                compilation,
+                project,
+                trees: tree_of,
+                paths,
+                assemblies,
+                references: references.len(),
+                reference_stamps: references
+                    .iter()
+                    .map(|(path, _)| (path.clone(), Stamp::of(path)))
+                    .collect(),
+                source_stamps: HashMap::new(),
+                bodies: Mutex::new(HashMap::new()),
+                completion_index: std::sync::OnceLock::new(),
+                implicit: Mutex::new(HashMap::new()),
+                reaching: Mutex::new(HashMap::new()),
+                member_types: std::sync::OnceLock::new(),
+                failing: failability::Shared::default(),
+                generated,
+                generated_by,
+            };
+        }
+
         let reused = |path: &Path, text: &str| -> Option<SyntaxTree> {
             let previous = previous?;
             let &index = previous.trees.get(path)?;
             let trees = previous.compilation.trees();
-            let same = trees.source(index)?.text() == text
+            // Never force-parse lazy trees inside `previous`: doing so would
+            // retain thousands of syntax trees in `previous` alongside the new
+            // compilation.
+            let same = trees.is_parsed(index)
+                && trees.source(index)?.text() == text
                 && previous.project.symbols == project.symbols
                 && previous.project.assembly_symbols == project.assembly_symbols
                 && previous.project.language_versions == project.language_versions;
@@ -367,7 +519,7 @@ impl Semantic {
         for (_, _, owner) in &written {
             options
                 .entry(*owner)
-                .or_insert_with(|| project.parse_options(*owner));
+                .or_insert_with(|| Arc::new(project.parse_options(*owner)));
         }
         let parsed: Vec<SyntaxTree> = parallel(written.len(), |index| {
             let (path, text, owner) = &written[index];
@@ -398,10 +550,14 @@ impl Semantic {
             ));
         }
 
-        // Without a core library among the references there is no
-        // `System.Object`, and nothing would bind at all. The synthesised one
-        // is small, but everything in it is real.
-        let has_core = references.iter().any(|(path, _)| is_core_library(path));
+        // Pre-compute `source_friends` and drop the raw source `String`s before
+        // building the compilation (every tree already owns its `SourceText`).
+        let friends = if project.assemblies.is_empty() {
+            Vec::new()
+        } else {
+            source_friends(&project, &sources, &owners)
+        };
+        let source_paths: Vec<PathBuf> = sources.into_iter().map(|(path, _)| path).collect();
         // A save inside bodies declares nothing new: the previous
         // compilation with the edited files' trees in it is this one, made
         // without declaring the rest of the project again.
@@ -421,7 +577,7 @@ impl Semantic {
             let earlier = previous.compilation.trees();
             let offset = earlier.len() - files - usize::from(!project.generated.is_empty());
             let mut edited = Vec::new();
-            for (index, (path, _)) in sources.iter().enumerate() {
+            for (index, path) in source_paths.iter().enumerate() {
                 if previous.paths.get(&(offset + index)) != Some(path) {
                     return None;
                 }
@@ -452,7 +608,7 @@ impl Semantic {
             compilation.set_assembly_references(project.assembly_references.clone());
             compilation.set_metadata_references(project.assembly_metadata.clone());
             compilation.set_assembly_nullable(project.assembly_nullable.clone());
-            compilation.set_source_friends(source_friends(&project, &sources, &owners));
+            compilation.set_source_friends(friends);
             let shared: HashMap<&Path, Vec<u16>> =
                 project
                     .shared_files
@@ -464,19 +620,19 @@ impl Semantic {
                             .push(*owner);
                         shared
                     });
-            let also: HashMap<usize, Vec<u16>> = sources
+            let also: HashMap<usize, Vec<u16>> = source_paths
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (path, _))| {
+                .filter_map(|(index, path)| {
                     Some((offset + index, shared.get(path.as_path())?.clone()))
                 })
                 .collect();
             compilation.set_tree_assemblies_also(also);
         }
 
-        let mut tree_of = HashMap::new();
-        let mut paths = HashMap::new();
-        for (index, (path, _)) in sources.into_iter().enumerate() {
+        let mut tree_of = HashMap::with_capacity(source_paths.len());
+        let mut paths = HashMap::with_capacity(source_paths.len());
+        for (index, path) in source_paths.into_iter().enumerate() {
             tree_of.insert(path.clone(), offset + index);
             paths.insert(offset + index, path);
         }
