@@ -17053,6 +17053,34 @@ static class Program
 }
 
 #[test]
+fn an_element_of_an_array_of_pointers_is_not_loaded_as_a_reference() {
+    // `ldelem.ref` gives an object, which the runtime refuses to pass where
+    // a pointer goes: "Common Language Runtime detected an invalid program".
+    check(
+        "PointerArrayElement",
+        r#"
+static unsafe class Program
+{
+    static long Address(void* p) => (long)p;
+    static int Twice(int x) => x * 2;
+    static void Main()
+    {
+        var blocks = new byte*[2];
+        blocks[1] = (byte*)7;
+        System.Console.WriteLine(Address(blocks[1]));
+        byte* held = blocks[1];
+        System.Console.WriteLine(Address(held));
+        var functions = new delegate*<int, int>[] { &Twice };
+        delegate*<int, int> twice = functions[0];
+        System.Console.WriteLine(twice(4) + functions[0](1));
+    }
+}
+"#,
+        "7\n7\n10\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.

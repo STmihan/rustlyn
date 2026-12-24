@@ -6485,7 +6485,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             Some(S::Single) => Instruction::LoadElementR4,
             Some(S::Double) => Instruction::LoadElementR8,
             Some(S::String | S::Object) => Instruction::LoadElementRef,
-            _ if !matches!(element, Type::TypeParameter(_))
+            // A pointer is no value type to the language, and no object to
+            // the runtime either.
+            _ if !matches!(element, Type::TypeParameter(_) | Type::Pointer(_))
                 && element.is_reference_type(symbols) =>
             {
                 Instruction::LoadElementRef
