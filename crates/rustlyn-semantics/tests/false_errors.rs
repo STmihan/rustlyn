@@ -888,3 +888,19 @@ fn a_type_is_found_before_a_static_import_further_out() {
         ["CS0029", "CS0029", "CS0029", "CS0029"],
     );
 }
+
+// MARK: - a type written with type arguments beside an event of its name
+
+#[test]
+fn a_name_with_type_arguments_is_no_event_or_field() {
+    clean(
+        "class Change<V> { public static Change<V> None => null; }
+         class Item<V> { public static int Size => 1; }
+         class C<V> {
+             event System.Action Change;
+             int Item;
+             Change<V> A() { if (Change != null) Change(); return Change<V>.None; }
+             int B() => Item<V>.Size + Item;
+         }",
+    );
+}

@@ -1078,6 +1078,9 @@ impl BodyBinder<'_> {
                     .or_else(|| members.first().copied())
             }
             && self.kind_of(found) != SymbolKind::NamedType
+            // Nor is anything but a method written with type arguments:
+            // `Change<V>.None` beside an event `Change` is the type's.
+            && (!generic || self.kind_of(found) == SymbolKind::Method)
         {
             self.body
                 .references
