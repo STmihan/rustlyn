@@ -26265,7 +26265,7 @@ class P {
     foreach (var t in new[] { typeof(Pk), typeof(Pa), typeof(Ps), typeof(Au), typeof(Ex), typeof(Cl), typeof(ClAuto), typeof(Pz), typeof(P16), typeof(CNone), typeof(Plain), typeof(Marsh), typeof(Both), typeof(Un), typeof(UnC), typeof(Ser), typeof(SerS), typeof(SerE), typeof(SerD), typeof(Imp), typeof(G<>.Inner) }) {
       var sl = t.StructLayoutAttribute;
       Console.WriteLine(t.Name + " " + t.Attributes + " layout=" + sl.Value + " pack=" + sl.Pack + " size=" + sl.Size + " charset=" + sl.CharSet + " attrs=" + string.Join(",", t.GetCustomAttributesData().Select(a => a.AttributeType.Name).OrderBy(x => x)));
-      foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic).OrderBy(f => f.Name)) {
+      foreach (var f in t.GetFields(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).OrderBy(f => f.Name)) {
         var cad = string.Join(",", f.GetCustomAttributesData().Select(a => a.AttributeType.Name).OrderBy(x => x));
         var off = t.IsExplicitLayout ? ((FieldOffsetAttribute)f.GetCustomAttribute(typeof(FieldOffsetAttribute)))?.Value.ToString() : "-";
         var ma = f.GetCustomAttribute<MarshalAsAttribute>();
@@ -26362,10 +26362,6 @@ SerE Public, Sealed, Serializable layout=Auto pack=0 size=0 charset=Ansi attrs=S
   A Public, Static, Literal, HasDefault off=- attrs=
   value__ Public, SpecialName, RTSpecialName off=- attrs=
 SerD Public, Sealed, Serializable layout=Auto pack=0 size=0 charset=Ansi attrs=SerializableAttribute
-  _methodBase Assembly off=- attrs=
-  _methodPtr Assembly off=- attrs=
-  _methodPtrAux Assembly off=- attrs=
-  _target Assembly off=- attrs=
 Imp Public, BeforeFieldInit layout=Auto pack=0 size=0 charset=Ansi attrs=
   <Prop>k__BackingField Private off=- attrs=CompilerGeneratedAttribute,DebuggerBrowsableAttribute
   <SpecialProp>k__BackingField Private off=- attrs=CompilerGeneratedAttribute,DebuggerBrowsableAttribute
