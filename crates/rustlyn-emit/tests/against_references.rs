@@ -9718,6 +9718,32 @@ class P
 }
 
 #[test]
+fn a_generic_method_fills_no_slot_of_one_that_is_not() {
+    check(
+        "generic_equals_slot",
+        r#"
+using System;
+struct Maybe<A> : IEquatable<Maybe<A>>
+{
+    public bool Equals(Maybe<A> other) => true;
+    public bool Equals<By>(Maybe<A> other) => false;
+}
+class P
+{
+    static void Main()
+    {
+        IEquatable<Maybe<int>> one = new Maybe<int>();
+        Console.WriteLine(one.Equals(default));
+        foreach (var method in typeof(Maybe<int>).GetMethods())
+            if (method.Name == "Equals" && method.IsGenericMethod) Console.WriteLine(method.IsVirtual);
+    }
+}
+"#,
+        "True\nFalse\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",

@@ -9756,6 +9756,7 @@ impl Emitter<'_> {
         };
         let name = symbols.get(method).name.clone();
         let arity = detail.parameters.len();
+        let generic = detail.type_parameters.len();
         self.answering
             .get(&container)
             .map(Vec::as_slice)
@@ -9765,10 +9766,10 @@ impl Emitter<'_> {
             .any(|interface| {
                 symbols.lookup(interface, &name).iter().any(|candidate| {
                     self.is_interface_slot(*candidate)
-                        && symbols
-                            .get(*candidate)
-                            .as_method()
-                            .is_some_and(|member| member.parameters.len() == arity)
+                        && symbols.get(*candidate).as_method().is_some_and(|member| {
+                            member.parameters.len() == arity
+                                && member.type_parameters.len() == generic
+                        })
                 })
             })
     }
