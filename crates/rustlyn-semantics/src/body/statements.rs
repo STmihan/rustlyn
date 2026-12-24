@@ -1057,7 +1057,14 @@ impl BodyBinder<'_> {
     /// converted to when it runs (§13.10.6).
     pub(super) fn bind_thrown(&mut self, node: &SyntaxNode) -> BoundExpression {
         let thrown = self.bind_expression(node);
-        if matches!(thrown.ty, Type::Dynamic)
+        // A `new("...")` has no type of its own, and takes this one.
+        let untyped = matches!(
+            thrown.kind,
+            BoundExpressionKind::UnboundCreation(_)
+                | BoundExpressionKind::UnboundConditional(_)
+                | BoundExpressionKind::UnboundSwitch(_)
+        );
+        if (untyped || matches!(thrown.ty, Type::Dynamic))
             && let Some(exception) = self.framework_type("System.Exception")
         {
             return self.convert(thrown, &exception);

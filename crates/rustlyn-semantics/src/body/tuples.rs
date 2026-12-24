@@ -369,9 +369,27 @@ impl BodyBinder<'_> {
         else {
             return self.take_apart_in_phases(syntax, targets, value, span);
         };
-        let consequence = self.take_apart_branches(syntax, targets, *consequence, span)?;
-        let alternative = self.take_apart_branches(syntax, targets, *alternative, span)?;
-        let ty = consequence.ty.clone();
+        // A branch that throws gives nothing to take apart: `(int x, string
+        // y) = found ? pair : throw new E()`.
+        let mut branch = |this: &mut Self, value: BoundExpression| {
+            if throws(&value) {
+                Some(value)
+            } else {
+                this.take_apart_branches(syntax, targets, value, span)
+            }
+        };
+        let mut consequence = branch(self, *consequence)?;
+        let mut alternative = branch(self, *alternative)?;
+        let ty = if throws(&consequence) {
+            alternative.ty.clone()
+        } else {
+            consequence.ty.clone()
+        };
+        for value in [&mut consequence, &mut alternative] {
+            if throws(value) {
+                value.ty = ty.clone();
+            }
+        }
         Some(BoundExpression::new(
             BoundExpressionKind::Conditional {
                 condition,
@@ -1678,6 +1696,15 @@ fn is_value_conditional(value: &BoundExpression) -> bool {
     matches!(&value.kind, BoundExpressionKind::Conditional { consequence, alternative, .. }
         if !matches!(consequence.kind, BoundExpressionKind::RefArgument { .. })
             && !matches!(alternative.kind, BoundExpressionKind::RefArgument { .. }))
+}
+
+/// Whether a value is a `throw`, whatever type it was converted to.
+fn throws(value: &BoundExpression) -> bool {
+    match &value.kind {
+        BoundExpressionKind::Throw(_) => true,
+        BoundExpressionKind::Conversion { operand, .. } => throws(operand),
+        _ => false,
+    }
 }
 
 /// Whether evaluating an expression waits on an `await`: one inside a lambda

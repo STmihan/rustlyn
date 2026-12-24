@@ -32076,3 +32076,44 @@ class Program
          5 2\n",
     );
 }
+
+/// `throw new("...")` makes a `System.Exception` (§13.10.6), as a statement
+/// and as an expression, and a conditional that throws is taken apart by
+/// its other branch. The output is `csc`'s.
+#[test]
+fn a_thrown_new_without_a_type_makes_an_exception() {
+    check(
+        "ThrownNew",
+        r#"
+using System;
+
+class Program
+{
+    static void Statement() { throw new("statement"); }
+    static string Expression(string s) => s ?? throw new("expression");
+    static void Arms(bool b) { throw b switch { true => new("arm"), _ => new InvalidOperationException("other") }; }
+    static void Try(Action a) { try { a(); } catch (Exception e) { Console.WriteLine(e.GetType().Name + " " + e.Message); } }
+    static void Apart(bool found, (int, string) pair)
+    {
+        (int a, string b) = found ? pair : throw new("not found");
+        Console.WriteLine(a + b);
+        var (c, d) = !found ? throw new("not found") : pair;
+        Console.WriteLine(c + d);
+    }
+
+    static void Main()
+    {
+        Try(Statement); Try(() => Expression(null)); Try(() => Arms(true)); Try(() => Arms(false));
+        Apart(true, (1, "one")); Try(() => Apart(false, default));
+    }
+}
+"#,
+        "Exception statement\n\
+         Exception expression\n\
+         InvalidOperationException arm\n\
+         InvalidOperationException other\n\
+         1one\n\
+         1one\n\
+         Exception not found\n",
+    );
+}
