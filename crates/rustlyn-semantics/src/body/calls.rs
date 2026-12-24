@@ -336,9 +336,12 @@ impl BodyBinder<'_> {
                 // underneath, under the name the runtime has for it.
                 let mut name = name;
                 if let Type::Tuple(elements) = &receiver.ty {
+                    // An element that cannot be called hides no extension
+                    // method of its name: `(Map: tree, Value: 1).Map(f)`.
                     if let Some(at) = elements
                         .iter()
                         .position(|element| element.name.as_deref() == Some(name.as_str()))
+                        .filter(|at| self.is_invocable(&elements[*at].ty))
                     {
                         name = format!("Item{}", at + 1);
                     }

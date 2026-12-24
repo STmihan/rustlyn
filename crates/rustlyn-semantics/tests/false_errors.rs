@@ -968,3 +968,19 @@ fn a_generic_method_is_no_delegate_its_type_parameters_cannot_be_inferred_from()
     clean(&source("A"));
     assert_eq!(errors(&source("string")), ["CS0029"]);
 }
+
+// MARK: - an extension method with the name of a tuple element
+
+#[test]
+fn a_tuple_element_that_cannot_be_called_hides_no_extension_method() {
+    clean(
+        "using System;
+         static class E { public static R Map<A, B, R>(this (A, B) t, Func<A, B, R> f) => f(t.Item1, t.Item2); }
+         class C {
+             (int Map, string Value) Pair() => (1, null);
+             (Func<int, int> Map, int Value) Held() => (null, 1);
+             (string, int) M() => Pair().Map((x, y) => (y, x));
+             int N() => Held().Map(3);
+         }",
+    );
+}
