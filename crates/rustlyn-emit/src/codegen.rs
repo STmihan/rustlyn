@@ -11855,14 +11855,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // `I2<string, string>.E += h` names the construction the static
         // event is on, and there is nothing to load for that.
         if let Some(receiver) = receiver.filter(|_| !is_static) {
-            // A struct's accessor is called on the struct where it lives.
-            if self.emitter.is_value_type(&receiver.ty)
-                && !matches!(receiver.ty, Type::TypeParameter(_))
-            {
-                self.emit_member_receiver(receiver, event)?;
-            } else {
-                self.emit_expression(receiver, true)?;
-            }
+            // A struct's accessor is called on the struct where it lives,
+            // and a `T`'s through the address `constrained.` reads.
+            self.emit_member_receiver(receiver, event)?;
         }
         self.emit_expression(handler, true)?;
         // `T.E += h` where `T : I<T>` and `E` is a static abstract event: the
@@ -11911,6 +11906,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             matches!(receiver.kind, BoundExpressionKind::Base) || self.is_base_of(receiver)
         });
         let instruction = if instance && !through_base {
+            if let Some(ty @ Type::TypeParameter(_)) = &receiver_type {
+                let constraint = self.emitter.type_token(ty)?;
+                self.stream.emit(Instruction::Constrained(constraint));
+            }
             Instruction::CallVirtual(token)
         } else {
             Instruction::Call(token)

@@ -31505,3 +31505,64 @@ class Program
          (3, a)\n",
     );
 }
+
+/// `x.E += h` on a `T` calls the accessor through the variable's address
+/// with `constrained.`, so that a struct keeps the handler. The output is
+/// `csc`'s.
+#[test]
+fn an_event_of_a_type_parameter_is_changed_where_the_struct_lives() {
+    check(
+        "EventsOfTypeParameters",
+        r#"
+using System;
+
+interface ISource { event Action E; void Fire(); }
+struct Value : ISource
+{
+    Action held;
+    public event Action E { add { held += value; } remove { held -= value; } }
+    public void Fire() { if (held == null) Console.WriteLine("none"); else held(); }
+}
+class Reference : ISource
+{
+    public event Action E;
+    public void Fire() { if (E == null) Console.WriteLine("none"); else E(); }
+}
+class Holder<T> where T : ISource, new()
+{
+    public T Source = new T();
+    public void Go() { Source.E += () => Console.WriteLine("field"); Source.Fire(); }
+}
+class Program
+{
+    static void Handler() => Console.WriteLine("fired");
+    static void OfValue<T>(T x) where T : ISource { x.E += Handler; x.Fire(); x.E -= Handler; x.Fire(); }
+    static void OfRef<T>(ref T x) where T : ISource { x.E += Handler; }
+    static void OfElement<T>(T[] x) where T : ISource { x[0].E += Handler; x[0].Fire(); }
+    static void OfIn<T>(in T x) where T : ISource { x.E += Handler; x.Fire(); }
+
+    static void Main()
+    {
+        OfValue(new Reference()); OfValue(new Value());
+        var reference = new Reference(); OfRef(ref reference); reference.Fire();
+        var value = new Value(); OfRef(ref value); value.Fire();
+        OfElement(new[] { new Reference() }); OfElement(new[] { new Value() });
+        OfIn(new Reference()); OfIn(new Value());
+        new Holder<Reference>().Go(); new Holder<Value>().Go();
+    }
+}
+"#,
+        "fired\n\
+         none\n\
+         fired\n\
+         none\n\
+         fired\n\
+         fired\n\
+         fired\n\
+         fired\n\
+         fired\n\
+         none\n\
+         field\n\
+         field\n",
+    );
+}
