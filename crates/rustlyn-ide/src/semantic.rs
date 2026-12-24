@@ -4469,9 +4469,16 @@ mod tests {
             ("Mono.Cecil", "Mono"),
             ("Unity.Burst.Cecil", "Burst"),
             ("Unity.CompilationPipeline.Common", "Pipeline"),
+            ("Merged.Tool", "Merged"),
         ] {
             let source = if member == "Pipeline" {
                 "namespace Unity.CompilationPipeline.Common { public class Message { } }"
+                    .to_string()
+            } else if member == "Merged" {
+                // A tool with Cecil merged into it: internal, and shown to
+                // one assembly of the project only.
+                "[assembly: System.Runtime.CompilerServices.InternalsVisibleTo(\"Friend\")]\n\
+                 namespace Mono.Cecil { internal class AssemblyDefinition { public int Merged; } }"
                     .to_string()
             } else {
                 format!(
@@ -4513,8 +4520,12 @@ mod tests {
                 "Burst.CodeGen".to_string(),
                 "Collections.CodeGen".to_string(),
                 "Both".to_string(),
+                "Stranger".to_string(),
+                "Friend".to_string(),
             ],
             owned_files: vec![
+                (PathBuf::from("/p/Stranger.cs"), 3),
+                (PathBuf::from("/p/Friend.cs"), 4),
                 (PathBuf::from("/p/Burst.cs"), 0),
                 (PathBuf::from("/p/Collections.cs"), 1),
                 (PathBuf::from("/p/Both.cs"), 2),
@@ -4530,6 +4541,8 @@ mod tests {
                 vec!["unity.burst.cecil".to_string()],
                 vec!["mono.cecil".to_string()],
                 vec!["mono.cecil".to_string(), "unity.burst.cecil".to_string()],
+                vec!["mono.cecil".to_string(), "merged.tool".to_string()],
+                vec!["mono.cecil".to_string(), "merged.tool".to_string()],
             ],
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
@@ -4546,6 +4559,8 @@ mod tests {
                 ),
                 (PathBuf::from("/p/Collections.cs"), code("Mono")),
                 (PathBuf::from("/p/Both.cs"), code("Mono")),
+                (PathBuf::from("/p/Stranger.cs"), code("Mono")),
+                (PathBuf::from("/p/Friend.cs"), code("Mono")),
             ],
             &references,
             None,
@@ -4562,6 +4577,8 @@ mod tests {
         assert_eq!(errors("/p/Burst.cs"), Vec::<String>::new());
         assert_eq!(errors("/p/Collections.cs"), Vec::<String>::new());
         assert!(errors("/p/Both.cs").contains(&"CS0433".to_string()));
+        assert_eq!(errors("/p/Stranger.cs"), Vec::<String>::new());
+        assert!(errors("/p/Friend.cs").contains(&"CS0433".to_string()));
     }
 
     /// A save inside a body reuses the previous compilation rather than

@@ -971,10 +971,10 @@ impl Compilation {
     ///
     /// A type the source declares wins over one of a reference, and the core
     /// library's loses to any other (Roslyn's `BestSymbolLocation`), so only
-    /// two types of two ordinary references are ambiguous. Only what code
-    /// here can see was loaded at all, so whatever is here is a candidate —
-    /// except where the assembly of `tree` says which references it has,
-    /// and the other type's is not one of them.
+    /// two types of two ordinary references are ambiguous. When several
+    /// assemblies are compiled together, an `internal` type exposed via
+    /// `[InternalsVisibleTo]` to one assembly is still loaded for all of them,
+    /// so each candidate must be both referenced by and visible to `tree`.
     #[must_use]
     pub fn same_type_elsewhere(&self, ty: SymbolId, tree: usize) -> Option<SymbolId> {
         if !self.is_from_metadata(ty) {
@@ -1011,6 +1011,7 @@ impl Compilation {
                         reference.name != assembly.name && Some(reference.name.as_str()) != corlib
                     })
                     && self.references_assembly_of(other, tree) != Some(false)
+                    && self.sees(other, tree)
             })
     }
 
