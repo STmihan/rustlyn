@@ -30805,3 +30805,63 @@ class Program
          string loosestring q\n",
     );
 }
+
+/// A collection that lists `IList` before `IList<T>` is walked as the
+/// sequence of `T`, and one seen as a plain `IList` through the plain
+/// enumerator. The output is `csc`'s.
+#[test]
+fn a_loop_walks_the_generic_sequence_listed_after_a_plain_one() {
+    check(
+        "GenericSequence",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+
+class Sequence<T> : IList, IList<T>
+{
+    readonly List<T> items = new List<T>();
+    public Sequence(params T[] values) { items.AddRange(values); }
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => items.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => throw new Exception("walked as objects");
+    int IList.Add(object value) => 0;
+    void IList.Clear() { }
+    bool IList.Contains(object value) => false;
+    int IList.IndexOf(object value) => -1;
+    void IList.Insert(int index, object value) { }
+    void IList.Remove(object value) { }
+    void IList.RemoveAt(int index) { }
+    bool IList.IsFixedSize => false;
+    bool IList.IsReadOnly => false;
+    object IList.this[int index] { get => items[index]; set { } }
+    void ICollection.CopyTo(Array array, int index) { }
+    int ICollection.Count => items.Count;
+    bool ICollection.IsSynchronized => false;
+    object ICollection.SyncRoot => this;
+    int IList<T>.IndexOf(T item) => -1;
+    void IList<T>.Insert(int index, T item) { }
+    void IList<T>.RemoveAt(int index) { }
+    T IList<T>.this[int index] { get => items[index]; set { } }
+    void ICollection<T>.Add(T item) { }
+    void ICollection<T>.Clear() { }
+    bool ICollection<T>.Contains(T item) => false;
+    void ICollection<T>.CopyTo(T[] array, int index) { }
+    bool ICollection<T>.Remove(T item) => false;
+    int ICollection<T>.Count => items.Count;
+    bool ICollection<T>.IsReadOnly => false;
+}
+class Program
+{
+    static void Main()
+    {
+        var total = 1.0;
+        foreach (var item in new Sequence<double>(1.5, 2)) total *= item;
+        Console.WriteLine(total);
+        IList plain = new Sequence<int>();
+        try { foreach (var item in plain) { } } catch (Exception e) { Console.WriteLine(e.Message); }
+    }
+}
+"#,
+        "3\nwalked as objects\n",
+    );
+}

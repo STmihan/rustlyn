@@ -1,6 +1,7 @@
 //! An interface that is several constructions of one generic interface has a
-//! member of the overload set for each of them (§12.5). Every case here was
-//! put to Roslyn.
+//! member of the overload set for each of them (§12.5), and a collection
+//! that is both a plain and a generic sequence is walked as the generic one
+//! (§13.9.5.2). Every case here was put to Roslyn.
 
 use rustlyn_semantics::Compilation;
 use rustlyn_syntax::parse;
@@ -166,6 +167,44 @@ fn a_call_two_constructions_take_equally_well_is_ambiguous() {
         [
             "CS0121 'N': The call is ambiguous between the following methods or \
           properties: 'IOne<IA>.N(int)' and 'IOne<IB>.N(int)'"
+        ]
+    );
+}
+
+// MARK: - `foreach` over a plain and a generic sequence at once
+
+/// The errors of a loop over a `Both<double>`, whose plain interface is
+/// listed first and whose `GetEnumerator`s are both explicit.
+fn in_loop(body: &str) -> Vec<String> {
+    errors(&format!(
+        "using System.Collections; using System.Collections.Generic;
+         interface IPlain : IEnumerable {{ }}
+         interface IGeneric<T> : IEnumerable<T> {{ }}
+         abstract class Both<T> : IPlain, IGeneric<T> {{
+             IEnumerator<T> IEnumerable<T>.GetEnumerator() => null;
+             IEnumerator IEnumerable.GetEnumerator() => null;
+         }}
+         class Program {{
+             static void F(Both<double> both, IPlain plain) {{ double total = 1; {body} }}
+         }}"
+    ))
+}
+
+#[test]
+fn a_loop_prefers_the_generic_sequence_listed_after_a_plain_one() {
+    assert_eq!(
+        in_loop("foreach (var item in both) total *= item;"),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_loop_over_a_plain_sequence_still_gives_objects() {
+    assert_eq!(
+        in_loop("foreach (var item in plain) total *= item;"),
+        [
+            "CS0019 'total *= item': Operator '*=' cannot be applied to operands \
+          of type 'double' and 'object'"
         ]
     );
 }
