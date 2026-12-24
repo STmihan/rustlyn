@@ -502,11 +502,8 @@ impl<'a> BodyBinder<'a> {
         self.binder
             .compilation()
             .trees()
-            .get(self.tree)
-            .map_or_else(
-                Default::default,
-                rustlyn_syntax::SyntaxTree::language_version,
-            )
+            .language_version(self.tree)
+            .unwrap_or_default()
     }
 
     fn new(

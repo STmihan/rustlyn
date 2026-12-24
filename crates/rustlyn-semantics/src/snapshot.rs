@@ -38,7 +38,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 28;
+const FORMAT: u32 = 30;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -160,6 +160,38 @@ impl Compilation {
                 out.u32(u32::from(*assembly));
             }
         }
+        let mut source_obsolete: Vec<_> = crate::obsolete::declared_obsolete_map(self)
+            .iter()
+            .collect();
+        source_obsolete.sort_by_key(|(id, _)| id.0);
+        out.usize(source_obsolete.len());
+        for (id, obsolete) in source_obsolete {
+            out.id(*id);
+            match &obsolete.message {
+                Some(message) => {
+                    out.u8(1);
+                    out.str(message);
+                }
+                None => out.u8(0),
+            }
+            out.bool(obsolete.error);
+        }
+        let mut source_priorities: Vec<_> = crate::priority::declared_priorities_map(self)
+            .iter()
+            .collect();
+        source_priorities.sort_by_key(|(id, _)| id.0);
+        out.usize(source_priorities.len());
+        for (id, priority) in source_priorities {
+            out.id(*id);
+            out.u32(*priority as u32);
+        }
+        let mut source_derivation: Vec<_> = self.source_derivation_map().iter().collect();
+        source_derivation.sort_by_key(|(base, _)| base.0);
+        out.usize(source_derivation.len());
+        for (base, derived) in source_derivation {
+            out.id(*base);
+            out.ids(derived);
+        }
         out.finish()
     }
 
@@ -262,6 +294,32 @@ impl Compilation {
                 .collect::<Option<Vec<u16>>>()?;
             tree_assemblies_also.insert(tree, also);
         }
+        let obsolete_count = input.usize()?;
+        let mut source_obsolete = HashMap::with_capacity(obsolete_count);
+        for _ in 0..obsolete_count {
+            let id = input.id()?;
+            let message = match input.u8()? {
+                0 => None,
+                1 => Some(input.string()?),
+                _ => return None,
+            };
+            let error = input.bool()?;
+            source_obsolete.insert(id, crate::obsolete::Obsolete { message, error });
+        }
+        let priority_count = input.usize()?;
+        let mut source_priorities = HashMap::with_capacity(priority_count);
+        for _ in 0..priority_count {
+            let id = input.id()?;
+            let priority = input.u32()? as i32;
+            source_priorities.insert(id, priority);
+        }
+        let derivation_count = input.usize()?;
+        let mut source_derivation = HashMap::with_capacity(derivation_count);
+        for _ in 0..derivation_count {
+            let base = input.id()?;
+            let derived = input.ids()?;
+            source_derivation.insert(base, derived);
+        }
         if !input.is_eof() || symbols.symbols.len() <= global.index() {
             return None;
         }
@@ -272,6 +330,7 @@ impl Compilation {
             symbols,
             global,
             diagnostics: Vec::new(),
+            syntax_diagnostic_count: 0,
             special_types: Default::default(),
             well_known: Default::default(),
             declarations,
@@ -289,10 +348,12 @@ impl Compilation {
             circular_constants: RwLock::new(std::collections::BTreeSet::new()),
             imports: RwLock::new(HashMap::new()),
             global_imports: RwLock::new(None),
-            obsolete: std::sync::OnceLock::new(),
+            obsolete: std::sync::OnceLock::from(source_obsolete),
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: crate::compilation::CompilationOptions::default(),
-            priorities: std::sync::OnceLock::new(),
+            priorities: std::sync::OnceLock::from(source_priorities),
+            source_derivation: std::sync::OnceLock::from(source_derivation),
+            metadata_derivation: std::sync::OnceLock::new(),
             assembly_references,
             namespaces_seen: RwLock::new(HashMap::new()),
             source_friends,

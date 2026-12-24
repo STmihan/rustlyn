@@ -2798,6 +2798,13 @@ impl BodyBinder<'_> {
     fn written_com_default(&mut self, parameter: SymbolId) -> Option<ComDefault> {
         let compilation = self.binder.compilation();
         let &(tree, at) = compilation.declaration_nodes(parameter).first()?;
+        let text = compilation.trees().source(tree)?.text();
+        if !text.contains("MarshalAs")
+            && !text.contains("IUnknownConstant")
+            && !text.contains("IDispatchConstant")
+        {
+            return None;
+        }
         let node = compilation.trees().get(tree)?.root().find_node(at)?;
         if let Some(attribute) = crate::declare::parameter_attribute(&node, "MarshalAs")
             && let Some(bound) = self.binder.bind_attribute(tree, &node, &attribute)
@@ -2908,13 +2915,13 @@ impl BodyBinder<'_> {
                 (ConstantValue::String(name), string)
             }
             CallerInfo::LineNumber => {
-                let source = compilation.trees().get(self.tree)?.source().clone();
+                let source = compilation.trees().source(self.tree)?.clone();
                 let at = self.caller_position(span);
                 let line = rustlyn_text::LineIndex::new(source.text()).line_of(at) + 1;
                 (ConstantValue::Int32(line as i32), int)
             }
             CallerInfo::FilePath => {
-                let source = compilation.trees().get(self.tree)?.source().clone();
+                let source = compilation.trees().source(self.tree)?.clone();
                 (ConstantValue::String(source.name().to_string()), string)
             }
             CallerInfo::ArgumentExpression(_) | CallerInfo::ArgumentConstant(_) => {
@@ -2974,7 +2981,7 @@ impl BodyBinder<'_> {
                     .iter()
                     .position(|candidate| symbols.get(*candidate).name == target)?;
                 let at = given.get(at).copied().flatten()?;
-                let source = compilation.trees().get(self.tree)?.source().clone();
+                let source = compilation.trees().source(self.tree)?.clone();
                 let text = source
                     .text()
                     .get(at.start() as usize..at.end() as usize)?

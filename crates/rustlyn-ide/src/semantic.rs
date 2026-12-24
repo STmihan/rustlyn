@@ -35,6 +35,7 @@ use rustlyn_syntax::{ParseOptions, SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTr
 use rustlyn_text::{SourceText, TextSpan};
 
 mod actions;
+mod assembly;
 mod assist;
 mod classify;
 mod complete;
@@ -138,8 +139,9 @@ pub struct Semantic {
 }
 
 /// How many bound bodies are kept before the cache starts over. A body is
-/// kilobytes to tens of kilobytes.
-const KEPT_BODIES: usize = 4096;
+/// kilobytes to tens of kilobytes; bulk project scans bypass this cache so it
+/// only retains active open-file bodies.
+const KEPT_BODIES: usize = 1024;
 
 impl Drop for Semantic {
     fn drop(&mut self) {
@@ -480,7 +482,7 @@ impl Semantic {
                 && previous.project.symbols == project.symbols
                 && previous.project.assembly_symbols == project.assembly_symbols
                 && previous.project.language_versions == project.language_versions;
-            same.then(|| trees.get(index).cloned()).flatten()
+            same.then(|| trees.get(index)).flatten()
         };
 
         let mut trees: Vec<Option<SyntaxTree>> = vec![None; sources.len()];
@@ -985,9 +987,21 @@ impl Semantic {
         self.paths.get(&tree).map(PathBuf::as_path)
     }
 
-    /// A view of one of the compiled files.
+    /// A view of one of the compiled files, caching bound bodies in
+    /// `self.bodies` for repeated single-file editor queries.
     #[must_use]
     pub fn view(&self, tree: usize) -> Option<View<'_>> {
+        self.view_inner(tree, true)
+    }
+
+    /// A view for project-wide scans (`references`, `code_lens`, `implicit`,
+    /// `incoming_calls`): keeps bound bodies only for the lifetime of this
+    /// view so parallel scans neither contend on nor evict `self.bodies`.
+    pub(super) fn scan_view(&self, tree: usize) -> Option<View<'_>> {
+        self.view_inner(tree, false)
+    }
+
+    fn view_inner(&self, tree: usize, cache_bodies: bool) -> Option<View<'_>> {
         let root = self.compilation.trees().get(tree)?.root();
         Some(View {
             semantic: self,
@@ -998,6 +1012,7 @@ impl Semantic {
             above: HashMap::new(),
             contexts: HashMap::new(),
             speculation: None,
+            cache_bodies,
         })
     }
 
@@ -1028,6 +1043,7 @@ impl Semantic {
             above: HashMap::new(),
             contexts: HashMap::new(),
             speculation: Some(speculation),
+            cache_bodies: false,
         })
     }
 
@@ -1175,12 +1191,22 @@ impl Semantic {
                 .map(|span| (path.to_path_buf(), span))
                 .collect();
         }
-        let candidates: Vec<usize> = self
-            .paths
-            .keys()
-            .copied()
-            .filter(|&other| other != tree || view.speculation.is_none())
-            .collect();
+        let scoped = match &target {
+            Resolved::Symbol(symbol) => self.private_scope_trees(*symbol),
+            Resolved::Local { .. } => None,
+        };
+        let candidates: Vec<usize> = match scoped {
+            Some(trees) => trees
+                .into_iter()
+                .filter(|&other| other != tree || view.speculation.is_none())
+                .collect(),
+            None => self
+                .paths
+                .keys()
+                .copied()
+                .filter(|&other| other != tree || view.speculation.is_none())
+                .collect(),
+        };
         let found = parallel(candidates.len(), |index| {
             let tree = candidates[index];
             // The text, not the tree: most files do not have the word at
@@ -1198,7 +1224,7 @@ impl Semantic {
             {
                 return Vec::new();
             }
-            let Some(mut view) = self.view(tree) else {
+            let Some(mut view) = self.scan_view(tree) else {
                 return Vec::new();
             };
             let path = self.paths[&tree].clone();
@@ -1228,6 +1254,45 @@ impl Semantic {
             return symbols.get(container).name.clone();
         }
         references::short_name(&found.name).to_string()
+    }
+
+    /// For a `private` member (or `private` nested type) that does not
+    /// implement an interface or override anything, returns the trees of its
+    /// declaring type — the only files in C# where it can legally be named.
+    pub(super) fn private_scope_trees(&self, symbol: SymbolId) -> Option<Vec<usize>> {
+        let symbols = self.compilation.symbols();
+        let info = symbols.get(symbol);
+        if info.accessibility != rustlyn_semantics::Accessibility::Private {
+            return None;
+        }
+        if matches!(
+            info.kind,
+            SymbolKind::Namespace
+                | SymbolKind::TypeParameter
+                | SymbolKind::Local
+                | SymbolKind::Parameter
+        ) {
+            return None;
+        }
+        // Explicit interface implementations (`IFoo.Bar`) are recorded as
+        // `Private` but are reachable through the interface from anywhere.
+        if info.name.contains('.') {
+            return None;
+        }
+        let container = info.container?;
+        let owner = symbols.get(container);
+        if owner.kind != SymbolKind::NamedType || owner.locations.is_empty() {
+            return None;
+        }
+        let mut trees: Vec<usize> = owner
+            .locations
+            .iter()
+            .map(|location| location.tree)
+            .filter(|tree| self.paths.contains_key(tree))
+            .collect();
+        trees.sort_unstable();
+        trees.dedup();
+        (!trees.is_empty()).then_some(trees)
     }
 
     // MARK: - completion
@@ -1273,6 +1338,10 @@ pub struct View<'a> {
     contexts: HashMap<NodeKey, Arc<rustlyn_semantics::Context>>,
     /// Set when this is the editor's text rather than the compiled one.
     speculation: Option<Speculation>,
+    /// Whether bound bodies should also be shared through `Semantic::bodies`.
+    /// False during project-wide scans to avoid mutex contention and cache
+    /// churn.
+    cache_bodies: bool,
 }
 
 /// Which node of the tree: where it starts and the green node it is. The
@@ -1565,9 +1634,9 @@ impl<'a> View<'a> {
         if let Some(body) = self.bodies.get(&owner.span()) {
             return Some(body.clone());
         }
-        if self.speculation.is_some() {
-            // Bound against the editor's text: nobody else will ask about
-            // this version of it.
+        if self.speculation.is_some() || !self.cache_bodies {
+            // Bound against the editor's unsaved text or a one-shot project
+            // scan: keep only inside this view without touching `Semantic::bodies`.
             let body = Arc::new(self.model.bind_body_for_editor(&owner));
             self.bodies.insert(owner.span(), body.clone());
             return Some(body);
@@ -3239,6 +3308,48 @@ pub(crate) fn parallel<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) 
     });
     results.sort_by_key(|(index, _)| *index);
     results.into_iter().map(|(_, value)| value).collect()
+}
+
+/// Runs `work` across every core for each index in `0..count`, stopping as
+/// soon as `stop()` returns true. Used by streaming queries that emit batches
+/// as individual files complete.
+pub(crate) fn parallel_for_each(
+    count: usize,
+    stop: &(dyn Fn() -> bool + Sync),
+    work: impl Fn(usize) + Sync,
+) {
+    if count == 0 || stop() {
+        return;
+    }
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(count);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .name("rustlyn-worker".into())
+                    .stack_size(64 << 20)
+                    .spawn_scoped(scope, || {
+                        loop {
+                            if stop() {
+                                break;
+                            }
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= count {
+                                break;
+                            }
+                            work(index);
+                        }
+                    })
+                    .expect("a worker thread")
+            })
+            .collect();
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
 }
 
 /// A symbol's kind, in the terms of an outline.

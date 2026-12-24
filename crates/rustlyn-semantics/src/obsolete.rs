@@ -22,10 +22,10 @@ use crate::types::Type;
 
 /// What an `[Obsolete]` says: its message, if it gave one, and whether it
 /// makes a use an error.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Obsolete {
-    message: Option<String>,
-    error: bool,
+    pub(crate) message: Option<String>,
+    pub(crate) error: bool,
 }
 
 /// Adds a diagnostic for every name in `body` that means an obsolete member
@@ -398,6 +398,13 @@ fn within_obsolete(compilation: &Compilation, member: Option<SymbolId>) -> bool 
     false
 }
 
+/// Every `[Obsolete]` attribute declared in source files, computed once.
+pub(crate) fn declared_obsolete_map(compilation: &Compilation) -> &HashMap<SymbolId, Obsolete> {
+    compilation
+        .obsolete
+        .get_or_init(|| declared_obsolete(compilation))
+}
+
 /// The `[Obsolete]` on a symbol's declaration.
 fn obsolete(compilation: &Compilation, symbol: SymbolId) -> Option<Obsolete> {
     if compilation.is_from_metadata(symbol) {
@@ -410,11 +417,43 @@ fn obsolete(compilation: &Compilation, symbol: SymbolId) -> Option<Obsolete> {
                 error: *error,
             });
     }
-    compilation
-        .obsolete
-        .get_or_init(|| declared_obsolete(compilation))
-        .get(&symbol)
-        .cloned()
+    declared_obsolete_map(compilation).get(&symbol).cloned()
+}
+
+/// Extracts every `[Obsolete]` declaration in a single already-parsed tree.
+pub(crate) fn declared_obsolete_in_tree(
+    compilation: &Compilation,
+    tree: usize,
+    syntax: &rustlyn_syntax::SyntaxTree,
+) -> Vec<(SymbolId, Obsolete)> {
+    let mut entries = Vec::new();
+    for list in syntax
+        .root()
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::AttributeList)
+    {
+        let Some(declaration) = list.parent() else {
+            continue;
+        };
+        let Some(obsolete) = attribute_of(declaration) else {
+            continue;
+        };
+        // A field's attributes are on the declaration that holds its
+        // declarators, and each declarator is a symbol.
+        let declared: Vec<SyntaxNode> = match declaration.kind() {
+            SyntaxKind::FieldDeclaration | SyntaxKind::EventFieldDeclaration => declaration
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::VariableDeclarator)
+                .collect(),
+            _ => vec![declaration.clone()],
+        };
+        for node in declared {
+            if let Some(symbol) = compilation.declared_symbol(tree, node.span()) {
+                entries.push((symbol, obsolete.clone()));
+            }
+        }
+    }
+    entries
 }
 
 /// Every declaration in the source with an `[Obsolete]` on it. A file that
@@ -423,42 +462,30 @@ fn obsolete(compilation: &Compilation, symbol: SymbolId) -> Option<Obsolete> {
 /// The text is asked before the tree: a compilation read back from disk
 /// parses a tree the first time it is asked for, and asking for every tree
 /// here parsed the whole project to find the handful of files that say
-/// `Obsolete` — seconds on a large one, and every tree kept after.
+/// `Obsolete` — seconds on a large one, and every tree kept after. On large
+/// projects, matching files are parsed in parallel via ephemeral trees so they
+/// do not flood the bounded `Trees` cache with hundreds of cold files.
 fn declared_obsolete(compilation: &Compilation) -> HashMap<SymbolId, Obsolete> {
-    let mut found = HashMap::new();
-    for tree in compilation.corlib_trees..compilation.trees().len() {
-        if !says(compilation, tree, "Obsolete") {
-            continue;
-        }
-        let Some(syntax) = compilation.trees().get(tree) else {
-            continue;
+    const EPHEMERAL_THRESHOLD: usize = 64;
+    let total = compilation.trees().len();
+    let use_ephemeral = total > EPHEMERAL_THRESHOLD;
+    let matching: Vec<usize> = (compilation.corlib_trees..total)
+        .filter(|&tree| says(compilation, tree, "Obsolete"))
+        .collect();
+    let per_tree = crate::parallel::map(&matching, |&tree| {
+        let syntax = if use_ephemeral {
+            compilation.trees().get_ephemeral(tree)
+        } else {
+            compilation.trees().get(tree)
         };
-        for list in syntax
-            .root()
-            .descendants()
-            .filter(|node| node.kind() == SyntaxKind::AttributeList)
-        {
-            let Some(declaration) = list.parent() else {
-                continue;
-            };
-            let Some(obsolete) = attribute_of(declaration) else {
-                continue;
-            };
-            // A field's attributes are on the declaration that holds its
-            // declarators, and each declarator is a symbol.
-            let declared: Vec<SyntaxNode> = match declaration.kind() {
-                SyntaxKind::FieldDeclaration | SyntaxKind::EventFieldDeclaration => declaration
-                    .descendants()
-                    .filter(|node| node.kind() == SyntaxKind::VariableDeclarator)
-                    .collect(),
-                _ => vec![declaration.clone()],
-            };
-            for node in declared {
-                if let Some(symbol) = compilation.declared_symbol(tree, node.span()) {
-                    found.insert(symbol, obsolete.clone());
-                }
-            }
-        }
+        let Some(syntax) = syntax else {
+            return Vec::new();
+        };
+        declared_obsolete_in_tree(compilation, tree, &syntax)
+    });
+    let mut found = HashMap::new();
+    for (symbol, obsolete) in per_tree.into_iter().flatten() {
+        found.insert(symbol, obsolete);
     }
     found
 }
@@ -648,10 +675,40 @@ mod tests {
 
     #[test]
     fn only_a_file_that_says_obsolete_is_parsed_to_find_it() {
+        let compilation = Compilation::parse_with_references(
+            vec![
+                SourceText::new(
+                    "Old.cs",
+                    "public class Old { [System.Obsolete(\"gone\")] public void M() { } }",
+                ),
+                SourceText::new("Plain.cs", "public class Plain { public void N() { } }"),
+            ],
+            &rustlyn_syntax::ParseOptions::default(),
+            &[],
+        );
+        let (old, plain) = (compilation.corlib_trees, compilation.corlib_trees + 1);
+        assert!(!compilation.trees().is_parsed(old) && !compilation.trees().is_parsed(plain));
+
+        let class = compilation.type_by_metadata_name("Old").expect("Old");
+        let method = compilation.symbols().lookup(class, "M")[0];
+        let found = obsolete(&compilation, method).expect("M is obsolete");
+        assert_eq!(found.message.as_deref(), Some("gone"));
+        assert!(
+            compilation.trees().is_parsed(old),
+            "the file that says it is read"
+        );
+        assert!(
+            !compilation.trees().is_parsed(plain),
+            "a file that never says Obsolete stays unparsed"
+        );
+    }
+
+    #[test]
+    fn obsolete_survives_a_snapshot_without_parsing_any_file() {
         let compilation = Compilation::create(vec![
             parse(SourceText::new(
                 "Old.cs",
-                "public class Old { [System.Obsolete(\"gone\")] public void M() { } }",
+                "public class Old { [System.Obsolete(\"gone\", true)] public void M() { } }",
             )),
             parse(SourceText::new(
                 "Plain.cs",
@@ -667,10 +724,10 @@ mod tests {
         let method = read.symbols().lookup(class, "M")[0];
         let found = obsolete(&read, method).expect("M is obsolete");
         assert_eq!(found.message.as_deref(), Some("gone"));
-        assert!(read.trees().is_parsed(old), "the file that says it is read");
+        assert!(found.error);
         assert!(
-            !read.trees().is_parsed(plain),
-            "a file that never says Obsolete stays unparsed"
+            !read.trees().is_parsed(old) && !read.trees().is_parsed(plain),
+            "reloaded snapshot answers obsolete without parsing any file"
         );
     }
 }

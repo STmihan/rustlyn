@@ -68,6 +68,11 @@ pub struct Compilation {
     pub(crate) symbols: Symbols,
     pub(crate) global: SymbolId,
     pub(crate) diagnostics: Vec<CompilationDiagnostic>,
+    /// How many entries at the front of `diagnostics` came from syntax
+    /// (ordered by tree index), before declaration diagnostics begin. Stored
+    /// explicitly so incremental replacement does not need to parse every
+    /// untouched tree to find the boundary.
+    pub(crate) syntax_diagnostic_count: usize,
     /// Each special type, by its discriminant.
     pub(crate) special_types: [Option<SymbolId>; SpecialType::ALL.len()],
     /// What each of [`WELL_KNOWN`] names, found once when the compilation is
@@ -169,6 +174,15 @@ pub struct Compilation {
     /// The `[OverloadResolutionPriority]` of every member of the source that
     /// has one, found when overload resolution first asks.
     pub(crate) priorities: std::sync::OnceLock<HashMap<SymbolId, i32>>,
+    /// Direct source derivation edges: each base type mapped to the source
+    /// types that directly extend or implement it. Persisted in snapshots and
+    /// maintained incrementally so hierarchy and reference-cascade queries do
+    /// not scan every type in the project on demand.
+    pub(crate) source_derivation: std::sync::OnceLock<HashMap<SymbolId, Vec<SymbolId>>>,
+    /// Direct metadata derivation edges built on demand from `loaded.bases`,
+    /// used only when walking transitive derived source types of a metadata
+    /// base type.
+    pub(crate) metadata_derivation: std::sync::OnceLock<HashMap<SymbolId, Vec<SymbolId>>>,
     /// Which of the assemblies the compilation was made as each tree goes
     /// into, as an index into those names, for an editor compiling several
     /// projects at once. A tree past the end, or at `u16::MAX`, is any of
@@ -212,10 +226,7 @@ impl Compilation {
     #[must_use]
     pub fn language_version(&self) -> LanguageVersion {
         self.trees
-            .iter()
-            .skip(self.corlib_trees)
-            .map(SyntaxTree::language_version)
-            .next()
+            .language_version(self.corlib_trees)
             .unwrap_or_default()
     }
 
@@ -231,7 +242,7 @@ impl Compilation {
         let Some(tree) = self.symbols.file_of(id) else {
             return name;
         };
-        let path = self.trees.get(tree).map_or("", |tree| tree.source().name());
+        let path = self.trees.source(tree).map_or("", SourceText::name);
         let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
         let stem = file.rfind('.').map_or(file, |dot| &file[..dot]);
         let mut prefix = String::from("<");
@@ -460,6 +471,7 @@ impl Compilation {
 
         // Syntax errors first, in file order, then what the declaration pass
         // found: the order a compiler reports them in.
+        let syntax_diagnostic_count = syntax_diagnostics.len();
         let mut diagnostics: Vec<_> = syntax_diagnostics
             .into_iter()
             .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic })
@@ -497,6 +509,7 @@ impl Compilation {
             symbols,
             global,
             diagnostics,
+            syntax_diagnostic_count,
             special_types: [None; SpecialType::ALL.len()],
             well_known: [None; WELL_KNOWN.len()],
             declarations,
@@ -522,6 +535,8 @@ impl Compilation {
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: CompilationOptions::default(),
             priorities: std::sync::OnceLock::new(),
+            source_derivation: std::sync::OnceLock::new(),
+            metadata_derivation: std::sync::OnceLock::new(),
             tree_assemblies: Vec::new(),
             assembly_references: Vec::new(),
             namespaces_seen: RwLock::new(HashMap::new()),
@@ -631,7 +646,7 @@ impl Compilation {
 
     /// The trees the caller handed over, without the core library.
     #[must_use]
-    pub fn source_trees(&self) -> Vec<&SyntaxTree> {
+    pub fn source_trees(&self) -> Vec<SyntaxTree> {
         (self.corlib_trees..self.trees.len())
             .filter_map(|index| self.trees.get(index))
             .collect()
@@ -679,7 +694,11 @@ impl Compilation {
     pub fn render(&self, entry: &CompilationDiagnostic) -> String {
         entry
             .diagnostic
-            .display_with(self.trees[entry.tree].source())
+            .display_with(
+                self.trees
+                    .source(entry.tree)
+                    .expect("a tree of this compilation"),
+            )
             .to_string()
     }
 
@@ -836,6 +855,176 @@ impl Compilation {
     #[must_use]
     pub fn metadata_bases(&self, symbol: SymbolId) -> Option<&[Type]> {
         self.loaded.bases.get(&symbol).map(Vec::as_slice)
+    }
+
+    /// Direct source derivation edges: each base type mapped to every source
+    /// type that directly extends or implements it.
+    ///
+    /// Built once (in parallel, grouped by file using ephemeral trees so
+    /// neither `Trees`' LRU cache nor `Compilation::imports` grows across
+    /// tens of thousands of files) and persisted in snapshots.
+    #[must_use]
+    pub fn source_derivation_map(&self) -> &HashMap<SymbolId, Vec<SymbolId>> {
+        self.source_derivation
+            .get_or_init(|| self.compute_source_derivation())
+    }
+
+    /// Every source type that derives from or implements `ty` — directly when
+    /// `!transitive`, or through any chain of source or metadata types when
+    /// `transitive`.
+    #[must_use]
+    pub fn derived_source_types(&self, ty: SymbolId, transitive: bool) -> Vec<SymbolId> {
+        let source_map = self.source_derivation_map();
+        if !transitive {
+            return source_map.get(&ty).map_or_else(Vec::new, |list| {
+                list.iter().copied().filter(|&id| id != ty).collect()
+            });
+        }
+        let meta_map = self
+            .is_from_metadata(ty)
+            .then(|| self.metadata_derivation_map());
+        let mut found = Vec::new();
+        let mut seen = HashSet::from([ty]);
+        let mut queue = vec![ty];
+        while let Some(current) = queue.pop() {
+            if let Some(list) = source_map.get(&current) {
+                for &derived in list {
+                    if seen.insert(derived) {
+                        found.push(derived);
+                        queue.push(derived);
+                    }
+                }
+            }
+            if let Some(meta) = meta_map
+                && self.is_from_metadata(current)
+                && let Some(list) = meta.get(&current)
+            {
+                for &derived in list {
+                    if seen.insert(derived) {
+                        queue.push(derived);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn metadata_derivation_map(&self) -> &HashMap<SymbolId, Vec<SymbolId>> {
+        self.metadata_derivation.get_or_init(|| {
+            let mut map: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+            for (&derived, bases) in &self.loaded.bases {
+                for base in bases {
+                    if let Type::Named { symbol, .. } = base {
+                        let list = map.entry(*symbol).or_default();
+                        if !list.contains(&derived) {
+                            list.push(derived);
+                        }
+                    }
+                }
+            }
+            map
+        })
+    }
+
+    fn compute_source_derivation(&self) -> HashMap<SymbolId, Vec<SymbolId>> {
+        let timing = crate::timing::phase("derivation map");
+        let equatable = self.type_by_metadata_name("System.IEquatable`1");
+        let union_iface = self.type_by_metadata_name("System.Runtime.CompilerServices.IUnion");
+
+        let mut map: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
+        let mut by_tree: HashMap<usize, Vec<(SymbolId, TextSpan)>> = HashMap::new();
+        for symbol in &self.symbols.symbols[..self.metadata_floor] {
+            if symbol.kind != SymbolKind::NamedType || symbol.locations.is_empty() {
+                continue;
+            }
+            let Some(detail) = symbol.as_named_type() else {
+                continue;
+            };
+            for reference in &detail.base_types {
+                if reference.loaded_symbol().is_none() {
+                    by_tree
+                        .entry(reference.0.tree)
+                        .or_default()
+                        .push((symbol.id, reference.0.span));
+                }
+            }
+            if matches!(
+                detail.type_kind,
+                Some(TypeKind::Record | TypeKind::RecordStruct)
+            ) && let Some(base) = equatable
+            {
+                map.entry(base).or_default().push(symbol.id);
+            }
+            if detail.union_declaration
+                && let Some(base) = union_iface
+            {
+                map.entry(base).or_default().push(symbol.id);
+            }
+        }
+
+        let mut tree_work: Vec<(usize, Vec<(SymbolId, TextSpan)>)> = by_tree.into_iter().collect();
+        tree_work.sort_unstable_by_key(|(tree, _)| *tree);
+
+        let per_tree: Vec<Vec<(SymbolId, SymbolId)>> = if tree_work.len() > 64 {
+            crate::parallel::map(&tree_work, |(tree, items)| {
+                let Some(syntax) = self.trees.get_ephemeral(*tree) else {
+                    return Vec::new();
+                };
+                self.direct_base_edges_in_tree(*tree, &syntax, items)
+            })
+        } else {
+            tree_work
+                .iter()
+                .map(|(tree, items)| {
+                    let Some(syntax) = self.trees.get_ephemeral(*tree) else {
+                        return Vec::new();
+                    };
+                    self.direct_base_edges_in_tree(*tree, &syntax, items)
+                })
+                .collect()
+        };
+        for edges in per_tree {
+            for (base, derived) in edges {
+                map.entry(base).or_default().push(derived);
+            }
+        }
+        for derived in map.values_mut() {
+            derived.sort_unstable_by_key(|id| id.0);
+            derived.dedup();
+        }
+        drop(timing);
+        map
+    }
+
+    /// Resolves direct base type syntax in `tree` using `syntax` ephemerally,
+    /// without mutating `Trees`' LRU cache or `Compilation::imports`.
+    pub(crate) fn direct_base_edges_in_tree(
+        &self,
+        tree: usize,
+        syntax: &SyntaxTree,
+        items: &[(SymbolId, TextSpan)],
+    ) -> Vec<(SymbolId, SymbolId)> {
+        let root = syntax.root();
+        let binder = crate::binder::Binder::with_ephemeral_tree(self, tree, root.clone());
+        let thread = std::thread::current().id();
+        let mut edges = Vec::with_capacity(items.len());
+        let mut sink = crate::binder::Diagnostics::new();
+        for &(ty, span) in items {
+            let Some(node) = root.find_node(span) else {
+                continue;
+            };
+            let inserted = lock(&self.resolving).insert((thread, ty));
+            let context = binder.context_at(tree, &node);
+            let base = binder.resolve_type(&node, &context, &mut sink);
+            if inserted {
+                lock(&self.resolving).remove(&(thread, ty));
+            }
+            sink.clear();
+            if let Type::Named { symbol, .. } = base {
+                edges.push((symbol, ty));
+            }
+        }
+        edges
     }
 
     /// The base types of `ty`, or `None` if they have not been worked out.
@@ -1084,13 +1273,19 @@ impl Compilation {
     /// internals are then seen only by the code of an assembly it names in
     /// an `[InternalsVisibleTo]`. `u16::MAX` is any of them.
     pub fn set_tree_assemblies(&mut self, assemblies: Vec<u16>) {
-        self.tree_assemblies = assemblies;
+        if self.tree_assemblies != assemblies {
+            self.tree_assemblies = assemblies;
+            self.source_derivation.take();
+        }
     }
 
     /// Says which of the assemblies the compilation was made as each one
     /// references, by index; `u16::MAX` in a list is "any of them".
     pub fn set_assembly_references(&mut self, references: Vec<Vec<u16>>) {
-        self.assembly_references = references;
+        if self.assembly_references != references {
+            self.assembly_references = references;
+            self.source_derivation.take();
+        }
         if let Ok(mut seen) = self.namespaces_seen.write() {
             seen.clear();
         }
@@ -1107,6 +1302,118 @@ impl Compilation {
                 .assembly_references
                 .get(usize::from(from))
                 .is_none_or(|references| references.contains(&to) || references.contains(&u16::MAX))
+    }
+
+    /// The transitive reverse closure of assemblies that can reference at
+    /// least one of `targets` (the target symbols' own assemblies plus every
+    /// assembly that directly or transitively references them).
+    ///
+    /// Returns `None` when pruning would not be provably complete: no assembly
+    /// reference graph, any target from metadata, any namespace (which may
+    /// merge source polyfills with metadata declarations without recording
+    /// metadata locations), any target synthesized late, or any target
+    /// declaration with an unknown or out-of-range assembly (`u16::MAX` or
+    /// `>= assembly_references.len()`).
+    #[must_use]
+    pub fn reachable_assemblies(&self, targets: &[SymbolId]) -> Option<HashSet<u16>> {
+        if self.assembly_references.is_empty()
+            || self.tree_assemblies.is_empty()
+            || targets.is_empty()
+        {
+            return None;
+        }
+        let count = self.assembly_references.len();
+        let mut target_assemblies: HashSet<u16> = HashSet::new();
+        for &target in targets {
+            if self.is_from_metadata(target)
+                || target.is_late()
+                || self.symbols.get(target).kind == SymbolKind::Namespace
+            {
+                return None;
+            }
+            // A synthesized member (such as an implicit default constructor)
+            // has no locations of its own and lives in its container's files.
+            let mut owner = target;
+            let locations = loop {
+                let info = self.symbols.get(owner);
+                if info.kind == SymbolKind::Namespace {
+                    return None;
+                }
+                if !info.locations.is_empty() {
+                    break &info.locations;
+                }
+                owner = info.container?;
+                if self.is_from_metadata(owner) || owner.is_late() {
+                    return None;
+                }
+            };
+            for location in locations {
+                let primary = self.tree_assembly(location.tree);
+                if primary == u16::MAX || usize::from(primary) >= count {
+                    return None;
+                }
+                target_assemblies.insert(primary);
+                if let Some(also) = self.tree_assemblies_also.get(&location.tree) {
+                    for &extra in also {
+                        if extra == u16::MAX || usize::from(extra) >= count {
+                            return None;
+                        }
+                        target_assemblies.insert(extra);
+                    }
+                }
+            }
+        }
+        if target_assemblies.is_empty() {
+            return None;
+        }
+
+        let mut reverse: Vec<Vec<u16>> = vec![Vec::new(); count];
+        let mut sees_all: Vec<u16> = Vec::new();
+        for (from, refs) in self.assembly_references.iter().enumerate() {
+            let from = u16::try_from(from).ok()?;
+            for &to in refs {
+                if to == u16::MAX {
+                    sees_all.push(from);
+                } else if let Some(list) = reverse.get_mut(usize::from(to)) {
+                    list.push(from);
+                }
+            }
+        }
+
+        let mut reachable = target_assemblies;
+        let mut queue: Vec<u16> = reachable.iter().copied().collect();
+        for from in sees_all {
+            if reachable.insert(from) {
+                queue.push(from);
+            }
+        }
+        while let Some(current) = queue.pop() {
+            if let Some(parents) = reverse.get(usize::from(current)) {
+                for &parent in parents {
+                    if reachable.insert(parent) {
+                        queue.push(parent);
+                    }
+                }
+            }
+        }
+        Some(reachable)
+    }
+
+    /// Whether `tree` belongs to an assembly in `allowed`, or has unknown
+    /// assembly ownership (`u16::MAX` or outside `assembly_references`).
+    #[must_use]
+    pub fn tree_in_assemblies(&self, tree: usize, allowed: &HashSet<u16>) -> bool {
+        let is_allowed = |assembly: u16| {
+            assembly == u16::MAX
+                || usize::from(assembly) >= self.assembly_references.len()
+                || allowed.contains(&assembly)
+        };
+        if is_allowed(self.tree_assembly(tree)) {
+            return true;
+        }
+        self.tree_assemblies_also
+            .get(&tree)
+            .is_some_and(|also| also.iter().copied().any(is_allowed))
     }
 
     /// Whether a reference names an assembly compiled here in an
@@ -1220,7 +1527,10 @@ impl Compilation {
 
     /// Says which more assemblies than its own each tree goes into.
     pub fn set_tree_assemblies_also(&mut self, also: HashMap<usize, Vec<u16>>) {
-        self.tree_assemblies_also = also;
+        if self.tree_assemblies_also != also {
+            self.tree_assemblies_also = also;
+            self.source_derivation.take();
+        }
         if let Ok(mut seen) = self.namespaces_seen.write() {
             seen.clear();
         }
@@ -1229,7 +1539,10 @@ impl Compilation {
     /// Says which assemblies each one names in an `[assembly:
     /// InternalsVisibleTo]` of its source, by index.
     pub fn set_source_friends(&mut self, friends: Vec<Vec<u16>>) {
-        self.source_friends = friends;
+        if self.source_friends != friends {
+            self.source_friends = friends;
+            self.source_derivation.take();
+        }
         if let Ok(mut seen) = self.namespaces_seen.write() {
             seen.clear();
         }
@@ -1258,7 +1571,10 @@ impl Compilation {
     /// the one other packages use — are no ambiguity to an assembly that
     /// references only one of them.
     pub fn set_metadata_references(&mut self, references: Vec<Vec<String>>) {
-        self.metadata_references = references;
+        if self.metadata_references != references {
+            self.metadata_references = references;
+            self.source_derivation.take();
+        }
         if let Ok(mut seen) = self.namespaces_seen.write() {
             seen.clear();
         }
@@ -1854,4 +2170,78 @@ pub(crate) fn has_global_using(tree: &SyntaxTree) -> bool {
                 .child_token_of_kind(rustlyn_syntax::SyntaxKind::GlobalKeyword)
                 .is_some()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustlyn_syntax::parse;
+    use rustlyn_text::SourceText;
+
+    #[test]
+    fn reachable_assemblies_returns_none_for_namespaces_and_out_of_range_owners() {
+        let mut compilation = Compilation::create(vec![
+            parse(SourceText::new(
+                "Polyfill.cs",
+                "namespace System.Runtime.CompilerServices { internal sealed class Marker { } }\n",
+            )),
+            parse(SourceText::new(
+                "Unrelated.cs",
+                "namespace Other { public class Consumer { } }\n",
+            )),
+        ]);
+        let polyfill_tree = compilation.corlib_trees;
+        let unrelated_tree = polyfill_tree + 1;
+
+        let mut tree_assemblies = vec![u16::MAX; compilation.trees().len()];
+        tree_assemblies[polyfill_tree] = 0;
+        tree_assemblies[unrelated_tree] = 1;
+        // Assembly 0 and Assembly 1 do not reference each other.
+        compilation.assembly_references = vec![vec![], vec![]];
+        compilation.tree_assemblies = tree_assemblies;
+        compilation.set_tree_assemblies_also(HashMap::new());
+
+        let global = compilation.global_namespace();
+        let sys = compilation
+            .symbols()
+            .lookup_namespace(global, "System")
+            .expect("System");
+        let rt = compilation
+            .symbols()
+            .lookup_namespace(sys, "Runtime")
+            .expect("Runtime");
+        let ns = compilation
+            .symbols()
+            .lookup_namespace(rt, "CompilerServices")
+            .expect("CompilerServices");
+        assert_eq!(
+            compilation.reachable_assemblies(&[ns]),
+            None,
+            "namespace targets can merge source polyfills with metadata assemblies"
+        );
+
+        let marker = compilation.symbols().lookup(ns, "Marker")[0];
+        assert!(
+            compilation.reachable_assemblies(&[marker]).is_some(),
+            "regular source type in valid assembly graph can be pruned"
+        );
+
+        // Out-of-range primary assembly index must bail out to `None`.
+        let mut bad_primary = vec![u16::MAX; compilation.trees().len()];
+        bad_primary[polyfill_tree] = 5;
+        bad_primary[unrelated_tree] = 1;
+        compilation.tree_assemblies = bad_primary;
+        compilation.set_tree_assemblies_also(HashMap::new());
+        assert_eq!(compilation.reachable_assemblies(&[marker]), None);
+
+        // Out-of-range extra assembly index in `tree_assemblies_also` must bail out too.
+        let mut good_primary = vec![u16::MAX; compilation.trees().len()];
+        good_primary[polyfill_tree] = 0;
+        good_primary[unrelated_tree] = 1;
+        let mut also = HashMap::new();
+        also.insert(polyfill_tree, vec![2]);
+        compilation.tree_assemblies = good_primary;
+        compilation.set_tree_assemblies_also(also);
+        assert_eq!(compilation.reachable_assemblies(&[marker]), None);
+    }
 }
