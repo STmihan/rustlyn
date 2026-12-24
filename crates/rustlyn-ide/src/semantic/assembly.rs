@@ -2,11 +2,17 @@
 //! back to the compilation's metadata [`SymbolId`]s so Find Usages, Go to
 //! Implementations, and Hover work seamlessly from decompiled `.dll` tabs.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use rustlyn_semantics::{MethodKind, RefKind, SemanticModel, SymbolId, SymbolKind, Type};
+use rustlyn_semantics::{
+    MethodKind, Modifiers, RefKind, SemanticModel, SymbolId, SymbolKind, Type, TypeKind,
+};
+use rustlyn_syntax::{SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTree};
+use rustlyn_text::TextSpan;
 
 use super::Semantic;
+use super::classify::{SemanticClass, SemanticModifiers, SemanticToken, tokens_in};
 use super::references::short_name;
 use crate::decompile::{AssemblySurface, Rendered};
 
@@ -947,6 +953,1215 @@ fn is_csharp_keyword(word: &str) -> bool {
     )
 }
 
+// MARK: - semantic tokens for decompiled assemblies
+
+impl Semantic {
+    /// Classifies tokens intersecting `range` inside a parsed decompiled
+    /// assembly (`tree` of `surface`). Only CST nodes overlapping `range` are
+    /// traversed so scrolling a 1 MB+ decompiled DLL stays in the 1-3 ms range.
+    #[must_use]
+    pub fn assembly_semantic_tokens(
+        &self,
+        surface: &AssemblySurface,
+        dll_path: &Path,
+        tree: &SyntaxTree,
+        range: TextSpan,
+    ) -> Vec<SemanticToken> {
+        rustlyn_semantics::parallel::deep(|| {
+            let mut tokens = Vec::new();
+            tokens_in(&tree.root(), range, &mut tokens);
+            if tokens.is_empty() {
+                return Vec::new();
+            }
+            let usings: Vec<SymbolId> = header_usings(&surface.text)
+                .into_iter()
+                .filter_map(|ns| self.lookup_namespace_path(ns))
+                .collect();
+            let system_ns = self.lookup_namespace_path("System");
+            let mut classifier = AssemblyClassifier {
+                semantic: self,
+                surface,
+                dll_path,
+                model: SemanticModel::new(&self.compilation, 0),
+                usings,
+                system_ns,
+                type_cache: HashMap::new(),
+                owner_cache: HashMap::new(),
+                scope_cache: HashMap::new(),
+            };
+            tokens
+                .iter()
+                .filter_map(|token| {
+                    let (class, modifiers) = classifier.classify(token)?;
+                    Some(SemanticToken {
+                        span: token.span(),
+                        class,
+                        modifiers,
+                    })
+                })
+                .collect()
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ResolvedNode {
+    Namespace(SymbolId),
+    Type(SymbolId),
+}
+
+#[derive(Default)]
+struct MemberScope {
+    params: HashMap<String, Option<SymbolId>>,
+    locals: HashMap<String, Option<SymbolId>>,
+}
+
+struct AssemblyClassifier<'a> {
+    semantic: &'a Semantic,
+    surface: &'a AssemblySurface,
+    dll_path: &'a Path,
+    model: SemanticModel<'a>,
+    usings: Vec<SymbolId>,
+    system_ns: Option<SymbolId>,
+    type_cache: HashMap<(Option<SymbolId>, String, usize), Option<SymbolId>>,
+    owner_cache: HashMap<TextSpan, Option<SymbolId>>,
+    scope_cache: HashMap<TextSpan, MemberScope>,
+}
+
+impl AssemblyClassifier<'_> {
+    fn classify(&mut self, token: &SyntaxToken) -> Option<(SemanticClass, SemanticModifiers)> {
+        let kind = token.kind();
+        if kind != SyntaxKind::IdentifierToken {
+            return (kind.is_contextual_keyword() && kind != SyntaxKind::UnderscoreToken)
+                .then_some((SemanticClass::Keyword, SemanticModifiers::empty()));
+        }
+
+        let parent = token.parent();
+        let name = token.value_text();
+
+        // 1. Direct declaration names (types, members, parameters, locals, type params).
+        if let Some(classified) = self.classify_declaration(token, parent) {
+            return Some(classified);
+        }
+
+        // 2. `using Ns.Sub;` and `namespace Ns.Sub` segments.
+        if is_in_namespace_header(parent) {
+            return Some((SemanticClass::NamespaceName, SemanticModifiers::empty()));
+        }
+
+        // 3. Named arguments (`argName: value`) and `goto label;`.
+        if parent.kind() == SyntaxKind::IdentifierName
+            && let Some(grand) = parent.parent()
+        {
+            if grand.kind() == SyntaxKind::NameColon {
+                return Some((SemanticClass::ParameterName, SemanticModifiers::empty()));
+            }
+            if grand.kind() == SyntaxKind::GotoStatement {
+                return Some((SemanticClass::LabelName, SemanticModifiers::empty()));
+            }
+        }
+
+        // 4. Attributes: `[Obsolete]`, `[System.Diagnostics.DebuggerStepThrough]`.
+        if let Some(classified) = self.classify_in_attribute(parent, name) {
+            return Some(classified);
+        }
+
+        // 5. Enclosing type parameters (`T`, `TKey`, `TValue`).
+        if !is_member_access_rhs(parent) && in_scope_type_params(parent).contains(name) {
+            return Some((SemanticClass::TypeParameterName, SemanticModifiers::empty()));
+        }
+
+        // 6. Member access RHS (`lhs.Member`, `lhs?.Member`, `lhs->Member`).
+        if let Some((access, lhs)) = member_access_lhs(parent) {
+            return self.classify_member_access(parent, &access, &lhs, name);
+        }
+
+        // 7. Dotted qualified names (`System.Collections.Generic.List<T>`, `Outer.Inner`).
+        if matches!(
+            parent.kind(),
+            SyntaxKind::IdentifierName | SyntaxKind::GenericName
+        ) && let Some(classified) = self.classify_qualified_or_type(parent, name)
+        {
+            return Some(classified);
+        }
+
+        // 8. Standalone identifiers inside method/property/ctor bodies.
+        self.classify_expression_ident(parent, name)
+    }
+
+    fn classify_declaration(
+        &mut self,
+        token: &SyntaxToken,
+        parent: &SyntaxNode,
+    ) -> Option<(SemanticClass, SemanticModifiers)> {
+        let is_own_name = |node: &SyntaxNode| {
+            node.child_tokens()
+                .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                .is_some_and(|first| first.span() == token.span())
+        };
+        let lib = SemanticModifiers::DECLARATION.with(SemanticModifiers::DEFAULT_LIBRARY, true);
+
+        match parent.kind() {
+            SyntaxKind::ClassDeclaration if is_own_name(parent) => Some((
+                SemanticClass::ClassName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::RecordDeclaration if is_own_name(parent) => Some((
+                SemanticClass::RecordClassName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::StructDeclaration if is_own_name(parent) => Some((
+                SemanticClass::StructName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::RecordStructDeclaration if is_own_name(parent) => Some((
+                SemanticClass::RecordStructName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::InterfaceDeclaration if is_own_name(parent) => Some((
+                SemanticClass::InterfaceName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::EnumDeclaration if is_own_name(parent) => Some((
+                SemanticClass::EnumName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::DelegateDeclaration if is_own_name(parent) => Some((
+                SemanticClass::DelegateName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::TypeParameter if is_own_name(parent) => Some((
+                SemanticClass::TypeParameterName,
+                SemanticModifiers::DECLARATION,
+            )),
+            SyntaxKind::MethodDeclaration if is_own_name(parent) => {
+                let is_ext = parent
+                    .child_of_kind(SyntaxKind::ParameterList)
+                    .and_then(|list| list.children().next())
+                    .is_some_and(|first| {
+                        first
+                            .child_tokens()
+                            .any(|t| t.kind() == SyntaxKind::ThisKeyword)
+                    });
+                let class = if is_ext {
+                    SemanticClass::ExtensionMethodName
+                } else {
+                    SemanticClass::MethodName
+                };
+                Some((class, lib_modifiers_from_node(parent, lib)))
+            }
+            SyntaxKind::ConstructorDeclaration | SyntaxKind::DestructorDeclaration
+                if is_own_name(parent) =>
+            {
+                let class = enclosing_type_node(parent).map_or(SemanticClass::ClassName, |ty| {
+                    match ty.kind() {
+                        SyntaxKind::StructDeclaration => SemanticClass::StructName,
+                        SyntaxKind::RecordDeclaration => SemanticClass::RecordClassName,
+                        SyntaxKind::RecordStructDeclaration => SemanticClass::RecordStructName,
+                        _ => SemanticClass::ClassName,
+                    }
+                });
+                Some((class, lib_modifiers_from_node(parent, lib)))
+            }
+            SyntaxKind::PropertyDeclaration if is_own_name(parent) => Some((
+                SemanticClass::PropertyName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::EventDeclaration if is_own_name(parent) => Some((
+                SemanticClass::EventName,
+                lib_modifiers_from_node(parent, lib),
+            )),
+            SyntaxKind::EnumMemberDeclaration if is_own_name(parent) => Some((
+                SemanticClass::EnumMemberName,
+                lib.with(SemanticModifiers::STATIC, true)
+                    .with(SemanticModifiers::READONLY, true),
+            )),
+            SyntaxKind::Parameter if is_own_name(parent) => {
+                Some((SemanticClass::ParameterName, SemanticModifiers::DECLARATION))
+            }
+            SyntaxKind::LocalFunctionStatement if is_own_name(parent) => Some((
+                SemanticClass::MethodName,
+                lib_modifiers_from_node(parent, SemanticModifiers::DECLARATION),
+            )),
+            SyntaxKind::ForEachStatement
+            | SyntaxKind::CatchDeclaration
+            | SyntaxKind::SingleVariableDesignation
+                if is_own_name(parent) =>
+            {
+                Some((SemanticClass::LocalName, SemanticModifiers::DECLARATION))
+            }
+            SyntaxKind::LabeledStatement if is_own_name(parent) => {
+                Some((SemanticClass::LabelName, SemanticModifiers::DECLARATION))
+            }
+            SyntaxKind::VariableDeclarator if is_own_name(parent) => {
+                let grand = parent.parent().and_then(|decl| decl.parent());
+                match grand.map(SyntaxNode::kind) {
+                    Some(SyntaxKind::FieldDeclaration) => {
+                        let field = grand.unwrap();
+                        let is_const = has_modifier_token(field, SyntaxKind::ConstKeyword);
+                        let class = if is_const {
+                            SemanticClass::ConstantName
+                        } else {
+                            SemanticClass::FieldName
+                        };
+                        let mods = lib_modifiers_from_node(field, lib)
+                            .with(SemanticModifiers::STATIC, is_const)
+                            .with(SemanticModifiers::READONLY, is_const);
+                        Some((class, mods))
+                    }
+                    Some(SyntaxKind::EventFieldDeclaration) => {
+                        let evt = grand.unwrap();
+                        Some((SemanticClass::EventName, lib_modifiers_from_node(evt, lib)))
+                    }
+                    _ => {
+                        let is_const = parent
+                            .parent()
+                            .and_then(|v| v.parent())
+                            .is_some_and(|stmt| has_modifier_token(stmt, SyntaxKind::ConstKeyword));
+                        let class = if is_const {
+                            SemanticClass::ConstantName
+                        } else {
+                            SemanticClass::LocalName
+                        };
+                        Some((
+                            class,
+                            SemanticModifiers::DECLARATION
+                                .with(SemanticModifiers::READONLY, is_const),
+                        ))
+                    }
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn classify_in_attribute(
+        &mut self,
+        parent: &SyntaxNode,
+        name: &str,
+    ) -> Option<(SemanticClass, SemanticModifiers)> {
+        let attr = parent
+            .ancestors()
+            .find(|node| node.kind() == SyntaxKind::Attribute)?;
+        // Only classify the attribute's name (first child of `Attribute`), not its arguments.
+        let attr_name = attr.children().next()?;
+        if !attr_name.span().contains_span(parent.span()) {
+            return None;
+        }
+        // Prefix of a qualified attribute name (e.g. `System.Diagnostics` in
+        // `[System.Diagnostics.DebuggerStepThrough]`).
+        if let Some(grand) = parent.parent()
+            && grand.kind() == SyntaxKind::QualifiedName
+            && grand.children().next().as_ref() == Some(parent)
+        {
+            if let Some(resolved) = self.resolve_qualified_chain(parent) {
+                return Some(self.classify_resolved_node(resolved));
+            }
+            return Some((SemanticClass::NamespaceName, SemanticModifiers::empty()));
+        }
+        let arity = generic_arity_of_node(parent);
+        let owner = self.enclosing_owner_symbol(parent);
+        let attr_sym = self
+            .resolve_type_symbol(owner, &format!("{name}Attribute"), arity)
+            .or_else(|| self.resolve_type_symbol(owner, name, arity));
+        if let Some(symbol) = attr_sym {
+            return Some(self.classify_symbol(symbol, false));
+        }
+        Some((SemanticClass::ClassName, SemanticModifiers::DEFAULT_LIBRARY))
+    }
+
+    fn classify_member_access(
+        &mut self,
+        parent: &SyntaxNode,
+        access: &SyntaxNode,
+        lhs: &SyntaxNode,
+        name: &str,
+    ) -> Option<(SemanticClass, SemanticModifiers)> {
+        let is_call = access.parent().is_some_and(|p| {
+            p.kind() == SyntaxKind::InvocationExpression
+                && p.children().next().as_ref() == Some(access)
+        });
+
+        if let Some(resolved) = self.resolve_expr_or_type(lhs) {
+            match resolved {
+                ResolvedNode::Namespace(ns) => {
+                    let symbols = self.semantic.compilation.symbols();
+                    let arity = generic_arity_of_node(parent);
+                    if let Some(ty) = lookup_unique_type(symbols, ns, name, arity) {
+                        return Some(self.classify_symbol(ty, false));
+                    }
+                    if arity == 0 && symbols.lookup_namespace(ns, name).is_some() {
+                        return Some((SemanticClass::NamespaceName, SemanticModifiers::empty()));
+                    }
+                }
+                ResolvedNode::Type(ty) => {
+                    if let Some(member) = self.lookup_member_in_hierarchy(ty, name, is_call) {
+                        return Some(self.classify_symbol(member, is_call));
+                    }
+                }
+            }
+        }
+
+        if is_call {
+            return Some((SemanticClass::MethodName, SemanticModifiers::empty()));
+        }
+        None
+    }
+
+    fn classify_qualified_or_type(
+        &mut self,
+        parent: &SyntaxNode,
+        name: &str,
+    ) -> Option<(SemanticClass, SemanticModifiers)> {
+        // Part of a `QualifiedName` (`A.B.C`).
+        if let Some(grand) = parent.parent()
+            && grand.kind() == SyntaxKind::QualifiedName
+        {
+            let target = if grand.children().last().as_ref() == Some(parent) {
+                grand
+            } else {
+                parent
+            };
+            if let Some(resolved) = self.resolve_qualified_chain(target) {
+                return Some(self.classify_resolved_node(resolved));
+            }
+            if grand.children().next().as_ref() == Some(parent) {
+                return Some((SemanticClass::NamespaceName, SemanticModifiers::empty()));
+            }
+        }
+
+        // Alias-qualified (`global::Foo`): `global` is keyword/namespace.
+        if let Some(grand) = parent.parent()
+            && grand.kind() == SyntaxKind::AliasQualifiedName
+        {
+            if grand.children().next().as_ref() == Some(parent) {
+                return Some((SemanticClass::Keyword, SemanticModifiers::empty()));
+            }
+            if let Some(resolved) = self.resolve_qualified_chain(grand) {
+                return Some(self.classify_resolved_node(resolved));
+            }
+        }
+
+        if is_in_type_position(parent) {
+            let arity = generic_arity_of_node(parent);
+            let owner = self.enclosing_owner_symbol(parent);
+            if let Some(sym) = self.resolve_type_symbol(owner, name, arity) {
+                return Some(self.classify_symbol(sym, false));
+            }
+            if arity == 0 && self.lookup_namespace_in_scope(owner, name).is_some() {
+                return Some((SemanticClass::NamespaceName, SemanticModifiers::empty()));
+            }
+        }
+        None
+    }
+
+    fn classify_expression_ident(
+        &mut self,
+        parent: &SyntaxNode,
+        name: &str,
+    ) -> Option<(SemanticClass, SemanticModifiers)> {
+        if !matches!(
+            parent.kind(),
+            SyntaxKind::IdentifierName | SyntaxKind::GenericName
+        ) {
+            return None;
+        }
+        let is_call = parent.parent().is_some_and(|p| {
+            p.kind() == SyntaxKind::InvocationExpression
+                && p.children().next().as_ref() == Some(parent)
+        });
+        let owner = self.enclosing_owner_symbol(parent);
+
+        if is_call {
+            if let Some(owner_ty) = owner
+                && let Some(member) = self.lookup_member_in_hierarchy(owner_ty, name, true)
+            {
+                return Some(self.classify_symbol(member, true));
+            }
+            return Some((SemanticClass::MethodName, SemanticModifiers::empty()));
+        }
+
+        // Check enclosing member's parameters and locals.
+        if let Some(member_node) = enclosing_member_node(parent) {
+            let scope = self.member_scope(&member_node);
+            if scope.params.contains_key(name) {
+                return Some((SemanticClass::ParameterName, SemanticModifiers::empty()));
+            }
+            if scope.locals.contains_key(name) {
+                return Some((SemanticClass::LocalName, SemanticModifiers::empty()));
+            }
+        }
+
+        // Check enclosing type's members (fields, properties, events, methods, nested types).
+        if let Some(owner_ty) = owner
+            && let Some(member) = self.lookup_member_in_hierarchy(owner_ty, name, false)
+        {
+            return Some(self.classify_symbol(member, false));
+        }
+
+        // Check types and namespaces in scope (e.g. `JsonConvert.DeserializeObject`,
+        // `StringComparison.Ordinal`, `System.Math.Max`).
+        let arity = generic_arity_of_node(parent);
+        if let Some(sym) = self.resolve_type_symbol(owner, name, arity) {
+            return Some(self.classify_symbol(sym, false));
+        }
+        if arity == 0 && self.lookup_namespace_in_scope(owner, name).is_some() {
+            return Some((SemanticClass::NamespaceName, SemanticModifiers::empty()));
+        }
+        None
+    }
+
+    fn resolve_expr_or_type(&mut self, node: &SyntaxNode) -> Option<ResolvedNode> {
+        match node.kind() {
+            SyntaxKind::ThisExpression => self.enclosing_owner_symbol(node).map(ResolvedNode::Type),
+            SyntaxKind::BaseExpression => {
+                let owner = self.enclosing_owner_symbol(node)?;
+                let base = self
+                    .model
+                    .base_types_of(owner)
+                    .into_iter()
+                    .find_map(|ty| ty.symbol())?;
+                Some(ResolvedNode::Type(base))
+            }
+            SyntaxKind::ParenthesizedExpression => {
+                let inner = node.children().next()?;
+                self.resolve_expr_or_type(&inner)
+            }
+            SyntaxKind::IdentifierName | SyntaxKind::GenericName => {
+                let ident = first_ident_text(node)?;
+                let arity = generic_arity_of_node(node);
+                let owner = self.enclosing_owner_symbol(node);
+
+                // Local variable or parameter of the enclosing member.
+                if arity == 0
+                    && let Some(member_node) = enclosing_member_node(node)
+                {
+                    let scope = self.member_scope(&member_node);
+                    if let Some(ty) = scope
+                        .params
+                        .get(ident.as_str())
+                        .or_else(|| scope.locals.get(ident.as_str()))
+                    {
+                        return (*ty).map(ResolvedNode::Type);
+                    }
+                }
+                // Member of the enclosing type (field/property).
+                if arity == 0
+                    && let Some(owner_ty) = owner
+                    && let Some(member) = self.lookup_member_in_hierarchy(owner_ty, &ident, false)
+                {
+                    let kind = self.semantic.compilation.symbols().get(member).kind;
+                    if kind == SymbolKind::NamedType {
+                        return Some(ResolvedNode::Type(member));
+                    }
+                    if matches!(kind, SymbolKind::Field | SymbolKind::Property) {
+                        return self
+                            .model
+                            .type_of_symbol(member)
+                            .symbol()
+                            .map(ResolvedNode::Type);
+                    }
+                }
+                // Type or namespace in scope.
+                if let Some(sym) = self.resolve_type_symbol(owner, &ident, arity) {
+                    return Some(ResolvedNode::Type(sym));
+                }
+                if arity == 0
+                    && let Some(ns) = self.lookup_namespace_in_scope(owner, &ident)
+                {
+                    return Some(ResolvedNode::Namespace(ns));
+                }
+                None
+            }
+            SyntaxKind::SimpleMemberAccessExpression
+            | SyntaxKind::PointerMemberAccessExpression
+            | SyntaxKind::QualifiedName => {
+                let left = node.children().next()?;
+                let right = node.children().last()?;
+                if left == right {
+                    return None;
+                }
+                let rname = first_ident_text(&right)?;
+                let rarity = generic_arity_of_node(&right);
+                match self.resolve_expr_or_type(&left)? {
+                    ResolvedNode::Namespace(ns) => {
+                        let symbols = self.semantic.compilation.symbols();
+                        if let Some(ty) = lookup_unique_type(symbols, ns, &rname, rarity) {
+                            return Some(ResolvedNode::Type(ty));
+                        }
+                        if rarity == 0
+                            && let Some(sub) = symbols.lookup_namespace(ns, &rname)
+                        {
+                            return Some(ResolvedNode::Namespace(sub));
+                        }
+                        None
+                    }
+                    ResolvedNode::Type(ty) => {
+                        let member = self.lookup_member_in_hierarchy(ty, &rname, false)?;
+                        let kind = self.semantic.compilation.symbols().get(member).kind;
+                        if kind == SymbolKind::NamedType {
+                            Some(ResolvedNode::Type(member))
+                        } else if matches!(kind, SymbolKind::Field | SymbolKind::Property) {
+                            self.model
+                                .type_of_symbol(member)
+                                .symbol()
+                                .map(ResolvedNode::Type)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            SyntaxKind::ObjectCreationExpression => {
+                let ty_node = node.children().find(|c| c.kind().is_type_node())?;
+                self.resolve_type_syntax(&ty_node).map(ResolvedNode::Type)
+            }
+            SyntaxKind::PredefinedType => {
+                let kw = node.first_token()?;
+                let meta = predefined_metadata_name(kw.text())?;
+                self.semantic
+                    .compilation
+                    .type_by_metadata_name(meta)
+                    .map(ResolvedNode::Type)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_qualified_chain(&mut self, node: &SyntaxNode) -> Option<ResolvedNode> {
+        match node.kind() {
+            SyntaxKind::QualifiedName => {
+                let left = node.children().next()?;
+                let right = node.children().last()?;
+                let rname = first_ident_text(&right)?;
+                let rarity = generic_arity_of_node(&right);
+                match self.resolve_qualified_chain(&left)? {
+                    ResolvedNode::Namespace(ns) => {
+                        let symbols = self.semantic.compilation.symbols();
+                        if let Some(ty) = lookup_unique_type(symbols, ns, &rname, rarity) {
+                            return Some(ResolvedNode::Type(ty));
+                        }
+                        if rarity == 0
+                            && let Some(sub) = symbols.lookup_namespace(ns, &rname)
+                        {
+                            return Some(ResolvedNode::Namespace(sub));
+                        }
+                        None
+                    }
+                    ResolvedNode::Type(ty) => {
+                        let symbols = self.semantic.compilation.symbols();
+                        lookup_unique_type(symbols, ty, &rname, rarity).map(ResolvedNode::Type)
+                    }
+                }
+            }
+            SyntaxKind::AliasQualifiedName => {
+                let right = node.children().last()?;
+                let rname = first_ident_text(&right)?;
+                let rarity = generic_arity_of_node(&right);
+                let symbols = self.semantic.compilation.symbols();
+                let global = self.semantic.compilation.global_namespace();
+                if let Some(ty) = lookup_unique_type(symbols, global, &rname, rarity) {
+                    return Some(ResolvedNode::Type(ty));
+                }
+                if rarity == 0
+                    && let Some(ns) = symbols.lookup_namespace(global, &rname)
+                {
+                    return Some(ResolvedNode::Namespace(ns));
+                }
+                None
+            }
+            SyntaxKind::IdentifierName | SyntaxKind::GenericName => {
+                let name = first_ident_text(node)?;
+                let arity = generic_arity_of_node(node);
+                let owner = self.enclosing_owner_symbol(node);
+                if arity == 0
+                    && let Some(ns) = self.lookup_namespace_in_scope(owner, &name)
+                {
+                    return Some(ResolvedNode::Namespace(ns));
+                }
+                self.resolve_type_symbol(owner, &name, arity)
+                    .map(ResolvedNode::Type)
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_type_syntax(&mut self, node: &SyntaxNode) -> Option<SymbolId> {
+        match node.kind() {
+            SyntaxKind::NullableType
+            | SyntaxKind::ArrayType
+            | SyntaxKind::PointerType
+            | SyntaxKind::RefType => {
+                let inner = node.children().next()?;
+                self.resolve_type_syntax(&inner)
+            }
+            SyntaxKind::PredefinedType => {
+                let kw = node.first_token()?;
+                let meta = predefined_metadata_name(kw.text())?;
+                self.semantic.compilation.type_by_metadata_name(meta)
+            }
+            SyntaxKind::QualifiedName | SyntaxKind::AliasQualifiedName => {
+                match self.resolve_qualified_chain(node)? {
+                    ResolvedNode::Type(ty) => Some(ty),
+                    ResolvedNode::Namespace(_) => None,
+                }
+            }
+            SyntaxKind::IdentifierName | SyntaxKind::GenericName => {
+                let name = first_ident_text(node)?;
+                let arity = generic_arity_of_node(node);
+                let owner = self.enclosing_owner_symbol(node);
+                self.resolve_type_symbol(owner, &name, arity)
+            }
+            _ => None,
+        }
+    }
+
+    fn enclosing_owner_symbol(&mut self, node: &SyntaxNode) -> Option<SymbolId> {
+        let ty_node = enclosing_type_node(node)?;
+        let span = ty_node.span();
+        if let Some(&cached) = self.owner_cache.get(&span) {
+            return cached;
+        }
+        let offset = ty_node
+            .child_tokens()
+            .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+            .map_or(span.start(), |t| t.span().start());
+        let resolved = declaration_at(&self.surface.declarations, offset).and_then(|idx| {
+            let decl = &self.surface.declarations[idx];
+            decl.is_type.then(|| {
+                self.semantic
+                    .lookup_metadata_type(&decl.name, &self.surface.name, self.dll_path)
+            })?
+        });
+        self.owner_cache.insert(span, resolved);
+        resolved
+    }
+
+    fn member_scope(&mut self, member: &SyntaxNode) -> &MemberScope {
+        let span = member.span();
+        if !self.scope_cache.contains_key(&span) {
+            let mut scope = MemberScope::default();
+            // Parameters from the member's own parameter list.
+            if let Some(params) = member.child_of_kind(SyntaxKind::ParameterList) {
+                for param in params
+                    .children()
+                    .filter(|c| c.kind() == SyntaxKind::Parameter)
+                {
+                    if let Some(name) = param
+                        .child_tokens()
+                        .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                    {
+                        let ty = param
+                            .children()
+                            .find(|c| c.kind().is_type_node())
+                            .and_then(|t| self.resolve_type_syntax(&t));
+                        scope.params.insert(name.value_text().to_string(), ty);
+                    }
+                }
+            }
+            // Local declarations inside the member body.
+            for desc in member.descendants() {
+                match desc.kind() {
+                    SyntaxKind::VariableDeclaration => {
+                        let parent_kind = desc.parent().map(|p| p.kind());
+                        if matches!(
+                            parent_kind,
+                            Some(SyntaxKind::FieldDeclaration | SyntaxKind::EventFieldDeclaration)
+                        ) {
+                            continue;
+                        }
+                        let ty = desc
+                            .children()
+                            .find(|c| c.kind().is_type_node())
+                            .and_then(|t| self.resolve_type_syntax(&t));
+                        for var in desc
+                            .children()
+                            .filter(|c| c.kind() == SyntaxKind::VariableDeclarator)
+                        {
+                            if let Some(name) = var
+                                .child_tokens()
+                                .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                            {
+                                scope.locals.insert(name.value_text().to_string(), ty);
+                            }
+                        }
+                    }
+                    SyntaxKind::ForEachStatement => {
+                        if let Some(name) = desc
+                            .child_tokens()
+                            .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                        {
+                            let ty = desc
+                                .children()
+                                .find(|c| c.kind().is_type_node())
+                                .and_then(|t| self.resolve_type_syntax(&t));
+                            scope.locals.insert(name.value_text().to_string(), ty);
+                        }
+                    }
+                    SyntaxKind::CatchDeclaration => {
+                        if let Some(name) = desc
+                            .child_tokens()
+                            .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                        {
+                            let ty = desc
+                                .children()
+                                .find(|c| c.kind().is_type_node())
+                                .and_then(|t| self.resolve_type_syntax(&t));
+                            scope.locals.insert(name.value_text().to_string(), ty);
+                        }
+                    }
+                    SyntaxKind::SingleVariableDesignation => {
+                        if let Some(name) = desc
+                            .child_tokens()
+                            .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                        {
+                            scope.locals.insert(name.value_text().to_string(), None);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.scope_cache.insert(span, scope);
+        }
+        self.scope_cache.get(&span).expect("inserted above")
+    }
+
+    fn resolve_type_symbol(
+        &mut self,
+        owner: Option<SymbolId>,
+        name: &str,
+        arity: usize,
+    ) -> Option<SymbolId> {
+        let key = (owner, name.to_string(), arity);
+        if let Some(&cached) = self.type_cache.get(&key) {
+            return cached;
+        }
+        let found = self.resolve_type_symbol_uncached(owner, name, arity);
+        self.type_cache.insert(key, found);
+        found
+    }
+
+    fn resolve_type_symbol_uncached(
+        &self,
+        owner: Option<SymbolId>,
+        name: &str,
+        arity: usize,
+    ) -> Option<SymbolId> {
+        let symbols = self.semantic.compilation.symbols();
+
+        // 1. Nested types of enclosing type (and outer enclosing types / base types).
+        if let Some(mut container) = owner {
+            loop {
+                let info = symbols.get(container);
+                if info.kind == SymbolKind::NamedType {
+                    if let Some(found) = lookup_unique_type(symbols, container, name, arity) {
+                        return Some(found);
+                    }
+                } else if info.kind == SymbolKind::Namespace {
+                    if let Some(found) = lookup_unique_type(symbols, container, name, arity) {
+                        return Some(found);
+                    }
+                    if info.name.is_empty() {
+                        break;
+                    }
+                }
+                match info.container {
+                    Some(parent) => container = parent,
+                    None => break,
+                }
+            }
+        }
+
+        // 2. File-header `using` namespaces.
+        let mut matches = Vec::new();
+        for &ns in &self.usings {
+            for &id in symbols.lookup(ns, name) {
+                let info = symbols.get(id);
+                if info.kind == SymbolKind::NamedType
+                    && info.as_named_type().is_some_and(|d| d.arity == arity)
+                    && !matches.contains(&id)
+                {
+                    matches.push(id);
+                }
+            }
+        }
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+        if matches.len() > 1 {
+            if let Some(same_asm) = matches.iter().copied().find(|&id| {
+                self.semantic
+                    .compilation
+                    .assembly_of(id)
+                    .is_some_and(|r| r.name.eq_ignore_ascii_case(&self.surface.name))
+            }) {
+                return Some(same_asm);
+            }
+            return matches.first().copied();
+        }
+
+        // 3. `System` namespace fallback.
+        if let Some(sys) = self.system_ns
+            && let Some(found) = lookup_unique_type(symbols, sys, name, arity)
+        {
+            return Some(found);
+        }
+        None
+    }
+
+    fn lookup_namespace_in_scope(&self, owner: Option<SymbolId>, name: &str) -> Option<SymbolId> {
+        let symbols = self.semantic.compilation.symbols();
+        if let Some(mut container) = owner {
+            loop {
+                let info = symbols.get(container);
+                if info.kind == SymbolKind::Namespace {
+                    if let Some(found) = symbols.lookup_namespace(container, name) {
+                        return Some(found);
+                    }
+                    if info.name.is_empty() {
+                        break;
+                    }
+                }
+                match info.container {
+                    Some(parent) => container = parent,
+                    None => break,
+                }
+            }
+        }
+        let global = self.semantic.compilation.global_namespace();
+        symbols.lookup_namespace(global, name)
+    }
+
+    fn lookup_member_in_hierarchy(
+        &self,
+        ty: SymbolId,
+        name: &str,
+        prefer_method: bool,
+    ) -> Option<SymbolId> {
+        let symbols = self.semantic.compilation.symbols();
+        let mut queue = vec![ty];
+        let mut seen = HashSet::from([ty]);
+        while let Some(current) = queue.pop() {
+            let entries = symbols.lookup(current, name);
+            if !entries.is_empty() {
+                if prefer_method
+                    && let Some(&m) = entries
+                        .iter()
+                        .find(|&&id| symbols.get(id).kind == SymbolKind::Method)
+                {
+                    return Some(m);
+                }
+                if let Some(&chosen) = entries.iter().find(|&&id| {
+                    matches!(
+                        symbols.get(id).kind,
+                        SymbolKind::Field
+                            | SymbolKind::Property
+                            | SymbolKind::Event
+                            | SymbolKind::Method
+                            | SymbolKind::NamedType
+                    )
+                }) {
+                    return Some(chosen);
+                }
+            }
+            for base in self.model.base_types_of(current) {
+                if let Some(base_sym) = base.symbol()
+                    && seen.insert(base_sym)
+                {
+                    queue.push(base_sym);
+                }
+            }
+        }
+        None
+    }
+
+    fn classify_resolved_node(&self, resolved: ResolvedNode) -> (SemanticClass, SemanticModifiers) {
+        match resolved {
+            ResolvedNode::Namespace(_) => {
+                (SemanticClass::NamespaceName, SemanticModifiers::empty())
+            }
+            ResolvedNode::Type(ty) => self.classify_symbol(ty, false),
+        }
+    }
+
+    fn classify_symbol(
+        &self,
+        symbol: SymbolId,
+        as_call: bool,
+    ) -> (SemanticClass, SemanticModifiers) {
+        let compilation = &self.semantic.compilation;
+        let symbols = compilation.symbols();
+        let found = symbols.get(symbol);
+        let in_enum = found
+            .container
+            .is_some_and(|c| symbols.get(c).type_kind() == Some(TypeKind::Enum));
+        let is_extension = found.as_method().is_some_and(|m| m.is_extension);
+        let class = match found.kind {
+            SymbolKind::Namespace => SemanticClass::NamespaceName,
+            SymbolKind::NamedType => match found.type_kind() {
+                Some(TypeKind::Record) => SemanticClass::RecordClassName,
+                Some(TypeKind::Struct) => SemanticClass::StructName,
+                Some(TypeKind::RecordStruct) => SemanticClass::RecordStructName,
+                Some(TypeKind::Interface) => SemanticClass::InterfaceName,
+                Some(TypeKind::Enum) => SemanticClass::EnumName,
+                Some(TypeKind::Delegate) => SemanticClass::DelegateName,
+                Some(TypeKind::Class) | None => SemanticClass::ClassName,
+            },
+            SymbolKind::Method if is_extension => SemanticClass::ExtensionMethodName,
+            SymbolKind::Method => SemanticClass::MethodName,
+            SymbolKind::Field if in_enum => SemanticClass::EnumMemberName,
+            SymbolKind::Field if found.modifiers.contains(Modifiers::CONST) => {
+                SemanticClass::ConstantName
+            }
+            SymbolKind::Field => SemanticClass::FieldName,
+            SymbolKind::Property => SemanticClass::PropertyName,
+            SymbolKind::Event => SemanticClass::EventName,
+            SymbolKind::Parameter => SemanticClass::ParameterName,
+            SymbolKind::TypeParameter => SemanticClass::TypeParameterName,
+            SymbolKind::Local => SemanticClass::LocalName,
+        };
+        let flags = found.modifiers;
+        let is_constant =
+            found.kind == SymbolKind::Field && (flags.contains(Modifiers::CONST) || in_enum);
+        let is_static = !matches!(found.kind, SymbolKind::Namespace)
+            && (flags.contains(Modifiers::STATIC) || (is_constant && !in_enum))
+            && (!is_extension || !as_call);
+        let from_metadata = compilation.is_from_metadata(symbol);
+        let deprecated = from_metadata && compilation.obsolete_of(symbol).is_some();
+        let modifiers = SemanticModifiers::empty()
+            .with(SemanticModifiers::STATIC, is_static)
+            .with(
+                SemanticModifiers::ABSTRACT,
+                flags.contains(Modifiers::ABSTRACT),
+            )
+            .with(
+                SemanticModifiers::READONLY,
+                flags.contains(Modifiers::READONLY) || is_constant,
+            )
+            .with(SemanticModifiers::ASYNC, flags.contains(Modifiers::ASYNC))
+            .with(SemanticModifiers::DEFAULT_LIBRARY, from_metadata)
+            .with(SemanticModifiers::DEPRECATED, deprecated);
+        (class, modifiers)
+    }
+}
+
+fn lib_modifiers_from_node(node: &SyntaxNode, base: SemanticModifiers) -> SemanticModifiers {
+    base.with(
+        SemanticModifiers::STATIC,
+        has_modifier_token(node, SyntaxKind::StaticKeyword),
+    )
+    .with(
+        SemanticModifiers::ABSTRACT,
+        has_modifier_token(node, SyntaxKind::AbstractKeyword),
+    )
+    .with(
+        SemanticModifiers::READONLY,
+        has_modifier_token(node, SyntaxKind::ReadOnlyKeyword),
+    )
+    .with(
+        SemanticModifiers::ASYNC,
+        has_modifier_token(node, SyntaxKind::AsyncKeyword),
+    )
+}
+
+fn has_modifier_token(node: &SyntaxNode, kind: SyntaxKind) -> bool {
+    node.child_tokens().any(|token| token.kind() == kind)
+}
+
+fn is_in_namespace_header(node: &SyntaxNode) -> bool {
+    for ancestor in std::iter::once(node.clone()).chain(node.ancestors()) {
+        match ancestor.kind() {
+            SyntaxKind::UsingDirective => return true,
+            SyntaxKind::NamespaceDeclaration | SyntaxKind::FileScopedNamespaceDeclaration => {
+                // Only the namespace name (first child), not the body declarations inside `{ ... }`.
+                return ancestor
+                    .children()
+                    .next()
+                    .is_some_and(|name| name.span().contains_span(node.span()));
+            }
+            SyntaxKind::ClassDeclaration
+            | SyntaxKind::StructDeclaration
+            | SyntaxKind::InterfaceDeclaration
+            | SyntaxKind::EnumDeclaration
+            | SyntaxKind::RecordDeclaration
+            | SyntaxKind::RecordStructDeclaration
+            | SyntaxKind::DelegateDeclaration => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_member_access_rhs(parent: &SyntaxNode) -> bool {
+    member_access_lhs(parent).is_some()
+}
+
+fn member_access_lhs(parent: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
+    let grand = parent.parent()?;
+    match grand.kind() {
+        SyntaxKind::SimpleMemberAccessExpression | SyntaxKind::PointerMemberAccessExpression
+            if grand.children().last().as_ref() == Some(parent) =>
+        {
+            let lhs = grand.children().next()?;
+            (lhs != *parent).then(|| (grand.clone(), lhs))
+        }
+        SyntaxKind::MemberBindingExpression => {
+            let conditional = grand
+                .ancestors()
+                .find(|a| a.kind() == SyntaxKind::ConditionalAccessExpression)?;
+            let lhs = conditional.children().next()?;
+            Some((conditional, lhs))
+        }
+        _ => None,
+    }
+}
+
+fn is_in_type_position(node: &SyntaxNode) -> bool {
+    // Walk up through type wrappers (`GenericName`, `ArrayType`, `NullableType`,
+    // `PointerType`, `RefType`, `QualifiedName`, `TupleType`).
+    let mut current = node.clone();
+    loop {
+        let Some(parent) = current.parent() else {
+            return false;
+        };
+        match parent.kind() {
+            SyntaxKind::ArrayType
+            | SyntaxKind::NullableType
+            | SyntaxKind::PointerType
+            | SyntaxKind::RefType
+            | SyntaxKind::QualifiedName
+            | SyntaxKind::AliasQualifiedName
+            | SyntaxKind::TupleType
+            | SyntaxKind::TupleElement => {
+                current = parent.clone();
+            }
+            SyntaxKind::BaseList
+            | SyntaxKind::SimpleBaseType
+            | SyntaxKind::TypeArgumentList
+            | SyntaxKind::TypeConstraint
+            | SyntaxKind::TypeOfExpression
+            | SyntaxKind::DefaultExpression
+            | SyntaxKind::SizeOfExpression
+            | SyntaxKind::DeclarationPattern
+            | SyntaxKind::TypePattern
+            | SyntaxKind::RecursivePattern => return true,
+            SyntaxKind::CastExpression
+            | SyntaxKind::ObjectCreationExpression
+            | SyntaxKind::Parameter
+            | SyntaxKind::VariableDeclaration
+            | SyntaxKind::PropertyDeclaration
+            | SyntaxKind::IndexerDeclaration
+            | SyntaxKind::EventDeclaration
+            | SyntaxKind::MethodDeclaration
+            | SyntaxKind::DelegateDeclaration
+            | SyntaxKind::ConversionOperatorDeclaration
+            | SyntaxKind::OperatorDeclaration
+            | SyntaxKind::CatchDeclaration
+            | SyntaxKind::ForEachStatement => {
+                return parent
+                    .children()
+                    .find(|c| c.kind().is_type_node())
+                    .is_some_and(|ty| ty.span().contains_span(current.span()));
+            }
+            SyntaxKind::IsExpression | SyntaxKind::AsExpression => {
+                return parent.children().last().as_ref() == Some(&current);
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn enclosing_type_node(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.ancestors().find(|a| {
+        matches!(
+            a.kind(),
+            SyntaxKind::ClassDeclaration
+                | SyntaxKind::StructDeclaration
+                | SyntaxKind::InterfaceDeclaration
+                | SyntaxKind::EnumDeclaration
+                | SyntaxKind::RecordDeclaration
+                | SyntaxKind::RecordStructDeclaration
+                | SyntaxKind::DelegateDeclaration
+        )
+    })
+}
+
+fn enclosing_member_node(node: &SyntaxNode) -> Option<SyntaxNode> {
+    node.ancestors().find(|a| {
+        matches!(
+            a.kind(),
+            SyntaxKind::MethodDeclaration
+                | SyntaxKind::ConstructorDeclaration
+                | SyntaxKind::DestructorDeclaration
+                | SyntaxKind::PropertyDeclaration
+                | SyntaxKind::IndexerDeclaration
+                | SyntaxKind::OperatorDeclaration
+                | SyntaxKind::ConversionOperatorDeclaration
+                | SyntaxKind::LocalFunctionStatement
+        )
+    })
+}
+
+fn in_scope_type_params(node: &SyntaxNode) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for ancestor in node.ancestors() {
+        if let Some(list) = ancestor.child_of_kind(SyntaxKind::TypeParameterList) {
+            for param in list
+                .children()
+                .filter(|c| c.kind() == SyntaxKind::TypeParameter)
+            {
+                if let Some(ident) = param
+                    .child_tokens()
+                    .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+                {
+                    set.insert(ident.value_text().to_string());
+                }
+            }
+        }
+    }
+    set
+}
+
+fn generic_arity_of_node(node: &SyntaxNode) -> usize {
+    if node.kind() == SyntaxKind::GenericName
+        && let Some(args) = node.child_of_kind(SyntaxKind::TypeArgumentList)
+    {
+        let count = args.children().count();
+        if count > 0 {
+            return count;
+        }
+    }
+    0
+}
+
+fn first_ident_text(node: &SyntaxNode) -> Option<String> {
+    node.child_tokens()
+        .find(|t| t.kind() == SyntaxKind::IdentifierToken)
+        .map(|t| t.value_text().to_string())
+}
+
+fn predefined_metadata_name(keyword: &str) -> Option<&'static str> {
+    match keyword {
+        "object" => Some("System.Object"),
+        "string" => Some("System.String"),
+        "bool" => Some("System.Boolean"),
+        "byte" => Some("System.Byte"),
+        "sbyte" => Some("System.SByte"),
+        "short" => Some("System.Int16"),
+        "ushort" => Some("System.UInt16"),
+        "int" => Some("System.Int32"),
+        "uint" => Some("System.UInt32"),
+        "long" => Some("System.Int64"),
+        "ulong" => Some("System.UInt64"),
+        "float" => Some("System.Single"),
+        "double" => Some("System.Double"),
+        "decimal" => Some("System.Decimal"),
+        "char" => Some("System.Char"),
+        "void" => Some("System.Void"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -990,6 +2205,10 @@ namespace Acme.Lib
 {
     public enum Mode { Fast, Safe }
 
+    public struct Point { public int X; }
+
+    public delegate void Notify(int code);
+
     public interface IWorker
     {
         void Run(int steps);
@@ -999,8 +2218,14 @@ namespace Acme.Lib
     {
         public int Count;
         public string Label { get; set; }
+        public Mode Mode { get; set; }
         public Settings() { }
         public Settings(int count) { Count = count; }
+        public int Compute(int input)
+        {
+            int doubled = input + Count;
+            return Mode == Mode.Safe ? doubled : input;
+        }
     }
 
     public static class Convert
@@ -1203,6 +2428,72 @@ namespace App
                 panic!("cancelled search must not emit batches")
             });
         assert_eq!(cancelled, Err(Refusal::Cancelled));
+
+        // 9. Semantic tokens on decompiled assembly classify declarations,
+        //    types, interfaces, structs, enums, delegates, type params,
+        //    members, parameters, and locals — and respect viewport range.
+        let full_len = surface.text.encode_utf16().count() as u32;
+        let runs = session
+            .assembly_semantic_tokens(&dll_path, 0, full_len)
+            .expect("semantic tokens");
+        let utf16 = Utf16Map::new(&surface.text);
+        let class_at = |needle: &str, byte_in: usize| -> Option<crate::semantic::SemanticClass> {
+            let start = utf16_offset_of(&surface.text, needle, byte_in);
+            runs.iter()
+                .find(|run| run.start == start)
+                .map(|run| run.class)
+        };
+        use crate::semantic::SemanticClass;
+        assert_eq!(
+            class_at("namespace Acme.Lib", 10),
+            Some(SemanticClass::NamespaceName)
+        );
+        assert_eq!(class_at("enum Mode", 5), Some(SemanticClass::EnumName));
+        assert_eq!(class_at("struct Point", 7), Some(SemanticClass::StructName));
+        assert_eq!(
+            class_at("delegate void Notify", 14),
+            Some(SemanticClass::DelegateName)
+        );
+        assert_eq!(
+            class_at("interface IWorker", 10),
+            Some(SemanticClass::InterfaceName)
+        );
+        assert_eq!(
+            class_at("class Settings", 6),
+            Some(SemanticClass::ClassName)
+        );
+        assert_eq!(
+            class_at("Parse<T>(", 6),
+            Some(SemanticClass::TypeParameterName)
+        );
+        assert_eq!(class_at("Label", 0), Some(SemanticClass::PropertyName));
+        assert_eq!(
+            class_at("Compute(int input)", 0),
+            Some(SemanticClass::MethodName)
+        );
+        assert_eq!(
+            class_at("Compute(int input)", 12),
+            Some(SemanticClass::ParameterName)
+        );
+        // Enum type reference on property `public Mode Mode { get; set; }`.
+        assert_eq!(
+            class_at("public Mode Mode", 7),
+            Some(SemanticClass::EnumName)
+        );
+
+        // Viewport sub-range returns only tokens overlapping that window.
+        let win_start = utf16.to_utf16(settings_decl.name_start);
+        let win_end = (win_start + 80).min(full_len);
+        let windowed = session
+            .assembly_semantic_tokens(&dll_path, win_start, win_end)
+            .expect("windowed tokens");
+        assert!(!windowed.is_empty());
+        assert!(
+            windowed
+                .iter()
+                .all(|run| run.start + run.length > win_start && run.start < win_end),
+            "{windowed:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

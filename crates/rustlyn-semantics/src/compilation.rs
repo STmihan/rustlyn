@@ -1304,6 +1304,109 @@ impl Compilation {
                 .is_none_or(|references| references.contains(&to) || references.contains(&u16::MAX))
     }
 
+    /// The transitive reverse closure of assemblies that can reference at
+    /// least one of `targets` (the target symbols' own assemblies plus every
+    /// assembly that directly or transitively references them).
+    ///
+    /// Returns `None` when pruning would not be provably complete: no assembly
+    /// reference graph, any target from metadata or synthesized late, or any
+    /// target declaration with an unknown assembly (`u16::MAX`).
+    #[must_use]
+    pub fn reachable_assemblies(&self, targets: &[SymbolId]) -> Option<HashSet<u16>> {
+        if self.assembly_references.is_empty()
+            || self.tree_assemblies.is_empty()
+            || targets.is_empty()
+        {
+            return None;
+        }
+        let mut target_assemblies: HashSet<u16> = HashSet::new();
+        for &target in targets {
+            if self.is_from_metadata(target) || target.is_late() {
+                return None;
+            }
+            // A synthesized member (such as an implicit default constructor)
+            // has no locations of its own and lives in its container's files.
+            let mut owner = target;
+            let locations = loop {
+                let info = self.symbols.get(owner);
+                if !info.locations.is_empty() {
+                    break &info.locations;
+                }
+                owner = info.container?;
+                if self.is_from_metadata(owner) || owner.is_late() {
+                    return None;
+                }
+            };
+            for location in locations {
+                let primary = self.tree_assembly(location.tree);
+                if primary == u16::MAX {
+                    return None;
+                }
+                target_assemblies.insert(primary);
+                if let Some(also) = self.tree_assemblies_also.get(&location.tree) {
+                    for &extra in also {
+                        if extra == u16::MAX {
+                            return None;
+                        }
+                        target_assemblies.insert(extra);
+                    }
+                }
+            }
+        }
+        if target_assemblies.is_empty() {
+            return None;
+        }
+
+        let count = self.assembly_references.len();
+        let mut reverse: Vec<Vec<u16>> = vec![Vec::new(); count];
+        let mut sees_all: Vec<u16> = Vec::new();
+        for (from, refs) in self.assembly_references.iter().enumerate() {
+            let from = u16::try_from(from).ok()?;
+            for &to in refs {
+                if to == u16::MAX {
+                    sees_all.push(from);
+                } else if let Some(list) = reverse.get_mut(usize::from(to)) {
+                    list.push(from);
+                }
+            }
+        }
+
+        let mut reachable = target_assemblies;
+        let mut queue: Vec<u16> = reachable.iter().copied().collect();
+        for from in sees_all {
+            if reachable.insert(from) {
+                queue.push(from);
+            }
+        }
+        while let Some(current) = queue.pop() {
+            if let Some(parents) = reverse.get(usize::from(current)) {
+                for &parent in parents {
+                    if reachable.insert(parent) {
+                        queue.push(parent);
+                    }
+                }
+            }
+        }
+        Some(reachable)
+    }
+
+    /// Whether `tree` belongs to an assembly in `allowed`, or has unknown
+    /// assembly ownership (`u16::MAX` or outside `assembly_references`).
+    #[must_use]
+    pub fn tree_in_assemblies(&self, tree: usize, allowed: &HashSet<u16>) -> bool {
+        let is_allowed = |assembly: u16| {
+            assembly == u16::MAX
+                || usize::from(assembly) >= self.assembly_references.len()
+                || allowed.contains(&assembly)
+        };
+        if is_allowed(self.tree_assembly(tree)) {
+            return true;
+        }
+        self.tree_assemblies_also
+            .get(&tree)
+            .is_some_and(|also| also.iter().copied().any(is_allowed))
+    }
+
     /// Whether a reference names an assembly compiled here in an
     /// `[InternalsVisibleTo]`, which is when internals of it are loaded.
     #[must_use]

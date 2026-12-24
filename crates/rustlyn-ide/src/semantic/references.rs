@@ -29,7 +29,8 @@ use rustlyn_text::TextSpan;
 
 use super::implicit::UseKind;
 use super::{
-    Resolved, Semantic, View, attribute_stem, contains_word, names_declaration, parallel_for_each,
+    Resolved, Semantic, View, attribute_stem, contains_word, names_declaration, parallel,
+    parallel_for_each,
 };
 
 /// How a reference touches what it names.
@@ -202,9 +203,10 @@ impl Semantic {
         }
 
         let name = self.search_name(symbol);
-        let targets: Vec<Resolved> = self
-            .cascade(symbol)
-            .into_iter()
+        let target_symbols = self.cascade(symbol);
+        let targets: Vec<Resolved> = target_symbols
+            .iter()
+            .copied()
             .map(Resolved::Symbol)
             .collect();
         if cancel() {
@@ -244,6 +246,7 @@ impl Semantic {
         };
 
         // Phase 1: current open file first (when triggered from a source file).
+        let open_path_buf = open_file.as_ref().map(|(path, _, _)| path.to_path_buf());
         let open_tree = if let Some((path, tree, mut view)) = open_file {
             let search_open_file = scoped.as_ref().is_none_or(|trees| trees.contains(&tree));
             if search_open_file {
@@ -272,7 +275,9 @@ impl Semantic {
             return;
         }
 
-        // Phase 2 & 3: regular project files first, generated files last.
+        // Prune to assemblies that can transitively reference the target
+        // symbols (lossless for source targets with known assembly graph).
+        let reachable = self.compilation.reachable_assemblies(&target_symbols);
         let raw_candidates: Vec<usize> = match scoped {
             Some(trees) => trees
                 .into_iter()
@@ -282,44 +287,133 @@ impl Semantic {
                 .paths
                 .keys()
                 .copied()
-                .filter(|&other| Some(other) != open_tree)
+                .filter(|&other| {
+                    Some(other) != open_tree
+                        && reachable.as_ref().is_none_or(|allowed| {
+                            self.compilation.tree_in_assemblies(other, allowed)
+                        })
+                })
                 .collect(),
         };
-        let mut regular = Vec::with_capacity(raw_candidates.len());
-        let mut generated = Vec::new();
-        for other in raw_candidates {
+
+        // High-affinity hints for Wave 1: enclosing type names (e.g.
+        // `ElementId` when searching `ElementId.Value`) and the declaration's
+        // folder / feature folder.
+        let symbols = self.compilation.symbols();
+        let mut container_names: Vec<String> = Vec::new();
+        let mut affinity_dirs: Vec<PathBuf> = Vec::new();
+        for &target_id in &target_symbols {
+            let info = symbols.get(target_id);
+            if let Some(container) = info.container {
+                let owner = symbols.get(container);
+                if owner.kind == SymbolKind::NamedType
+                    && !owner.name.is_empty()
+                    && !container_names.contains(&owner.name)
+                {
+                    container_names.push(owner.name.clone());
+                }
+            }
+            for loc in &info.locations {
+                if let Some(decl_path) = self.paths.get(&loc.tree) {
+                    push_affinity_dirs(decl_path, &mut affinity_dirs);
+                }
+            }
+        }
+        if let Some(open_path) = &open_path_buf {
+            push_affinity_dirs(open_path, &mut affinity_dirs);
+        }
+
+        // Fast parallel text prefilter (no CST parsing) classifying matching
+        // files into 3 UX waves:
+        //   Wave 1: regular files mentioning a container type or in the same feature folder
+        //   Wave 2: all other regular files in reachable assemblies
+        //   Wave 3: generated files (`Temp/GeneratedCode`, `.gen.cs`, `.g.cs`)
+        #[derive(Clone, Copy)]
+        enum Wave {
+            Skip,
+            HighAffinity,
+            Regular,
+            Generated,
+        }
+        let classify_one = |index: usize| -> Wave {
+            if cancel() {
+                return Wave::Skip;
+            }
+            let other = raw_candidates[index];
+            let Some(source_text) = self.compilation.trees().source(other).map(|s| s.text()) else {
+                return Wave::Skip;
+            };
+            if !mentions(source_text, &name, creations) {
+                return Wave::Skip;
+            }
             let other_path = &self.paths[&other];
             if self.is_generated(other_path)
                 || crate::project::is_generated(generated_folders, other_path)
                 || path_looks_generated(other_path)
             {
-                generated.push(other);
+                return Wave::Generated;
+            }
+            let mentions_container = container_names
+                .iter()
+                .any(|container| contains_word(source_text, container));
+            let in_affinity_dir = affinity_dirs.iter().any(|dir| other_path.starts_with(dir));
+            if mentions_container || in_affinity_dir {
+                Wave::HighAffinity
             } else {
-                regular.push(other);
+                Wave::Regular
+            }
+        };
+        let classified: Vec<Wave> = if raw_candidates.len() >= 256 {
+            parallel(raw_candidates.len(), classify_one)
+        } else {
+            (0..raw_candidates.len()).map(classify_one).collect()
+        };
+        if cancel() {
+            return;
+        }
+
+        let mut wave_high = Vec::new();
+        let mut wave_regular = Vec::new();
+        let mut wave_generated = Vec::new();
+        for (other, wave) in raw_candidates.into_iter().zip(classified) {
+            match wave {
+                Wave::Skip => {}
+                Wave::HighAffinity => wave_high.push(other),
+                Wave::Regular => wave_regular.push(other),
+                Wave::Generated => wave_generated.push(other),
             }
         }
-        regular.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
-        generated.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
-        regular.extend(generated);
+        wave_high.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
+        wave_regular.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
+        wave_generated.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
 
-        parallel_for_each(regular.len(), cancel, |index| {
+        // Run each wave in parallel to completion before starting the next so
+        // every CPU core focuses on high-affinity files first.
+        for wave in [&wave_high, &wave_regular, &wave_generated] {
             if cancel() {
-                return;
+                break;
             }
-            let other = regular[index];
-            let Some(source_text) = self.compilation.trees().source(other).map(|s| s.text()) else {
-                return;
-            };
-            if !mentions(source_text, &name, creations) || cancel() {
-                return;
+            if wave.is_empty() {
+                continue;
             }
-            let Some(mut scan) = self.scan_view(other) else {
-                return;
-            };
-            let other_path = self.paths[&other].clone();
-            let batch = scan.references_to(&names, creations, &targets, &other_path, source_text);
-            emit_file_batch(batch);
-        });
+            parallel_for_each(wave.len(), cancel, |index| {
+                if cancel() {
+                    return;
+                }
+                let other = wave[index];
+                let Some(source_text) = self.compilation.trees().source(other).map(|s| s.text())
+                else {
+                    return;
+                };
+                let Some(mut scan) = self.scan_view(other) else {
+                    return;
+                };
+                let other_path = self.paths[&other].clone();
+                let batch =
+                    scan.references_to(&names, creations, &targets, &other_path, source_text);
+                emit_file_batch(batch);
+            });
+        }
 
         // Phase 4: indexer bracket accesses (`x[i]`), with no name to search for.
         if !indexers.is_empty() && !cancel() {
@@ -570,6 +664,32 @@ pub(super) fn same(semantic: &Semantic, resolved: &Resolved, target: &Resolved) 
         }
         (Resolved::Local { span: a, .. }, Resolved::Local { span: b, .. }) => a == b,
         _ => false,
+    }
+}
+
+/// Records a declaration file's folder (and its parent feature folder when
+/// it is not a broad root like `Assets`, `Scripts`, `src`, or `Runtime`) as
+/// high-affinity directories for Wave 1 prioritization.
+fn push_affinity_dirs(path: &Path, dirs: &mut Vec<PathBuf>) {
+    let is_broad_root = |dir: &Path| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "assets" | "scripts" | "runtime" | "editor" | "src" | "source" | "packages"
+                )
+            })
+    };
+    if let Some(parent) = path.parent() {
+        let target = parent
+            .parent()
+            .filter(|grand| grand.parent().is_some() && !is_broad_root(grand))
+            .unwrap_or(parent);
+        let buf = target.to_path_buf();
+        if !dirs.contains(&buf) {
+            dirs.push(buf);
+        }
     }
 }
 
@@ -1680,6 +1800,113 @@ mod tests {
         assert_eq!(
             cancelled_batches.load(std::sync::atomic::Ordering::Relaxed),
             0
+        );
+    }
+
+    #[test]
+    fn references_streaming_prunes_unreachable_assemblies_and_prioritizes_affinity_waves() {
+        let def = "public struct ElementId { public int Value; }\n";
+        let helper = "public static class Holder { public static ElementId Get() => default; }\n";
+        let high = "public class DirectUse { int Read(ElementId id) => id.Value; }\n";
+        let indirect =
+            "public class IndirectUse { int Read() { var x = Holder.Get(); return x.Value; } }\n";
+        let generated = "public class GenUse { int Read(ElementId id) => id.Value; }\n";
+        let decoy = "public class Unrelated { public int Value; void M() { var s = \"ElementId\"; _ = Value; _ = s; } }\n";
+
+        let project = crate::project::Project {
+            kind: crate::project::ProjectKind::Unity,
+            projects: 3,
+            roots: Vec::new(),
+            files: Vec::new(),
+            everything: true,
+            references: Vec::new(),
+            symbols: Vec::new(),
+            generated: String::new(),
+            assemblies: vec![
+                "App".to_string(),
+                "App.Editor".to_string(),
+                "UnrelatedPkg".to_string(),
+            ],
+            owned_files: vec![
+                (PathBuf::from("/p/Features/Elements/ElementId.cs"), 0),
+                (PathBuf::from("/p/Features/Elements/Holder.cs"), 0),
+                (PathBuf::from("/p/Other/DirectUse.cs"), 0),
+                (PathBuf::from("/p/Editor/IndirectUse.cs"), 1),
+                (PathBuf::from("/p/Temp/GeneratedCode/GenUse.gen.cs"), 0),
+                (PathBuf::from("/p/Packages/Unrelated/Decoy.cs"), 2),
+            ],
+            owned_folders: Vec::new(),
+            language_versions: Vec::new(),
+            owned_only: false,
+            unbuilt: Vec::new(),
+            assembly_symbols: Vec::new(),
+            // App (0) refs nothing; App.Editor (1) refs App (0); UnrelatedPkg (2) refs nothing.
+            assembly_references: vec![vec![], vec![0], vec![]],
+            shared_files: Vec::new(),
+            assembly_metadata: Vec::new(),
+            assembly_warnings: Vec::new(),
+            assembly_nullable: Vec::new(),
+        };
+
+        let built = Semantic::build(
+            project,
+            vec![
+                (
+                    PathBuf::from("/p/Features/Elements/ElementId.cs"),
+                    def.to_string(),
+                ),
+                (
+                    PathBuf::from("/p/Features/Elements/Holder.cs"),
+                    helper.to_string(),
+                ),
+                (PathBuf::from("/p/Other/DirectUse.cs"), high.to_string()),
+                (
+                    PathBuf::from("/p/Editor/IndirectUse.cs"),
+                    indirect.to_string(),
+                ),
+                (
+                    PathBuf::from("/p/Temp/GeneratedCode/GenUse.gen.cs"),
+                    generated.to_string(),
+                ),
+                (
+                    PathBuf::from("/p/Packages/Unrelated/Decoy.cs"),
+                    decoy.to_string(),
+                ),
+            ],
+            &[],
+            None,
+        );
+        let reloaded = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let decoy_tree = reloaded
+            .tree_index(Path::new("/p/Packages/Unrelated/Decoy.cs"))
+            .expect("decoy tree");
+        assert!(!reloaded.compilation().trees().is_parsed(decoy_tree));
+
+        let def_path = Path::new("/p/Features/Elements/ElementId.cs");
+        let offset = at(def, "Value;", 0);
+
+        let order: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let word = reloaded
+            .references_detailed_streaming(def_path, offset, None, &|| false, &|batch| {
+                order.lock().unwrap().push(batch[0].path.clone());
+            })
+            .expect("streaming");
+        assert_eq!(word, "Value");
+
+        let order = order.into_inner().unwrap();
+        assert_eq!(
+            order,
+            vec![
+                PathBuf::from("/p/Features/Elements/ElementId.cs"),
+                PathBuf::from("/p/Other/DirectUse.cs"),
+                PathBuf::from("/p/Editor/IndirectUse.cs"),
+                PathBuf::from("/p/Temp/GeneratedCode/GenUse.gen.cs"),
+            ],
+            "expected strict wave order: open -> high-affinity -> indirect regular -> generated"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(decoy_tree),
+            "unreachable assembly file must be pruned without parsing"
         );
     }
 }

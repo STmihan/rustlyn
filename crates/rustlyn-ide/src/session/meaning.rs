@@ -101,6 +101,40 @@ impl Session {
             .collect())
     }
 
+    /// Semantic tokens for UTF-16 range `start..end` of a decompiled assembly
+    /// (`dll_path`). Parses the decompiled C# into a small bounded LRU cache
+    /// on the session and classifies only tokens intersecting the requested
+    /// viewport range so scrolling stays in the 1-3 ms range.
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled or when the assembly cannot be read.
+    pub fn assembly_semantic_tokens(
+        &self,
+        dll_path: impl AsRef<Path>,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<SemanticRun>, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let (tree, map) = self.decompiled_tree(dll_path, &surface);
+        let range = TextSpan::from_bounds(map.to_byte(start), map.to_byte(end.max(start)));
+        let found = semantic.assembly_semantic_tokens(&surface, dll_path, &tree, range);
+        Ok(found
+            .into_iter()
+            .map(|token| {
+                let (start, length) = map.span(token.span);
+                SemanticRun {
+                    start,
+                    length,
+                    class: token.class,
+                    modifiers: token.modifiers,
+                }
+            })
+            .collect())
+    }
+
     /// What to highlight for the cursor at `offset`: every occurrence in the
     /// file of the symbol under it, as declaration, write or read; or the
     /// keywords of the construct a keyword belongs to. The keywords need no

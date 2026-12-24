@@ -133,7 +133,7 @@ impl SemanticModifiers {
         self.0 |= other.0;
     }
 
-    const fn with(mut self, other: Self, when: bool) -> Self {
+    pub(super) const fn with(mut self, other: Self, when: bool) -> Self {
         if when {
             self.0 |= other.0;
         }
@@ -218,7 +218,7 @@ impl Semantic {
 
 /// The tokens of `node` that overlap `range`, not descending into anything
 /// that does not.
-fn tokens_in(node: &SyntaxNode, range: TextSpan, out: &mut Vec<SyntaxToken>) {
+pub(super) fn tokens_in(node: &SyntaxNode, range: TextSpan, out: &mut Vec<SyntaxToken>) {
     for child in node.children_with_tokens() {
         let full = child.full_span();
         if full.end() <= range.start() || full.start() >= range.end() {

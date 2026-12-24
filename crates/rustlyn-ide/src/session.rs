@@ -157,6 +157,17 @@ struct Open {
     tree: Option<Arc<SyntaxTree>>,
 }
 
+/// Maximum number of parsed decompiled-assembly syntax trees retained on a
+/// [`Session`] so scrolling stays in the 1-3 ms range without unbounded RAM.
+const MAX_DECOMPILED_TREES: usize = 6;
+
+struct DecompiledTreeEntry {
+    path: PathBuf,
+    surface_ptr: usize,
+    tree: Arc<SyntaxTree>,
+    utf16: Arc<Utf16Map>,
+}
+
 /// The editor's handle on everything below.
 pub struct Session {
     root: PathBuf,
@@ -184,6 +195,8 @@ pub struct Session {
     /// project of one editor version, and decompiling it once per project
     /// is waste. See [`Session::share_assembly_cache`].
     assembly_cache: std::sync::OnceLock<Arc<Cache>>,
+    /// Bounded LRU cache of parsed decompiled assembly trees and UTF-16 maps.
+    decompiled_trees: Mutex<Vec<DecompiledTreeEntry>>,
     /// Where the project's source generators write, as last found. Finding
     /// it walks `Library/Bee` and reads every response file there — tens of
     /// milliseconds on a Unity project, seconds when the disk is busy — and
@@ -345,6 +358,7 @@ impl Session {
             unsaved: std::sync::atomic::AtomicBool::new(false),
             assemblies: Mutex::new(HashMap::new()),
             assembly_cache: std::sync::OnceLock::new(),
+            decompiled_trees: Mutex::new(Vec::new()),
             generated: RwLock::new(None),
             hot: Mutex::new(None),
             hot_generated: RwLock::new(None),
@@ -1912,6 +1926,71 @@ impl Session {
     #[must_use]
     pub fn assembly_path(&self, stem_or_name: &str) -> Option<PathBuf> {
         self.semantic()?.assembly_path(stem_or_name)
+    }
+
+    /// Returns the parsed syntax tree and UTF-16 offset map for a decompiled
+    /// assembly surface from a small bounded LRU cache (`MAX_DECOMPILED_TREES`).
+    pub(crate) fn decompiled_tree(
+        &self,
+        dll_path: &Path,
+        surface: &Arc<AssemblySurface>,
+    ) -> (Arc<SyntaxTree>, Arc<Utf16Map>) {
+        let surface_ptr = Arc::as_ptr(surface) as usize;
+        {
+            let mut cache = self
+                .decompiled_trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = cache
+                .iter()
+                .position(|entry| entry.path == dll_path && entry.surface_ptr == surface_ptr)
+            {
+                let entry = cache.remove(pos);
+                let result = (entry.tree.clone(), entry.utf16.clone());
+                cache.push(entry);
+                return result;
+            }
+        }
+        // Parse outside the lock so concurrent requests never block each other.
+        let parsed = Arc::new(rustlyn_syntax::parse_with(
+            rustlyn_text::SourceText::new(
+                dll_path.to_string_lossy().into_owned(),
+                surface.text.as_str(),
+            ),
+            &ParseOptions::default(),
+        ));
+        let utf16 = Arc::new(Utf16Map::new(&surface.text));
+        let evicted;
+        {
+            let mut cache = self
+                .decompiled_trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = cache
+                .iter()
+                .position(|entry| entry.path == dll_path && entry.surface_ptr == surface_ptr)
+            {
+                let entry = cache.remove(pos);
+                let existing = (entry.tree.clone(), entry.utf16.clone());
+                cache.push(entry);
+                return existing;
+            }
+            // Drop any stale entry for the same path if the surface changed.
+            cache.retain(|entry| entry.path != dll_path);
+            evicted = if cache.len() >= MAX_DECOMPILED_TREES {
+                Some(cache.remove(0))
+            } else {
+                None
+            };
+            cache.push(DecompiledTreeEntry {
+                path: dll_path.to_path_buf(),
+                surface_ptr,
+                tree: parsed.clone(),
+                utf16: utf16.clone(),
+            });
+        }
+        drop(evicted);
+        (parsed, utf16)
     }
 
     /// One-line signature description of the metadata symbol at UTF-16 `offset`
