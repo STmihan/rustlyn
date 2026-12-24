@@ -326,10 +326,9 @@ impl Compilation {
     /// Parses `sources` and compiles them against real assemblies, as
     /// [`Compilation::create_with_references`] does with trees already parsed.
     ///
-    /// The files are parsed on every core, and declared on this thread as
-    /// they come: declaring goes through the files in order, and the first
-    /// ones are parsed long before the last, so by the time the declarations
-    /// are done most of the parsing has been done beside them.
+    /// Files are parsed on worker threads within a bounded sliding window and
+    /// each syntax tree is released as soon as its declarations are recorded,
+    /// keeping peak syntax-tree memory to tens of megabytes on large projects.
     ///
     /// # Panics
     ///
@@ -340,7 +339,28 @@ impl Compilation {
         options: &ParseOptions,
         references: &[&[u8]],
     ) -> Self {
-        let queue = ParseQueue::new(sources, options);
+        let shared = std::sync::Arc::new(options.clone());
+        let paired = sources
+            .into_iter()
+            .map(|source| (source, shared.clone()))
+            .collect();
+        Self::parse_with_options_and_references_as_any(paired, references, &[])
+    }
+
+    /// Streams `sources` (each paired with its assembly's [`ParseOptions`])
+    /// through a bounded parse window and compiles them against real
+    /// assemblies for any of `names` (for `[InternalsVisibleTo]`).
+    ///
+    /// # Panics
+    ///
+    /// Panics where parsing a file does.
+    #[must_use]
+    pub fn parse_with_options_and_references_as_any(
+        sources: Vec<(SourceText, std::sync::Arc<ParseOptions>)>,
+        references: &[&[u8]],
+        names: &[&str],
+    ) -> Self {
+        let queue = ParseQueue::new(sources);
         let parsing = crate::timing::phase("parse and declare");
         let declared = std::thread::scope(|scope| {
             // This thread declares, and parses too whenever the file it is
@@ -352,11 +372,14 @@ impl Compilation {
                     || while queue.parse_next() {}
                 });
             }
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut declarer = Declarer::new(TreeSource::Parsing(&queue));
                 declarer.declare_all();
                 Declared::from(declarer)
-            }))
+            }));
+            // Always wake and terminate workers even if declaring panicked.
+            queue.cancel();
+            result
         });
         drop(parsing);
         // A file that did not parse is the first thing to report; the
@@ -365,17 +388,8 @@ impl Compilation {
             std::panic::resume_unwind(panic);
         }
         let declared = declared.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        let trees = queue
-            .slots
-            .into_iter()
-            .map(|slot| {
-                slot.into_inner()
-                    .flatten()
-                    .expect("every file should have parsed")
-                    .0
-            })
-            .collect();
-        Self::assemble(trees, 0, references, &[], declared, &[])
+        let trees = Trees::unparsed(queue.into_sources());
+        Self::assemble_trees(trees, 0, references, &[], declared, names)
     }
 
     fn build(
@@ -394,6 +408,7 @@ impl Compilation {
         declarer.declare_all();
         drop(walking);
         let declared = Declared::from(declarer);
+        drop(facts);
         drop(declaring);
         Self::assemble(trees, corlib_trees, references, aliases, declared, names)
     }
@@ -407,13 +422,54 @@ impl Compilation {
         declared: Declared,
         names: &[&str],
     ) -> Self {
+        /// Small compilations (tests, single snippets) keep their parsed trees;
+        /// larger projects drop green CSTs right after declaration so metadata
+        /// loading and indexing do not coexist with gigabytes of syntax nodes.
+        const RETAIN_PARSED_TREES_LIMIT: usize = 64;
+
+        // Release parsed syntax trees on large projects before loading metadata
+        // references and building indexes to cut peak memory by gigabytes.
+        let trees = if trees.len() > RETAIN_PARSED_TREES_LIMIT {
+            let releasing = crate::timing::phase("release trees");
+            let trees = Trees::unparsed_from(trees);
+            drop(releasing);
+            trees
+        } else {
+            Trees::parsed(trees)
+        };
+        Self::assemble_trees(trees, corlib_trees, references, aliases, declared, names)
+    }
+
+    fn assemble_trees(
+        trees: Trees,
+        corlib_trees: usize,
+        references: &[&[u8]],
+        aliases: &[Vec<String>],
+        declared: Declared,
+        names: &[&str],
+    ) -> Self {
         let Declared {
             mut symbols,
             global,
             diagnostics: declaration_diagnostics,
+            syntax_diagnostics,
+            global_using_trees,
             declarations,
             anonymous: anonymous_types,
         } = declared;
+
+        // Syntax errors first, in file order, then what the declaration pass
+        // found: the order a compiler reports them in.
+        let mut diagnostics: Vec<_> = syntax_diagnostics
+            .into_iter()
+            .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic })
+            .collect();
+        diagnostics.extend(
+            declaration_diagnostics
+                .into_iter()
+                .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic }),
+        );
+
         // The source is declared first, so every symbol from here up came out
         // of a referenced assembly.
         let metadata_floor = symbols.len();
@@ -432,40 +488,11 @@ impl Compilation {
             &loaded.bases,
             &trees,
         );
-
         drop(settling);
-        let gathering = crate::timing::phase("gather diagnostics");
-        // Syntax errors first, in file order, then what the declaration pass
-        // found: the order a compiler reports them in.
-        let mut diagnostics: Vec<_> = trees
-            .iter()
-            .enumerate()
-            .flat_map(|(tree, syntax)| {
-                syntax
-                    .diagnostics()
-                    .iter()
-                    .map(move |diagnostic| CompilationDiagnostic {
-                        tree,
-                        diagnostic: diagnostic.clone(),
-                    })
-            })
-            .collect();
-        diagnostics.extend(
-            declaration_diagnostics
-                .into_iter()
-                .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic }),
-        );
 
-        let global_using_trees = trees
-            .iter()
-            .enumerate()
-            .filter(|(_, tree)| has_global_using(tree))
-            .map(|(index, _)| index)
-            .collect();
-        drop(gathering);
         let indexing = crate::timing::phase("derive indexes");
         let mut compilation = Self {
-            trees: Trees::parsed(trees),
+            trees,
             global_using_trees,
             symbols,
             global,
@@ -512,7 +539,8 @@ impl Compilation {
     /// kept: which nodes declare each symbol, every extension method by name,
     /// and where the special types are.
     pub(crate) fn derive_indexes(&mut self) {
-        let mut declaration_nodes: HashMap<SymbolId, Vec<(usize, TextSpan)>> = HashMap::new();
+        let mut declaration_nodes: HashMap<SymbolId, Vec<(usize, TextSpan)>> =
+            HashMap::with_capacity(self.declarations.len());
         for ((tree, span), symbol) in &self.declarations {
             declaration_nodes
                 .entry(*symbol)
@@ -1599,69 +1627,177 @@ impl<T: Clone> SymbolCache<T> {
 
 /// Files waiting to be parsed, and the trees made of them so far, for
 /// threads that parse and one that declares the trees in order as they come.
-pub(crate) struct ParseQueue<'a> {
-    sources: Vec<Mutex<Option<SourceText>>>,
-    options: &'a ParseOptions,
+/// Maximum number of parsed `(SyntaxTree, TreeFacts)` held ahead of the
+/// declarer during streaming compilation. Keeps syntax-tree RAM bounded to
+/// tens of megabytes instead of gigabytes on large projects.
+const PARSE_WINDOW: usize = 128;
+
+enum QueueSlot {
+    Pending,
+    Ready(Option<(SyntaxTree, TreeFacts)>),
+    Released,
+}
+
+/// Files parsed on worker threads inside a bounded sliding window ahead of the
+/// declarer; each tree is taken and dropped as soon as its file is declared.
+pub(crate) struct ParseQueue {
+    sources: Vec<(SourceText, std::sync::Arc<ParseOptions>)>,
     next: std::sync::atomic::AtomicUsize,
-    /// Each file's tree and facts, once parsed: `None` where parsing failed.
-    pub(crate) slots: Vec<std::sync::OnceLock<Option<(SyntaxTree, TreeFacts)>>>,
+    declared: std::sync::atomic::AtomicUsize,
+    slots: Vec<Mutex<QueueSlot>>,
+    gate: Mutex<()>,
+    wake: std::sync::Condvar,
     /// Why the first file that failed to parse failed.
     failure: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
-impl<'a> ParseQueue<'a> {
-    fn new(sources: Vec<SourceText>, options: &'a ParseOptions) -> Self {
-        let slots = sources.iter().map(|_| std::sync::OnceLock::new()).collect();
+impl ParseQueue {
+    fn new(sources: Vec<(SourceText, std::sync::Arc<ParseOptions>)>) -> Self {
+        let slots = (0..sources.len())
+            .map(|_| Mutex::new(QueueSlot::Pending))
+            .collect();
         Self {
-            sources: sources
-                .into_iter()
-                .map(|source| Mutex::new(Some(source)))
-                .collect(),
-            options,
+            sources,
             next: std::sync::atomic::AtomicUsize::new(0),
+            declared: std::sync::atomic::AtomicUsize::new(0),
             slots,
+            gate: Mutex::new(()),
+            wake: std::sync::Condvar::new(),
             failure: Mutex::new(None),
         }
     }
 
-    /// Parses the next file nobody has taken yet; `false` when none is left.
-    pub(crate) fn parse_next(&self) -> bool {
-        let index = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(source) = self.sources.get(index) else {
-            return false;
-        };
-        let source = lock(source).take().expect("each file is parsed once");
+    pub(crate) fn len(&self) -> usize {
+        self.sources.len()
+    }
+
+    pub(crate) fn source_text(&self, index: usize) -> Option<&str> {
+        self.sources.get(index).map(|(source, _)| source.text())
+    }
+
+    pub(crate) fn reparse(&self, index: usize) -> Option<SyntaxTree> {
+        let (source, options) = self.sources.get(index)?;
+        Some(parse_with(source.clone(), options))
+    }
+
+    fn into_sources(self) -> Vec<(SourceText, std::sync::Arc<ParseOptions>)> {
+        self.sources
+    }
+
+    fn parse_index(&self, index: usize) {
+        let (source, options) = &self.sources[index];
         // A file that fails to parse still fills its slot, or the
         // declarations would wait for it for ever.
         let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let tree = parse_with(source, self.options);
+            let tree = parse_with(source.clone(), options);
             let facts = TreeFacts::of(&tree);
             (tree, facts)
         }));
         match parsed {
             Ok(parsed) => {
-                let _ = self.slots[index].set(Some(parsed));
+                *lock(&self.slots[index]) = QueueSlot::Ready(Some(parsed));
             }
             Err(panic) => {
-                let _ = self.slots[index].set(None);
+                *lock(&self.slots[index]) = QueueSlot::Ready(None);
                 lock(&self.failure).get_or_insert(panic);
             }
         }
-        true
+        let _guard = lock(&self.gate);
+        self.wake.notify_all();
     }
 
-    /// One file's tree and facts, parsing others meanwhile rather than
-    /// waiting idle while there are files left to parse.
-    pub(crate) fn get(&self, index: usize) -> Option<&Option<(SyntaxTree, TreeFacts)>> {
-        let slot = self.slots.get(index)?;
+    /// Parses the next file nobody has taken yet, pausing when the sliding
+    /// window ahead of the declarer is full; `false` when none is left.
+    pub(crate) fn parse_next(&self) -> bool {
+        use std::sync::atomic::Ordering;
         loop {
-            if let Some(parsed) = slot.get() {
-                return Some(parsed);
+            let cur_next = self.next.load(Ordering::Acquire);
+            if cur_next >= self.sources.len() {
+                return false;
             }
-            if !self.parse_next() {
-                return Some(slot.wait());
+            let cur_declared = self.declared.load(Ordering::Acquire);
+            if cur_next < cur_declared + PARSE_WINDOW {
+                if self
+                    .next
+                    .compare_exchange_weak(
+                        cur_next,
+                        cur_next + 1,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.parse_index(cur_next);
+                    return true;
+                }
+                continue;
+            }
+            let guard = lock(&self.gate);
+            if self.next.load(Ordering::Acquire) >= self.sources.len() {
+                return false;
+            }
+            if self.next.load(Ordering::Acquire)
+                >= self.declared.load(Ordering::Acquire) + PARSE_WINDOW
+            {
+                drop(self.wake.wait(guard));
             }
         }
+    }
+
+    /// Takes one file's parsed tree and facts once ready, helping parse while
+    /// the window has room so the declarer never waits idly on unclaimed work.
+    pub(crate) fn take(&self, index: usize) -> Option<(SyntaxTree, TreeFacts)> {
+        use std::sync::atomic::Ordering;
+        let slot = self.slots.get(index)?;
+        loop {
+            {
+                let mut entry = lock(slot);
+                if let QueueSlot::Ready(parsed) =
+                    std::mem::replace(&mut *entry, QueueSlot::Released)
+                {
+                    return parsed;
+                }
+                *entry = QueueSlot::Pending;
+            }
+            let cur_next = self.next.load(Ordering::Acquire);
+            if cur_next <= index && cur_next < self.sources.len() {
+                if self
+                    .next
+                    .compare_exchange_weak(
+                        cur_next,
+                        cur_next + 1,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    self.parse_index(cur_next);
+                }
+                continue;
+            }
+            let guard = lock(&self.gate);
+            let ready = matches!(*lock(slot), QueueSlot::Ready(_));
+            if !ready {
+                drop(self.wake.wait(guard));
+            }
+        }
+    }
+
+    /// Advances the sliding window after tree `index` has been dropped.
+    pub(crate) fn mark_declared(&self, next_declared: usize) {
+        self.declared
+            .store(next_declared, std::sync::atomic::Ordering::Release);
+        let _guard = lock(&self.gate);
+        self.wake.notify_all();
+    }
+
+    /// Terminates any workers waiting on the sliding window.
+    fn cancel(&self) {
+        use std::sync::atomic::Ordering;
+        self.next.store(self.sources.len(), Ordering::Release);
+        self.declared.store(self.sources.len(), Ordering::Release);
+        let _guard = lock(&self.gate);
+        self.wake.notify_all();
     }
 }
 

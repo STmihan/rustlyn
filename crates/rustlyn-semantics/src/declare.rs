@@ -24,33 +24,50 @@ use crate::symbol::{
 };
 
 /// The trees a [`Declarer`] reads: all parsed already, or being parsed on
-/// other threads, each slot filled as its file is done — `None` where parsing
-/// it failed. Each comes with its [`TreeFacts`].
+/// other threads in a bounded sliding window so only a handful of syntax trees
+/// exist in memory at once.
 #[derive(Clone, Copy)]
 pub(crate) enum TreeSource<'a> {
     Parsed(&'a [SyntaxTree], &'a [TreeFacts]),
-    Parsing(&'a crate::compilation::ParseQueue<'a>),
+    Parsing(&'a crate::compilation::ParseQueue),
 }
 
 impl<'a> TreeSource<'a> {
     fn len(self) -> usize {
         match self {
             Self::Parsed(trees, _) => trees.len(),
-            Self::Parsing(queue) => queue.slots.len(),
+            Self::Parsing(queue) => queue.len(),
         }
     }
 
-    /// One tree and its facts, waiting for it to be parsed if it is not yet.
-    fn get(self, index: usize) -> Option<(&'a SyntaxTree, &'a TreeFacts)> {
+    fn source_text(self, index: usize) -> Option<&'a str> {
         match self {
-            Self::Parsed(trees, facts) => Some((trees.get(index)?, facts.get(index)?)),
+            Self::Parsed(trees, _) => trees.get(index).map(|tree| tree.source().text()),
+            Self::Parsing(queue) => queue.source_text(index),
+        }
+    }
+
+    fn find_node(
+        self,
+        index: usize,
+        span: TextSpan,
+        cache: &mut HashMap<usize, SyntaxTree>,
+    ) -> Option<SyntaxNode> {
+        match self {
+            Self::Parsed(trees, _) => trees.get(index)?.root().find_node(span),
             Self::Parsing(queue) => {
-                let (tree, facts) = queue
-                    .get(index)?
-                    .as_ref()
-                    .expect("a file that failed to parse cannot be declared");
-                Some((tree, facts))
+                if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(index) {
+                    slot.insert(queue.reparse(index)?);
+                }
+                cache.get(&index)?.root().find_node(span)
             }
+        }
+    }
+
+    fn find_node_uncached(self, index: usize, span: TextSpan) -> Option<SyntaxNode> {
+        match self {
+            Self::Parsed(trees, _) => trees.get(index)?.root().find_node(span),
+            Self::Parsing(queue) => queue.reparse(index)?.root().find_node(span),
         }
     }
 }
@@ -106,6 +123,8 @@ pub(crate) struct Declared {
     pub(crate) symbols: Symbols,
     pub(crate) global: SymbolId,
     pub(crate) diagnostics: Vec<(usize, Diagnostic)>,
+    pub(crate) syntax_diagnostics: Vec<(usize, Diagnostic)>,
+    pub(crate) global_using_trees: Vec<usize>,
     pub(crate) declarations: HashMap<(usize, TextSpan), SymbolId>,
     pub(crate) anonymous: HashMap<Vec<String>, SymbolId>,
 }
@@ -116,6 +135,8 @@ impl From<Declarer<'_>> for Declared {
             global: declarer.global,
             symbols: declarer.symbols,
             diagnostics: declarer.diagnostics,
+            syntax_diagnostics: declarer.syntax_diagnostics,
+            global_using_trees: declarer.global_using_trees,
             declarations: declarer.declarations,
             anonymous: declarer.anonymous,
         }
@@ -124,27 +145,37 @@ impl From<Declarer<'_>> for Declared {
 
 pub(crate) struct Declarer<'a> {
     trees: TreeSource<'a>,
+    /// The currently active tree and facts when streaming via
+    /// [`TreeSource::Parsing`]; dropped immediately after its file is declared.
+    current: Option<(SyntaxTree, TreeFacts)>,
     pub(crate) symbols: Symbols,
     /// Reported problems, each tagged with the file it came from, since a
     /// diagnostic's span alone does not say which one that is.
     pub(crate) diagnostics: Vec<(usize, Diagnostic)>,
+    /// Syntax diagnostics gathered from each tree while it is in hand.
+    pub(crate) syntax_diagnostics: Vec<(usize, Diagnostic)>,
+    /// Tree indices that contain a `global using` directive.
+    pub(crate) global_using_trees: Vec<usize>,
     /// Which symbol each declaration node produced, so the semantic model can
     /// get from a piece of syntax back to what it declared.
     pub(crate) declarations: HashMap<(usize, TextSpan), SymbolId>,
     global: SymbolId,
     tree: usize,
-    /// Types that may still need the constructor nobody wrote, with the file
-    /// and the declaration that would carry its location.
+    /// Types that may still need the constructor nobody wrote, with the
+    /// location its declaration carries (no `SyntaxNode` retained).
     ///
     /// A partial type declares no constructor until its last part has been
     /// read, so the question cannot be answered where it is asked.
-    pending_constructors: Vec<(usize, SyntaxNode, SymbolId, TypeKind)>,
+    pending_constructors: Vec<(Location, SymbolId, TypeKind)>,
     /// Records whose synthesized members wait for every part to be read,
-    /// with the declaration that carries their location.
-    pending_records: Vec<(usize, SyntaxNode, SymbolId)>,
-    /// Every part of every type, for deciding which primary constructor
-    /// parameters are kept in fields once all of them have been read.
-    pending_captures: Vec<(usize, SyntaxNode, SymbolId)>,
+    /// stored as `(tree, span, owner)` so trees can be released immediately.
+    pending_records: Vec<(usize, TextSpan, SymbolId)>,
+    /// Every part of every type, stored as `(tree, span, owner)` so trees can
+    /// be released immediately; only types with a primary constructor are
+    /// revisited after all files are declared.
+    pending_captures: Vec<(usize, TextSpan, SymbolId)>,
+    /// Anonymous object shapes collected in file order while each tree is live.
+    anonymous_shapes: Vec<(Vec<String>, Location)>,
     /// Type parameters constrained `where T : unmanaged`, with the constraint
     /// as written: the keyword unless a type named `unmanaged` is declared,
     /// which only the end of the declarations can say.
@@ -164,32 +195,89 @@ impl<'a> Declarer<'a> {
         let global = symbols.add(SymbolKind::Namespace, "", None, Detail::Namespace);
         Self {
             trees,
+            current: None,
             symbols,
             diagnostics: Vec::new(),
+            syntax_diagnostics: Vec::new(),
+            global_using_trees: Vec::new(),
             declarations: HashMap::new(),
             global,
             tree: 0,
             pending_constructors: Vec::new(),
             pending_records: Vec::new(),
             pending_captures: Vec::new(),
+            anonymous_shapes: Vec::new(),
             pending_unmanaged: Vec::new(),
             partial_properties: HashMap::new(),
             anonymous: HashMap::new(),
         }
     }
 
+    fn current_tree_and_facts(&self) -> Option<(&SyntaxTree, &TreeFacts)> {
+        match self.trees {
+            TreeSource::Parsed(trees, facts) => {
+                Some((trees.get(self.tree)?, facts.get(self.tree)?))
+            }
+            TreeSource::Parsing(_) => self.current.as_ref().map(|(tree, facts)| (tree, facts)),
+        }
+    }
+
     pub(crate) fn declare_all(&mut self) {
         for index in 0..self.trees.len() {
             self.tree = index;
-            let Some(root) = self.trees.get(index).map(|(tree, _)| tree.root()) else {
-                continue;
+            if let TreeSource::Parsing(queue) = self.trees {
+                self.current = queue.take(index);
+            }
+            let (syntax_diags, is_global_using, shapes, root) = {
+                let Some((tree, facts)) = self.current_tree_and_facts() else {
+                    if let TreeSource::Parsing(queue) = self.trees {
+                        self.current = None;
+                        queue.mark_declared(index + 1);
+                    }
+                    continue;
+                };
+                let syntax_diags: Vec<(usize, Diagnostic)> = tree
+                    .diagnostics()
+                    .iter()
+                    .map(|diagnostic| (index, diagnostic.clone()))
+                    .collect();
+                let is_global_using = crate::compilation::has_global_using(tree);
+                let shapes: Vec<(Vec<String>, Location)> = facts
+                    .anonymous_objects
+                    .iter()
+                    .map(|node| {
+                        (
+                            anonymous_member_names(node),
+                            Location::new(index, node.span()),
+                        )
+                    })
+                    .collect();
+                (syntax_diags, is_global_using, shapes, tree.root())
             };
+            self.syntax_diagnostics.extend(syntax_diags);
+            if is_global_using {
+                self.global_using_trees.push(index);
+            }
+            for (names, location) in shapes {
+                if !self
+                    .anonymous_shapes
+                    .iter()
+                    .any(|(shape, _)| *shape == names)
+                {
+                    self.anonymous_shapes.push((names, location));
+                }
+            }
             self.declare_members(&root, self.global);
             if root
                 .children()
                 .any(|child| child.kind() == SyntaxKind::GlobalStatement)
             {
                 self.declare_top_level_main(&root);
+            }
+            drop(root);
+            if let TreeSource::Parsing(queue) = self.trees {
+                self.current = None;
+                queue.mark_declared(index + 1);
             }
         }
         // `where T : unmanaged` is a struct constraint and more (C# 7.3) —
@@ -212,36 +300,54 @@ impl<'a> Declarer<'a> {
                 detail.unmanaged = true;
             }
         }
+        // Lazily reparsed cache for the small subset of files containing
+        // records or primary constructors when streaming.
+        let mut reparse_cache: HashMap<usize, SyntaxTree> = HashMap::new();
         // A base record's members first: a derived record's positional
         // parameter may name a property the base already has.
         let pending = std::mem::take(&mut self.pending_records);
         let mut done = std::collections::HashSet::new();
         for index in 0..pending.len() {
-            self.declare_record_with_bases(&pending, index, &mut done);
+            self.declare_record_with_bases(&pending, index, &mut done, &mut reparse_cache);
         }
-        // Each type's parts, in the order the types were first met: one pass,
-        // not a pass over every part for each type — a large program has
-        // tens of thousands of both.
+        // Each type's parts, in the order the types were first met: only types
+        // that actually have a primary constructor need their parts revisited.
         let captures = std::mem::take(&mut self.pending_captures);
         let mut owners: Vec<SymbolId> = Vec::new();
-        let mut parts: std::collections::HashMap<SymbolId, Vec<(usize, SyntaxNode)>> =
+        let mut parts: std::collections::HashMap<SymbolId, Vec<(usize, TextSpan)>> =
             std::collections::HashMap::new();
-        for (tree, node, owner) in captures {
+        for (tree, span, owner) in captures {
+            let has_primary = self
+                .symbols
+                .get(owner)
+                .as_named_type()
+                .and_then(|detail| detail.primary_constructor)
+                .is_some();
+            if !has_primary {
+                continue;
+            }
             let list = parts.entry(owner).or_default();
             if list.is_empty() {
                 owners.push(owner);
             }
-            list.push((tree, node));
+            list.push((tree, span));
         }
         for owner in owners {
-            let list = parts.remove(&owner).unwrap_or_default();
-            self.capture_primary_parameters(&list, owner);
+            let spans = parts.remove(&owner).unwrap_or_default();
+            let nodes: Vec<(usize, SyntaxNode)> = spans
+                .into_iter()
+                .filter_map(|(tree, span)| {
+                    Some((tree, self.trees.find_node(tree, span, &mut reparse_cache)?))
+                })
+                .collect();
+            self.capture_primary_parameters(&nodes, owner);
         }
+        drop(reparse_cache);
         // Only now is it known that a type declares no constructor: the part
         // that declares one may be the last file read.
-        for (tree, node, owner, type_kind) in std::mem::take(&mut self.pending_constructors) {
-            self.tree = tree;
-            self.declare_implicit_constructor(&node, owner, type_kind);
+        for (location, owner, type_kind) in std::mem::take(&mut self.pending_constructors) {
+            self.tree = location.tree;
+            self.declare_implicit_constructor(location, owner, type_kind);
         }
         self.declare_anonymous_types();
     }
@@ -358,19 +464,7 @@ impl<'a> Declarer<'a> {
     /// names in the same order share it, which is why the shapes are found
     /// up front rather than as the bodies are bound.
     fn declare_anonymous_types(&mut self) {
-        let mut shapes: Vec<(Vec<String>, Location)> = Vec::new();
-        for index in 0..self.trees.len() {
-            let Some((_, facts)) = self.trees.get(index) else {
-                continue;
-            };
-            for node in &facts.anonymous_objects {
-                let names = anonymous_member_names(node);
-                if !shapes.iter().any(|(shape, _)| *shape == names) {
-                    let location = self.location(node);
-                    shapes.push((names, location));
-                }
-            }
-        }
+        let shapes = std::mem::take(&mut self.anonymous_shapes);
         for (ordinal, (names, location)) in shapes.into_iter().enumerate() {
             let ty = self.symbols.add(
                 SymbolKind::NamedType,
@@ -879,13 +973,13 @@ impl<'a> Declarer<'a> {
             // The part with the parameter list is the one whose location the
             // members take; any part will do where none has one.
             self.pending_records.retain(|(_, _, owner)| *owner != id);
-            self.pending_records.push((self.tree, node.clone(), id));
+            self.pending_records.push((self.tree, node.span(), id));
         }
         // What the primary constructor's parameters are captured for is
         // decided once every part of the type has been read.
-        self.pending_captures.push((self.tree, node.clone(), id));
+        self.pending_captures.push((self.tree, node.span(), id));
         self.pending_constructors
-            .push((self.tree, node.clone(), id, type_kind));
+            .push((self.location(node), id, type_kind));
     }
 
     /// The members the language gives a union (C# 15): `object? Value { get; }`
@@ -1334,21 +1428,24 @@ impl<'a> Declarer<'a> {
     /// is pending too.
     fn declare_record_with_bases(
         &mut self,
-        pending: &[(usize, SyntaxNode, SymbolId)],
+        pending: &[(usize, TextSpan, SymbolId)],
         index: usize,
         done: &mut std::collections::HashSet<SymbolId>,
+        reparse_cache: &mut HashMap<usize, SyntaxTree>,
     ) {
-        let (tree, node, owner) = &pending[index];
-        if !done.insert(*owner) {
+        let (tree, span, owner) = pending[index];
+        if !done.insert(owner) {
             return;
         }
-        if let Some(base) = self.record_base_by_name(*owner)
+        if let Some(base) = self.record_base_by_name(owner)
             && let Some(position) = pending.iter().position(|(_, _, id)| *id == base)
         {
-            self.declare_record_with_bases(pending, position, done);
+            self.declare_record_with_bases(pending, position, done, reparse_cache);
         }
-        self.tree = *tree;
-        self.declare_record_members(node, *owner);
+        self.tree = tree;
+        if let Some(node) = self.trees.find_node(tree, span, reparse_cache) {
+            self.declare_record_members(&node, owner);
+        }
     }
 
     /// Whether the source declared an instance method (or constructor) of
@@ -1430,9 +1527,10 @@ impl<'a> Declarer<'a> {
 
     /// The source text at a location.
     fn syntax_text(&self, location: Location) -> Option<String> {
-        let (tree, _) = self.trees.get(location.tree)?;
-        let node = tree.root().find_node(location.span)?;
-        Some(node.text().to_string())
+        let text = self.trees.source_text(location.tree)?;
+        let start = location.span.start() as usize;
+        let end = location.span.end() as usize;
+        text.get(start..end).map(str::to_owned)
     }
 
     fn declare_record_method(
@@ -1496,7 +1594,7 @@ impl<'a> Declarer<'a> {
     /// without knowing it was never written.
     fn declare_implicit_constructor(
         &mut self,
-        node: &SyntaxNode,
+        location: Location,
         owner: SymbolId,
         type_kind: TypeKind,
     ) {
@@ -1544,7 +1642,6 @@ impl<'a> Declarer<'a> {
                 ..Method::default()
             }),
         );
-        let location = self.location(node);
         // An abstract class can only be constructed by a derived one.
         let accessibility = if self
             .symbols
@@ -2467,10 +2564,15 @@ impl<'a> Declarer<'a> {
     /// any method, and the only thing unusual about it is that the only place
     /// it can be named from is inside its owner.
     fn declare_local_functions(&mut self, owner_node: &SyntaxNode, owner: SymbolId) {
-        let Some((_, facts)) = self.trees.get(self.tree) else {
-            return;
+        let found: Vec<SyntaxNode> = {
+            let Some((_, facts)) = self.current_tree_and_facts() else {
+                return;
+            };
+            within(&facts.local_functions, owner_node)
+                .cloned()
+                .collect()
         };
-        for node in within(&facts.local_functions, owner_node) {
+        for node in &found {
             // The nearest enclosing function owns it: a local function inside
             // a local function belongs to that one.
             let container = self
@@ -2869,7 +2971,13 @@ impl<'a> Declarer<'a> {
             this.declarations
                 .iter()
                 .find(|(_, declared)| **declared == symbol)
-                .and_then(|((tree, span), _)| this.trees.get(*tree)?.0.root().find_node(*span))
+                .and_then(|((tree, span), _)| {
+                    if *tree == this.tree {
+                        this.current_tree_and_facts()?.0.root().find_node(*span)
+                    } else {
+                        this.trees.find_node_uncached(*tree, *span)
+                    }
+                })
         };
         let Some((other, _)) = self
             .symbols
@@ -3075,27 +3183,29 @@ impl<'a> Declarer<'a> {
         // however many accessors name it. Before C# 14 `field` is an
         // ordinary name, and `@field` always is — and so it is in an
         // indexer's accessors, which have no field of their own.
-        let (tree, facts) = self.trees.get(self.tree).expect("the tree being declared");
-        let keyword = !is_indexer
-            && tree
-                .language_version()
-                .at_least(rustlyn_syntax::LanguageVersion::CSharp14);
-        let field_names = if keyword {
-            &facts.field_names[..]
-        } else {
-            &[][..]
+        let uses_field = {
+            let (tree, facts) = self
+                .current_tree_and_facts()
+                .expect("the tree being declared");
+            let keyword = !is_indexer
+                && tree
+                    .language_version()
+                    .at_least(rustlyn_syntax::LanguageVersion::CSharp14);
+            if keyword {
+                let names_field =
+                    |accessor: &SyntaxNode| within(&facts.field_names, accessor).next().is_some();
+                // `object P => field = 1;` is a getter too.
+                let arrow_names_field = node
+                    .child_of_kind(SyntaxKind::ArrowExpressionClause)
+                    .is_some_and(|arrow| names_field(&arrow));
+                arrow_names_field || accessors.iter().any(|(accessor, _)| names_field(accessor))
+            } else {
+                false
+            }
         };
-        let names_field = |accessor: &SyntaxNode| within(field_names, accessor).next().is_some();
-        // `object P => field = 1;` is a getter too.
-        let arrow_names_field = node
-            .child_of_kind(SyntaxKind::ArrowExpressionClause)
-            .is_some_and(|arrow| names_field(&arrow));
         // An indexer has no backing field: `field` in one is whatever the
         // name means around it.
-        if !is_indexer
-            && (arrow_names_field || accessors.iter().any(|(accessor, _)| names_field(accessor)))
-            && let Some(container) = self.symbols.get(property).container
-        {
+        if uses_field && let Some(container) = self.symbols.get(property).container {
             let field = self.symbols.add(
                 SymbolKind::Field,
                 format!("<{name}>k__BackingField"),
@@ -3823,7 +3933,7 @@ pub(crate) fn settle_records_over_references(
     floor: usize,
     declared: &std::collections::HashSet<SymbolId>,
     bases: &crate::fxhash::FxHashMap<SymbolId, Vec<crate::types::Type>>,
-    trees: &[SyntaxTree],
+    trees: &crate::trees::Trees,
 ) {
     let records: Vec<SymbolId> = symbols
         .iter()
@@ -3899,7 +4009,7 @@ fn referenced_record_base(
     symbols: &Symbols,
     record: SymbolId,
     floor: usize,
-    trees: &[SyntaxTree],
+    trees: &crate::trees::Trees,
 ) -> Option<SymbolId> {
     let first = symbols
         .get(record)

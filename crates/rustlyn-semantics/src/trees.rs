@@ -12,6 +12,7 @@
 //! declarations were made from: the same text under the same options gives
 //! the same spans.
 
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rustlyn_syntax::{ParseOptions, SyntaxTree, parse_with};
@@ -35,18 +36,48 @@ impl Trees {
     /// Trees parsed already.
     #[must_use]
     pub fn parsed(trees: Vec<SyntaxTree>) -> Self {
-        Self {
-            slots: trees
-                .into_iter()
-                .map(|tree| Slot {
-                    source: tree.source().clone(),
-                    // A tree remembers the symbols it was parsed under, which
-                    // is all its options are.
-                    options: Arc::new(ParseOptions::with_symbols(tree.defined().iter().cloned())),
+        let mut option_sets: HashMap<Vec<String>, Arc<ParseOptions>> = HashMap::new();
+        let slots = trees
+            .into_iter()
+            .map(|tree| {
+                let source = tree.source().clone();
+                let options = intern_options(&mut option_sets, tree.defined());
+                Slot {
+                    source,
+                    options,
                     tree: OnceLock::from(tree),
-                })
-                .collect(),
-        }
+                }
+            })
+            .collect();
+        Self { slots }
+    }
+
+    /// Releases parsed syntax trees while keeping each file's source text and
+    /// parse options so any tree can be re-parsed lazily on demand.
+    #[must_use]
+    pub fn unparsed_from(trees: Vec<SyntaxTree>) -> Self {
+        let mut option_sets: HashMap<&[String], Arc<ParseOptions>> = HashMap::new();
+        let slots = trees
+            .iter()
+            .map(|tree| {
+                let source = tree.source().clone();
+                let defined = tree.defined();
+                let options = option_sets
+                    .entry(defined)
+                    .or_insert_with(|| {
+                        Arc::new(ParseOptions::with_symbols(defined.iter().cloned()))
+                    })
+                    .clone();
+                Slot {
+                    source,
+                    options,
+                    tree: OnceLock::new(),
+                }
+            })
+            .collect();
+        drop(option_sets);
+        drop_trees_parallel(trees);
+        Self { slots }
     }
 
     /// The preprocessor symbols file `index` is parsed under.
@@ -105,7 +136,43 @@ impl Trees {
             .get(index)
             .is_some_and(|slot| slot.tree.get().is_some())
     }
+}
 
+/// Shares one `Arc<ParseOptions>` across all files compiled with the same
+/// preprocessor symbols instead of allocating a copy per file.
+fn intern_options(
+    sets: &mut HashMap<Vec<String>, Arc<ParseOptions>>,
+    defined: &[String],
+) -> Arc<ParseOptions> {
+    if let Some(existing) = sets.get(defined) {
+        return existing.clone();
+    }
+    let options = Arc::new(ParseOptions::with_symbols(defined.iter().cloned()));
+    sets.insert(defined.to_vec(), options.clone());
+    options
+}
+
+/// Drops a large batch of syntax trees across worker threads so tearing down
+/// millions of CST nodes does not stall compilation on a single core.
+fn drop_trees_parallel(mut trees: Vec<SyntaxTree>) {
+    let workers = crate::parallel::threads().min(trees.len());
+    if workers <= 1 {
+        return;
+    }
+    let chunk_size = trees.len().div_ceil(workers);
+    let mut chunks = Vec::with_capacity(workers);
+    while !trees.is_empty() {
+        let split = trees.len().saturating_sub(chunk_size);
+        chunks.push(trees.split_off(split));
+    }
+    std::thread::scope(|scope| {
+        for chunk in chunks {
+            let _ = scope.spawn(move || drop(chunk));
+        }
+    });
+}
+
+impl Trees {
     /// The same trees with file `index` given by `tree`: the others are
     /// shared, parsed or not as they were.
     #[must_use]
