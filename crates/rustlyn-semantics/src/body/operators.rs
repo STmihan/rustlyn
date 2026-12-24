@@ -1241,6 +1241,22 @@ impl BodyBinder<'_> {
         let (Some(left), Some(right)) = (left, right) else {
             return BoundExpression::error(span);
         };
+        // `1 + (flag ? 1 : "a")`: an operator gives its operands no type.
+        if operator != BinaryOperator::Coalesce
+            && (super::own_type::waits_for_a_type(&left)
+                || super::own_type::waits_for_a_type(&right))
+            && let Some((shown_left, shown_right)) =
+                self.described(&left).zip(self.described(&right))
+        {
+            self.report(
+                ErrorCode::ErrBadBinaryOps,
+                span,
+                &[operator_token_text(operator), &shown_left, &shown_right],
+            );
+            self.with_a_type(left);
+            self.with_a_type(right);
+            return BoundExpression::error(span);
+        }
         // `t == default` compares a tuple with the default of its type,
         // which the tuple comparison then takes apart like any other.
         let (left, right) = if operator == BinaryOperator::Coalesce {

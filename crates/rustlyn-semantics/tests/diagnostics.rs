@@ -3433,3 +3433,87 @@ class P {
     let codes: Vec<&str> = found.iter().filter_map(|line| line.get(..6)).collect();
     assert_eq!(codes, ["CS1503", "CS1501", "CS1503"], "{found:#?}");
 }
+
+/// The codes of what is wrong with a file, in order, as `line:code`.
+fn codes_by_line(source: &str) -> Vec<String> {
+    let compilation = Compilation::create(vec![parse(SourceText::new("Program.cs", source))]);
+    let mut found: Vec<(usize, String)> = compilation
+        .semantic_diagnostics()
+        .iter()
+        .filter(|entry| entry.diagnostic.is_error())
+        .map(|entry| {
+            let start = entry.diagnostic.span().start() as usize;
+            let line = source[..start].matches('\n').count() + 1;
+            (line, entry.diagnostic.code().to_string())
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .map(|(line, code)| format!("{line}:{code}"))
+        .collect()
+}
+
+#[test]
+fn a_conditional_whose_branches_agree_on_no_type_is_cs0173() {
+    let found = codes_by_line(
+        "class P { static (int, string) Q() => (1, \"\"); static void F(int i) { } static void M(bool b) {
+    var a = b ? 1 : \"a\"; var c = b ? null : 1; var d = b ? null : null;
+    var (e, f) = b ? Q() : (2L, null);
+    (b ? 1 : \"a\").ToString();
+    int g = b ? \"a\" : 1;
+    int h = b ? null : 1;
+    F(b ? 1 : \"a\");
+    var i = b switch { true => 1, false => \"a\" };
+    int? j = b ? null : 1; object k = b ? 1 : \"a\"; long l = b ? 1 : 2L; var (m, n) = b ? Q() : (2, null);
+} }",
+    );
+    assert_eq!(
+        found,
+        [
+            "2:CS0173", "2:CS0173", "2:CS0173", "3:CS0173", "3:CS8130", "3:CS8130", "3:CS8131",
+            "4:CS0173", "5:CS0029", "6:CS0037", "7:CS1503", "8:CS8506",
+        ]
+    );
+}
+
+#[test]
+fn what_a_lambda_returns_and_does_not_convert_is_an_error_of_the_lambda() {
+    let found = codes_by_line(
+        "using System;
+class P { static void M(int x) {
+    Func<int> a = () => \"a\";
+    Func<int> b = delegate { return \"a\"; };
+    Func<int, byte> c = y => y;
+    Func<Func<int>> d = () => () => \"a\";
+    Func<int> e = () => { return; };
+    Action f = () => { return 1; };
+    Action g = () => 1;
+    Func<(int, string)> h = () => (1, 2);
+    int L() { return \"a\"; }
+    Func<int?> i = () => null; Func<long> j = () => 1; Action k = () => M(1); Action l = () => throw null; Func<Func<int>> m = () => () => 1;
+} }",
+    );
+    assert_eq!(
+        found,
+        [
+            "3:CS0029",
+            "3:CS1662",
+            "4:CS0029",
+            "4:CS1662",
+            "5:CS0266",
+            "5:CS1662",
+            "6:CS0029",
+            "6:CS1662",
+            "6:CS1662",
+            "7:CS0126",
+            "8:CS8030",
+            "9:CS0201",
+            "10:CS0029",
+            "10:CS1662",
+            "11:CS0029",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+}

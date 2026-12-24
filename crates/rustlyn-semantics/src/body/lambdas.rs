@@ -734,6 +734,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type,
+            task_type: None,
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -2804,6 +2805,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type: return_type.clone(),
+            task_type: task_type.clone(),
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -3064,6 +3066,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type: Type::Error,
+            task_type: None,
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,

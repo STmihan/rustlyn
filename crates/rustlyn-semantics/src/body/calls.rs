@@ -1154,6 +1154,11 @@ impl BodyBinder<'_> {
                     &explicit,
                     false,
                     name_node.span(),
+                ) || self.report_waiting_argument(
+                    &candidates,
+                    &arguments,
+                    &receiver_type,
+                    &explicit,
                 ) {
                     return BoundExpression::error(span);
                 }
@@ -1639,6 +1644,21 @@ impl BodyBinder<'_> {
                     .substitute(&substitution)
             })
             .collect();
+        // An argument with no type of its own whose branches do not all
+        // reach the parameter is the wrong argument (CS1503).
+        let hidden = usize::from(detail.is_extension && matches!(receiver, Type::Void));
+        let mut arguments = arguments;
+        for (index, wanted) in parameters.iter().enumerate().take(arguments.len()) {
+            if !self.reaches_by_branches(&arguments[index], wanted)
+                && let Some(shown) = self.described(&arguments[index])
+            {
+                let at = arguments[index].span;
+                let position = (index + 1 - hidden.min(index)).to_string();
+                let wanted = self.display(wanted);
+                self.report(ErrorCode::ErrBadArgType, at, &[&position, &shown, &wanted]);
+                arguments[index] = BoundExpression::error(at);
+            }
+        }
         // What a parameter left out defaults to, caller information
         // included, is read off the declaration the receiver's static type
         // sees: an override's, where it has one nearer than the method

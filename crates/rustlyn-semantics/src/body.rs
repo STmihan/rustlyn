@@ -47,6 +47,7 @@ mod names;
 mod natural;
 mod operators;
 mod overloads;
+mod own_type;
 mod patterns;
 mod pointers;
 mod queries;
@@ -221,6 +222,9 @@ struct LambdaFrame {
     /// What a `return` inside the lambda has to produce, which is the
     /// delegate's return type and not the enclosing method's.
     return_type: Type,
+    /// The task an `async` lambda makes around that, which is what its
+    /// delegate returns.
+    task_type: Option<Type>,
     captured: Vec<LocalId>,
     captured_parameters: Vec<SymbolId>,
     captures_this: bool,

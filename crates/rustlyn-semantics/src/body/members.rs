@@ -697,6 +697,18 @@ impl<'a> BodyBinder<'a> {
         let expected = self.expected_return();
         let span = node.span();
         if matches!(expected, Type::Void) {
+            // `Action a = () => 1;` computes something and drops it.
+            if self.probing == 0
+                && !value.ty.is_error()
+                && !matches!(value.kind, BoundExpressionKind::Throw(_))
+                && !super::statements::is_statement_expression(node, &value)
+            {
+                self.report(
+                    rustlyn_diagnostics::ErrorCode::ErrIllegalStatement,
+                    span,
+                    &[],
+                );
+            }
             // `() => () => 1` bound as an `Action` to see what it gives back:
             // the inner lambda is a value of the type it has on its own.
             let value = match value.kind {
@@ -710,8 +722,7 @@ impl<'a> BodyBinder<'a> {
             };
             BoundStatement::new(BoundStatementKind::Expression(value), span)
         } else {
-            self.check_return(node, &value);
-            let value = self.convert(value, &expected);
+            let value = self.returned(node, value, &expected);
             BoundStatement::new(BoundStatementKind::Return(Some(value)), span)
         }
     }

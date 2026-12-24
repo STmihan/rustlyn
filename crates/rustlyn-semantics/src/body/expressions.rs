@@ -56,6 +56,14 @@ impl BodyBinder<'_> {
                     return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
                 }
                 let other = self.bind_expression(other_node);
+                if typeless(&other)
+                    && !typeless(&typed)
+                    && !ty.is_error()
+                    && !self.settles_beside(&other, &ty)
+                {
+                    self.unwind_speculation(floor);
+                    return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+                }
                 let other = if ty.is_error() || matches!(ty, Type::Null) || typeless(&typed) {
                     other
                 } else {
@@ -79,9 +87,12 @@ impl BodyBinder<'_> {
         }
         let condition = self.bind_condition(condition_node.as_ref());
         if let Some(target) = target {
+            // Each branch has to reach what the whole is given to.
             let consequence = self.bind_expression(&first);
+            self.check_assignable(&first, &consequence, target);
             let consequence = self.convert(consequence, target);
             let alternative = self.bind_expression(&second);
+            self.check_assignable(&second, &alternative, target);
             let alternative = self.convert(alternative, target);
             return at(
                 BoundExpressionKind::Conditional {
@@ -135,6 +146,36 @@ impl BodyBinder<'_> {
         // all. A struct `null` reaches through an operator of its own is
         // the branch: `n > 8 ? new ArraySegment<byte>(…) : null` is an
         // `ArraySegment<byte>`, the null made by its operator from `byte[]`.
+        // Two branches that neither have a type nor give each other one, a
+        // `null` beside an `int`: the type is what the whole is given to.
+        let beside = |this: &mut Self, one: &BoundExpression, other: &BoundExpression| {
+            typeless(one)
+                && !typeless(other)
+                && !other.ty.is_error()
+                && !matches!(other.ty, Type::Null)
+                && !this.may_become(one, &other.ty)
+        };
+        let null_beside_a_value = |one: &BoundExpression, other: &BoundExpression| {
+            matches!(one.ty, Type::Null)
+                && !typeless(other)
+                && !matches!(other.ty, Type::Null | Type::Error | Type::Dynamic)
+                && !self.binder.held_by_reference(&other.ty)
+                && self.binder.nullable_underlying(&other.ty).is_none()
+                && self.binder.null_operator(&other.ty).is_none()
+                && !matches!(other.ty, Type::Pointer(_) | Type::FunctionPointer(_))
+        };
+        let undecided = null_beside_a_value(&consequence, &alternative)
+            || null_beside_a_value(&alternative, &consequence)
+            || (matches!(consequence.ty, Type::Null) && matches!(alternative.ty, Type::Null))
+            || (is_default(&consequence) && is_default(&alternative));
+        if undecided
+            || beside(self, &consequence, &alternative)
+            || beside(self, &alternative, &consequence)
+        {
+            self.branch_types
+                .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
+            return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+        }
         let ty = match (&consequence.ty, &alternative.ty) {
             // `dynamic` and any other type are `dynamic`, whichever comes
             // first: `flag ? text : dyn` converts both ways, and the
@@ -202,6 +243,12 @@ impl BodyBinder<'_> {
                 return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
             }
         };
+        // `(1, null)` has no type either, and two of them no more.
+        if holds_a_null(&ty) {
+            self.branch_types
+                .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
+            return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+        }
         // A method group has no type of its own and no syntax that says so:
         // `flag ? null : holder.Close` reads like two values. Where the
         // branches cannot decide between them, they are left as they are for
@@ -587,6 +634,12 @@ impl BodyBinder<'_> {
     /// Binds an expression, recording its type against its span on the way out.
     pub fn bind_expression(&mut self, node: &SyntaxNode) -> BoundExpression {
         let bound = self.bind_expression_core(node);
+        let bound = if super::own_type::waits_for_a_type(&bound) && self.read_by_its_own_type(node)
+        {
+            self.with_a_type(bound)
+        } else {
+            bound
+        };
         self.body.types.insert(node.span(), bound.ty.clone());
         self.note_symbol(node, &bound);
         self.recover_lambdas_in(node);
@@ -2230,4 +2283,12 @@ fn lone_surrogate(text: &str) -> Option<u16> {
         .or_else(|| inner.strip_prefix("\\x"))?;
     let unit = u16::from_str_radix(digits, 16).ok()?;
     (0xD800..=0xDFFF).contains(&unit).then_some(unit)
+}
+
+/// Whether a type is a tuple with a `null` for an element, which is no type
+/// a value can have.
+fn holds_a_null(ty: &Type) -> bool {
+    matches!(ty, Type::Tuple(elements) if elements
+        .iter()
+        .any(|element| matches!(element.ty, Type::Null) || holds_a_null(&element.ty)))
 }

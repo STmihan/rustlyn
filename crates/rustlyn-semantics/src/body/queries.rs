@@ -989,6 +989,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type: returns.clone().unwrap_or(Type::Error),
+            task_type: None,
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -1050,6 +1051,12 @@ impl BodyBinder<'_> {
         self.synthetic_span = outer_synthetic;
         self.pop_scope();
         let (value, frame) = (value?, frame?);
+        // A `where` has to be a `bool`.
+        if let Some(returns) = &returns
+            && let Some(node) = self.syntax_at(value.span)
+        {
+            self.check_assignable(&node, &value, returns);
+        }
         let return_type = returns.unwrap_or_else(|| value.ty.clone());
         let value = self.convert(value, &return_type);
         if return_type.is_error() {

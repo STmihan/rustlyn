@@ -117,6 +117,17 @@ impl BodyBinder<'_> {
         mut effects: Vec<BoundExpression>,
         span: TextSpan,
     ) -> Option<BoundExpression> {
+        if super::own_type::waits_for_a_type(&value) {
+            let at = value.span;
+            let before = self.body.diagnostics.len();
+            self.with_a_type(value);
+            if self.body.diagnostics.len() > before {
+                self.report(ErrorCode::ErrDeconstructRequiresExpression, at, &[]);
+                self.report_untyped_targets(targets.as_deref().unwrap_or_default());
+            }
+            self.declare_left_behind(target);
+            return None;
+        }
         let taken_apart =
             targets.and_then(|mut targets| self.take_apart(target, &mut targets, value, span));
         let Some(taken_apart) = taken_apart else {
@@ -670,25 +681,36 @@ impl BodyBinder<'_> {
                 value.span,
                 &[&shown, &targets.len().to_string()],
             );
-            for target in targets {
-                if let Target::Declare {
+            self.report_untyped_targets(targets);
+        }
+        None
+    }
+
+    /// CS8130 on each `var` whose type was to come from a value that cannot
+    /// be taken apart.
+    fn report_untyped_targets(&mut self, targets: &[Target]) {
+        for target in targets {
+            match target {
+                Target::Declare {
                     designation,
                     written: None,
                     ..
-                } = target
-                    && let Some(token) = designation
+                } => {
+                    if let Some(token) = designation
                         .child_tokens()
                         .find(|token| token.kind() == SyntaxKind::IdentifierToken)
-                {
-                    self.report(
-                        ErrorCode::ErrTypeInferenceFailedForImplicitlyTypedDeconstructionVariable,
-                        token.span(),
-                        &[token.value_text()],
-                    );
+                    {
+                        self.report(
+                            ErrorCode::ErrTypeInferenceFailedForImplicitlyTypedDeconstructionVariable,
+                            token.span(),
+                            &[token.value_text()],
+                        );
+                    }
                 }
+                Target::Nested { targets, .. } => self.report_untyped_targets(targets),
+                _ => {}
             }
         }
-        None
     }
 
     /// `receiver.Deconstruct(out a, out b)`, or the extension's call with the
