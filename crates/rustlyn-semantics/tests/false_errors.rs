@@ -904,3 +904,20 @@ fn a_name_with_type_arguments_is_no_event_or_field() {
          }",
     );
 }
+
+// MARK: - a function named `async`
+
+#[test]
+fn a_local_function_may_be_named_async() {
+    // The core library here has no `Task`, which is not what this is about.
+    let found = errors(
+        "using System.Threading.Tasks;
+         class C {
+             async Task M() {
+                 async Task async() { await Task.Yield(); }
+                 await async();
+             }
+         }",
+    );
+    assert!(!found.contains(&"CS1004".to_string()), "{found:?}");
+}
