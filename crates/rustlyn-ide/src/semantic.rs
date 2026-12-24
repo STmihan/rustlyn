@@ -106,6 +106,10 @@ pub struct Semantic {
     /// Each reference with the length and modification time it was read
     /// at: what says, next time, whether the same assemblies are there.
     reference_stamps: Vec<(PathBuf, Stamp)>,
+    /// Each disk source file with the length and modification time it was
+    /// compiled from, so a reloaded snapshot can validate unchanged files by
+    /// metadata without re-reading tens of thousands of files.
+    source_stamps: HashMap<PathBuf, Stamp>,
     /// Bodies bound so far, by tree and the span of the member that owns
     /// them. An editor asks about the method it is in over and over, and a
     /// long method takes longer to bind than everything else a question
@@ -494,6 +498,7 @@ impl Semantic {
                 .iter()
                 .map(|(path, _)| (path.clone(), Stamp::of(path)))
                 .collect(),
+            source_stamps: HashMap::new(),
             bodies: Mutex::new(HashMap::new()),
             completion_index: std::sync::OnceLock::new(),
             implicit: Mutex::new(HashMap::new()),
@@ -531,6 +536,73 @@ impl Semantic {
         &self.compilation
     }
 
+    /// Records the disk stamps the source files of this compilation were
+    /// read at, so a later compile or reloaded snapshot can skip re-reading
+    /// unchanged files.
+    pub(crate) fn set_source_stamps(&mut self, stamps: HashMap<PathBuf, (u64, u128)>) {
+        self.source_stamps = stamps
+            .into_iter()
+            .filter(|(_, (_, modified))| *modified != 0)
+            .map(|(path, (length, modified))| (path, Stamp { length, modified }))
+            .collect();
+    }
+
+    /// The disk stamp `path` was compiled from, if recorded.
+    pub(crate) fn source_stamp(&self, path: &Path) -> Option<(u64, u128)> {
+        self.source_stamps
+            .get(path)
+            .filter(|stamp| stamp.modified != 0)
+            .map(|stamp| (stamp.length, stamp.modified))
+    }
+
+    /// Whether every reference assembly still has the length and modification
+    /// time it was compiled from.
+    fn references_unchanged(&self, project: &Project) -> bool {
+        if self.reference_stamps.len() != project.references.len() {
+            return false;
+        }
+        crate::project::parallel_io(self.reference_stamps.len(), |index| {
+            let (path, stamp) = &self.reference_stamps[index];
+            Stamp::of(path) == *stamp
+        })
+        .into_iter()
+        .all(|ok| ok)
+    }
+
+    /// Fast unchanged check using file metadata stamps already gathered from
+    /// disk (and in-memory text for open editor buffers), avoiding reading
+    /// tens of thousands of unchanged files after `load_compilation`.
+    pub(crate) fn unchanged_by_stamps(
+        &self,
+        project: &Project,
+        files: &[PathBuf],
+        stamps: &[Option<(u64, u128)>],
+        open: &HashMap<PathBuf, String>,
+        generated_by: &[String],
+    ) -> bool {
+        if *project != self.project
+            || self.generated_by.as_slice() != generated_by
+            || files.len() + self.generated.len() != self.trees.len()
+            || files.len() != stamps.len()
+        {
+            return false;
+        }
+        let same_files = files.iter().zip(stamps).all(|(path, stamp)| {
+            if let Some(text) = open.get(path) {
+                return self.text(path) == Some(text.as_str());
+            }
+            let Some(&(length, modified)) = stamp.as_ref() else {
+                return false;
+            };
+            modified != 0
+                && self
+                    .source_stamps
+                    .get(path)
+                    .is_some_and(|saved| saved.length == length && saved.modified == modified)
+        });
+        same_files && self.references_unchanged(project)
+    }
+
     /// Whether compiling `sources` for `project` would give this compilation
     /// again: the same project, the same files with the same text, and the
     /// same assemblies as they were read.
@@ -552,12 +624,7 @@ impl Semantic {
                 .and_then(|&tree| self.compilation.trees().source(tree))
                 .is_some_and(|source| source.text() == text)
         });
-        same_files
-            && self.reference_stamps.len() == project.references.len()
-            && self
-                .reference_stamps
-                .iter()
-                .all(|(path, stamp)| Stamp::of(path) == *stamp)
+        same_files && self.references_unchanged(project)
     }
 
     // MARK: - on disk
@@ -573,6 +640,14 @@ impl Semantic {
         out.u64(self.references as u64);
         out.u32(self.reference_stamps.len() as u32);
         for (path, stamp) in &self.reference_stamps {
+            out.str(&path.to_string_lossy());
+            out.u64(stamp.length);
+            out.u128(stamp.modified);
+        }
+        let mut source_stamps: Vec<_> = self.source_stamps.iter().collect();
+        source_stamps.sort_by(|a, b| a.0.cmp(b.0));
+        out.u32(source_stamps.len() as u32);
+        for (path, stamp) in source_stamps {
             out.str(&path.to_string_lossy());
             out.u64(stamp.length);
             out.u128(stamp.modified);
@@ -609,6 +684,15 @@ impl Semantic {
             let modified = input.u128()?;
             Some((path, Stamp { length, modified }))
         })?;
+        let source_stamps: HashMap<PathBuf, Stamp> = input
+            .seq(|input| {
+                let path = PathBuf::from(input.string()?);
+                let length = input.u64()?;
+                let modified = input.u128()?;
+                Some((path, Stamp { length, modified }))
+            })?
+            .into_iter()
+            .collect();
         let listed = input.seq(|input| {
             let tree = usize::try_from(input.u64()?).ok()?;
             Some((tree, PathBuf::from(input.string()?)))
@@ -646,6 +730,7 @@ impl Semantic {
             assemblies,
             references,
             reference_stamps,
+            source_stamps,
             bodies: Mutex::new(HashMap::new()),
             completion_index: std::sync::OnceLock::new(),
             implicit: Mutex::new(HashMap::new()),
@@ -2651,7 +2736,7 @@ struct Through<'a> {
 }
 
 /// What a snapshot starts with.
-const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-1";
+const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-2";
 
 /// A file's length and modification time: enough to say it is the file it
 /// was, without reading it.

@@ -391,7 +391,10 @@ impl Session {
     }
 
     fn refresh_generated_folders(&self) -> Arc<Vec<PathBuf>> {
-        let mut folders = crate::project::generated_folders(&self.root);
+        self.install_generated_folders(crate::project::generated_folders(&self.root))
+    }
+
+    fn install_generated_folders(&self, mut folders: Vec<PathBuf>) -> Arc<Vec<PathBuf>> {
         folders.push(crate::generators::output_folder(&self.root));
         if let Some(hot) = self.hot_generated.read().ok().and_then(|held| held.clone()) {
             folders.push(hot);
@@ -813,13 +816,17 @@ impl Session {
         let started = std::time::Instant::now();
         let discovering = rustlyn_semantics::timing::phase("discover project");
         // Unity may have compiled since: its generators may write elsewhere.
-        self.refresh_generated_folders();
-        let mut project = Project::discover(&self.root, &self.options.preprocessor_symbols);
+        let (mut project, unity_folders) = Project::discover_in(
+            &self.root,
+            &self.options.preprocessor_symbols,
+            self.cache.directory(),
+        );
+        self.install_generated_folders(unity_folders.clone());
         // Hot reload compiles what its generators write, which the build
         // the editor runs was made with.
         let mut unity_generated = Vec::new();
         if let Some(hot) = self.hot_generated.read().ok().and_then(|held| held.clone()) {
-            unity_generated = crate::project::generated_folders(&self.root);
+            unity_generated = unity_folders.clone();
             project.files.retain(|path| {
                 !unity_generated
                     .iter()
@@ -859,59 +866,104 @@ impl Session {
             .filter(|(path, _)| !from_disk.contains(path))
             .map(|(path, file)| (path.clone(), file.document.text().to_owned()))
             .collect();
-        let kept = self
-            .read
+        let previous = self.semantic();
+        let generators = self
+            .generators
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        let read: Vec<Option<(PathBuf, String, Option<ReadSource>)>> =
-            crate::semantic::parallel(files.len(), |index| {
+        let generators_fingerprint = if generators.is_empty() {
+            Vec::new()
+        } else {
+            generators.fingerprint()
+        };
+
+        let mut fresh_reads: Vec<(PathBuf, ReadSource)> = Vec::new();
+        let mut source_stamps: HashMap<PathBuf, (u64, u128)> = HashMap::with_capacity(files.len());
+        let sources: Vec<(PathBuf, String)>;
+        {
+            let kept = self.read.read().unwrap_or_else(|error| error.into_inner());
+            let has_cached = previous.is_some() || !kept.is_empty();
+            let stamps: Vec<Option<(u64, u128)>> = if has_cached {
+                batch_stamps(&files)
+            } else {
+                Vec::new()
+            };
+            if let Some(previous) = &previous
+                && previous.unchanged_by_stamps(
+                    &project,
+                    &files,
+                    &stamps,
+                    &open,
+                    &generators_fingerprint,
+                )
+            {
+                drop(kept);
+                drop(reading);
+                return Compiled {
+                    kind: project.kind,
+                    projects: project.projects,
+                    files: files.len(),
+                    references: previous.reference_count(),
+                    milliseconds: started.elapsed().as_millis() as u64,
+                    unchanged: true,
+                };
+            }
+
+            let read = crate::project::parallel_io(files.len(), |index| {
                 let path = &files[index];
                 if let Some(text) = open.get(path) {
-                    return Some((path.clone(), text.clone(), None));
+                    return Some((path.clone(), text.clone(), None, None));
                 }
-                let metadata = std::fs::metadata(path).ok()?;
-                let stamp = (
-                    metadata.len(),
-                    metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .map_or(0, |since| since.as_nanos()),
-                );
-                if let Some((kept_stamp, text)) = kept.get(path)
-                    && *kept_stamp == stamp
+                if let Some(&Some(stamp)) = stamps.get(index)
+                    && stamp.1 != 0
                 {
-                    return Some((path.clone(), text.to_string(), None));
+                    if let Some((kept_stamp, text)) = kept.get(path)
+                        && *kept_stamp == stamp
+                    {
+                        return Some((path.clone(), text.to_string(), Some(stamp), None));
+                    }
+                    if let Some(prev) = &previous
+                        && prev.source_stamp(path) == Some(stamp)
+                        && let Some(text) = prev.text(path)
+                    {
+                        return Some((path.clone(), text.to_owned(), Some(stamp), None));
+                    }
                 }
-                let bytes = std::fs::read(path).ok()?;
-                let text = Document::from_bytes(path, &bytes, Fingerprint::of_bytes(&bytes), 0)
-                    .text()
-                    .to_owned();
+                let (stamp, text) = read_source_with_stamp(path)?;
                 let fresh = Arc::<str>::from(text.as_str());
-                Some((path.clone(), text, Some((stamp, fresh))))
+                Some((path.clone(), text, Some(stamp), Some((stamp, fresh))))
             });
-        {
-            let mut held = self.read.write().unwrap_or_else(|error| error.into_inner());
-            for entry in read.iter().flatten() {
-                if let (path, _, Some(fresh)) = entry {
-                    held.insert(path.clone(), fresh.clone());
+            drop(kept);
+
+            let mut list = Vec::with_capacity(read.len());
+            for entry in read.into_iter().flatten() {
+                let (path, text, stamp, fresh) = entry;
+                if let Some(stamp) = stamp
+                    && stamp.1 != 0
+                {
+                    source_stamps.insert(path.clone(), stamp);
                 }
+                if let Some(fresh) = fresh {
+                    fresh_reads.push((path.clone(), fresh));
+                }
+                list.push((path, text));
+            }
+            sources = list;
+        }
+        if !fresh_reads.is_empty() {
+            let mut held = self.read.write().unwrap_or_else(|error| error.into_inner());
+            for (path, fresh) in fresh_reads {
+                held.insert(path, fresh);
             }
         }
-        let sources: Vec<(PathBuf, String)> = read
-            .into_iter()
-            .flatten()
-            .map(|(path, text, _)| (path, text))
-            .collect();
 
         drop(reading);
-        let generation = self.generation(&project, &sources);
-        let previous = self.semantic();
+        let generation = self.generation(&project, &sources, &unity_folders, generators);
         let comparing = rustlyn_semantics::timing::phase("compare");
         let same = previous.as_ref().is_some_and(|previous| {
             previous.unchanged(&project, &sources)
-                && previous.generated_by() == generation.generators.fingerprint().as_slice()
+                && previous.generated_by() == generators_fingerprint.as_slice()
         });
         drop(comparing);
         if let Some(previous) = &previous
@@ -935,13 +987,14 @@ impl Session {
             milliseconds: 0,
             unchanged: false,
         };
-        let semantic = Semantic::build_with(
+        let mut semantic = Semantic::build_with(
             project,
             sources,
             &references,
             previous.as_deref(),
             &generation,
         );
+        semantic.set_source_stamps(source_stamps);
         let references = semantic.reference_count();
         *self
             .semantic
@@ -963,17 +1016,13 @@ impl Session {
         &self,
         project: &Project,
         sources: &[(PathBuf, String)],
+        folders: &[PathBuf],
+        generators: crate::generators::Generators,
     ) -> crate::generators::Generation {
-        let generators = self
-            .generators
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone();
-        let folders = crate::project::generated_folders(&self.root);
         let written: Vec<&Path> = sources
             .iter()
             .map(|(path, _)| path.as_path())
-            .filter(|path| crate::project::is_generated(&folders, path))
+            .filter(|path| crate::project::is_generated(folders, path))
             .collect();
         let skip = project.owners_of(&written).into_iter().collect();
         crate::generators::Generation {
@@ -1208,28 +1257,40 @@ impl Session {
     }
 
     fn read_references(&self, paths: &[PathBuf]) -> Vec<(PathBuf, Arc<[u8]>)> {
-        let mut kept = self
+        let kept = self
             .assemblies
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut found = Vec::with_capacity(paths.len());
-        for path in paths {
-            let Ok(metadata) = std::fs::metadata(path) else {
-                continue;
-            };
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let loaded = crate::project::parallel_io(paths.len(), |index| {
+            let path = &paths[index];
+            let metadata = std::fs::metadata(path).ok()?;
             let stamp = (metadata.len(), metadata.modified().ok());
             if let Some((length, modified, bytes)) = kept.get(path)
                 && (*length, *modified) == stamp
             {
-                found.push((path.clone(), bytes.clone()));
-                continue;
+                return Some((path.clone(), bytes.clone(), None));
             }
-            let Ok(bytes) = std::fs::read(path) else {
-                continue;
-            };
-            let bytes: Arc<[u8]> = Arc::from(bytes);
-            kept.insert(path.clone(), (stamp.0, stamp.1, bytes.clone()));
-            found.push((path.clone(), bytes));
+            let bytes: Arc<[u8]> = Arc::from(std::fs::read(path).ok()?);
+            Some((path.clone(), bytes.clone(), Some((stamp.0, stamp.1, bytes))))
+        });
+        let mut found = Vec::with_capacity(paths.len());
+        let mut fresh = Vec::new();
+        for item in loaded.into_iter().flatten() {
+            let (path, bytes, cached) = item;
+            if let Some(cached) = cached {
+                fresh.push((path.clone(), cached));
+            }
+            found.push((path, bytes));
+        }
+        if !fresh.is_empty() {
+            let mut held = self
+                .assemblies
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for (path, entry) in fresh {
+                held.insert(path, entry);
+            }
         }
         found
     }
@@ -1898,6 +1959,91 @@ mod configured;
 
 pub use configured::{FilteredItem, filter_names};
 
+/// Reads a source file's metadata and text through a single file handle,
+/// avoiding a separate `stat` syscall and skipping `Document`'s unused
+/// hashing, line-ending, indentation, and UTF-16 table passes.
+fn read_source_with_stamp(path: &Path) -> Option<((u64, u128), String)> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let stamp = crate::project::stamp_from_metadata(&metadata);
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
+    std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
+    Some((stamp, crate::document::decode_source(&bytes)))
+}
+
+/// Collects `(len, modified_ns)` stamps for `paths` in parallel by reading
+/// each shared parent directory once (on Windows NTFS, `DirEntry::metadata()`
+/// comes from `WIN32_FIND_DATAW` with no per-file `stat` syscall), falling
+/// back to `std::fs::metadata` for symlinks, single-file directories, or
+/// case-mismatched paths.
+fn batch_stamps(paths: &[PathBuf]) -> Vec<Option<(u64, u128)>> {
+    let mut by_dir: HashMap<&Path, Vec<usize>> = HashMap::new();
+    let mut unparented: Vec<usize> = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        match path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            Some(parent) => by_dir.entry(parent).or_default().push(index),
+            None => unparented.push(index),
+        }
+    }
+    let groups: Vec<(&Path, Vec<usize>)> = by_dir.into_iter().collect();
+    let dir_results = crate::project::parallel_io(groups.len(), |group_index| {
+        let (dir, indices) = &groups[group_index];
+        if indices.len() == 1 {
+            let idx = indices[0];
+            let stamp = std::fs::metadata(&paths[idx])
+                .ok()
+                .as_ref()
+                .map(crate::project::stamp_from_metadata);
+            return vec![(idx, stamp)];
+        }
+        let mut entries_map: HashMap<std::ffi::OsString, (u64, u128)> = HashMap::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && let Ok(meta) = entry.metadata()
+                {
+                    entries_map.insert(
+                        entry.file_name(),
+                        crate::project::stamp_from_metadata(&meta),
+                    );
+                }
+            }
+        }
+        indices
+            .iter()
+            .map(|&idx| {
+                let path = &paths[idx];
+                let stamp = path
+                    .file_name()
+                    .and_then(|name| entries_map.get(name).copied())
+                    .or_else(|| {
+                        std::fs::metadata(path)
+                            .ok()
+                            .as_ref()
+                            .map(crate::project::stamp_from_metadata)
+                    });
+                (idx, stamp)
+            })
+            .collect()
+    });
+    let mut out = vec![None; paths.len()];
+    for group in dir_results {
+        for (idx, stamp) in group {
+            out[idx] = stamp;
+        }
+    }
+    for idx in unparented {
+        out[idx] = std::fs::metadata(&paths[idx])
+            .ok()
+            .as_ref()
+            .map(crate::project::stamp_from_metadata);
+    }
+    out
+}
+
 /// The assemblies beside one: what it was most likely built against. An
 /// engine's or a framework's folder holds everything its assemblies refer
 /// to, and a plugin's usually holds its dependencies.
@@ -2537,6 +2683,33 @@ mod tests {
         assert!(
             second.load_compilation().is_none(),
             "a compilation in hand is not replaced"
+        );
+    }
+
+    #[test]
+    fn an_unsaved_open_buffer_is_not_mistaken_for_a_matching_disk_stamp() {
+        let dir = TempDir::new("unsaved-stamp");
+        let path = dir.write("A.cs", "class A { public int Disk; }\n");
+        let session = Session::new(&dir.0, None, Vec::new());
+        session.open(&path).expect("open");
+        session
+            .set_text(&path, "class A { public int Buffer; }\n")
+            .expect("edit");
+        assert!(!session.compile(std::slice::from_ref(&path)).unchanged);
+        assert!(
+            session.compile(std::slice::from_ref(&path)).unchanged,
+            "unchanged while the open buffer stays the same"
+        );
+
+        // Closing the buffer without saving reverts to the disk file, so the
+        // next compile must see the difference and recompile.
+        session.close(&path);
+        assert!(!session.compile(std::slice::from_ref(&path)).unchanged);
+        let semantic = session.semantic().expect("compiled");
+        assert!(
+            semantic
+                .text(&path)
+                .is_some_and(|text| text.contains("Disk"))
         );
     }
 }
