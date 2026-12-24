@@ -1000,6 +1000,12 @@ impl Session {
             .semantic
             .write()
             .unwrap_or_else(|error| error.into_inner()) = Some(Arc::new(semantic));
+        // The installed `Semantic` already holds every compiled file's source
+        // text, so release the duplicate raw read cache.
+        self.read
+            .write()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
         self.unsaved
             .store(true, std::sync::atomic::Ordering::Release);
         Compiled {
@@ -1068,13 +1074,13 @@ impl Session {
         {
             return Ok(false);
         }
-        let bytes = semantic.write();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let partial = path.with_extension(format!("{}.partial", std::process::id()));
-        let written =
-            std::fs::write(&partial, &bytes).and_then(|()| std::fs::rename(&partial, &path));
+        let written = std::fs::File::create(&partial)
+            .and_then(|mut file| semantic.write_to(&mut file))
+            .and_then(|()| std::fs::rename(&partial, &path));
         if written.is_err() {
             let _ = std::fs::remove_file(&partial);
             self.unsaved
@@ -1096,8 +1102,9 @@ impl Session {
         if self.semantic().is_some() {
             return None;
         }
-        let bytes = std::fs::read(self.snapshot_path()?).ok()?;
-        let semantic = Semantic::read(&bytes)?;
+        let mut file = std::fs::File::open(self.snapshot_path()?).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        let semantic = Semantic::read_from(&mut file, len)?;
         let compiled = Compiled {
             kind: semantic.project().kind,
             projects: semantic.project().projects,

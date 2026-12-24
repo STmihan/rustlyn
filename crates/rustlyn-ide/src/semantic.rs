@@ -789,38 +789,53 @@ impl Semantic {
     /// compiled as, which file each tree is, and the compilation itself.
     #[must_use]
     pub fn write(&self) -> Vec<u8> {
-        let mut out = Writer::new();
-        out.bytes(SNAPSHOT_MAGIC);
-        write_program_stamp(&mut out);
-        write_project(&mut out, &self.project);
-        out.u64(self.references as u64);
-        out.u32(self.reference_stamps.len() as u32);
+        let mut bytes = Vec::new();
+        let _ = self.write_to(&mut bytes);
+        bytes
+    }
+
+    /// Streams the semantic snapshot directly to `out`, avoiding allocating a
+    /// full copy of the compilation snapshot in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error from `out`.
+    pub fn write_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let mut header = Writer::new();
+        header.bytes(SNAPSHOT_MAGIC);
+        write_program_stamp(&mut header);
+        write_project(&mut header, &self.project);
+        header.u64(self.references as u64);
+        header.u32(self.reference_stamps.len() as u32);
         for (path, stamp) in &self.reference_stamps {
-            out.str(&path.to_string_lossy());
-            out.u64(stamp.length);
-            out.u128(stamp.modified);
+            header.str(&path.to_string_lossy());
+            header.u64(stamp.length);
+            header.u128(stamp.modified);
         }
         let mut source_stamps: Vec<_> = self.source_stamps.iter().collect();
         source_stamps.sort_by(|a, b| a.0.cmp(b.0));
-        out.u32(source_stamps.len() as u32);
+        header.u32(source_stamps.len() as u32);
         for (path, stamp) in source_stamps {
-            out.str(&path.to_string_lossy());
-            out.u64(stamp.length);
-            out.u128(stamp.modified);
+            header.str(&path.to_string_lossy());
+            header.u64(stamp.length);
+            header.u128(stamp.modified);
         }
         let mut paths: Vec<_> = self.paths.iter().collect();
         paths.sort_by_key(|(tree, _)| **tree);
-        out.u32(paths.len() as u32);
+        header.u32(paths.len() as u32);
         for (tree, path) in paths {
-            out.u64(*tree as u64);
-            out.str(&path.to_string_lossy());
+            header.u64(*tree as u64);
+            header.str(&path.to_string_lossy());
         }
         let mut generated: Vec<&PathBuf> = self.generated.iter().collect();
         generated.sort();
-        out.seq(&generated, |out, path| out.str(&path.to_string_lossy()));
-        out.seq(&self.generated_by, |out, name| out.str(name));
-        out.bytes(&self.compilation.write_snapshot());
-        out.finish()
+        header.seq(&generated, |out, path| out.str(&path.to_string_lossy()));
+        header.seq(&self.generated_by, |out, name| out.str(name));
+        let header = header.finish();
+        out.write_all(&(header.len() as u64).to_le_bytes())?;
+        out.write_all(&header)?;
+        drop(header);
+        self.compilation.write_snapshot_to(out)
     }
 
     /// A compilation read back from [`Semantic::write`], or `None` when the
@@ -828,42 +843,71 @@ impl Semantic {
     /// — whose declarations may not be what this one would make.
     #[must_use]
     pub fn read(bytes: &[u8]) -> Option<Self> {
-        let mut input = Reader::new(bytes);
-        if input.bytes()? != SNAPSHOT_MAGIC || !read_program_stamp(&mut input)? {
-            return None;
-        }
-        let project = read_project(&mut input)?;
-        let references = usize::try_from(input.u64()?).ok()?;
-        let reference_stamps = input.seq(|input| {
-            let path = PathBuf::from(input.string()?);
-            let length = input.u64()?;
-            let modified = input.u128()?;
-            Some((path, Stamp { length, modified }))
-        })?;
-        let source_stamps: HashMap<PathBuf, Stamp> = input
-            .seq(|input| {
+        let mut cursor = std::io::Cursor::new(bytes);
+        Self::read_from(&mut cursor, bytes.len())
+    }
+
+    /// Streams a semantic snapshot from `input`, reading the small metadata
+    /// header first and streaming the compilation body without loading the
+    /// entire file into memory.
+    #[must_use]
+    pub fn read_from<R: std::io::Read>(input: &mut R, limit: usize) -> Option<Self> {
+        let mut len_bytes = [0u8; 8];
+        input.read_exact(&mut len_bytes).ok()?;
+        let header_len = usize::try_from(u64::from_le_bytes(len_bytes)).ok()?;
+        let body_limit = limit.checked_sub(8)?.checked_sub(header_len)?;
+        let mut header_bytes = vec![0u8; header_len];
+        input.read_exact(&mut header_bytes).ok()?;
+
+        let (project, references, reference_stamps, source_stamps, listed, generated, generated_by) = {
+            let mut input = Reader::new(&header_bytes);
+            if input.bytes()? != SNAPSHOT_MAGIC || !read_program_stamp(&mut input)? {
+                return None;
+            }
+            let project = read_project(&mut input)?;
+            let references = usize::try_from(input.u64()?).ok()?;
+            let reference_stamps = input.seq(|input| {
                 let path = PathBuf::from(input.string()?);
                 let length = input.u64()?;
                 let modified = input.u128()?;
                 Some((path, Stamp { length, modified }))
-            })?
-            .into_iter()
-            .collect();
-        let listed = input.seq(|input| {
-            let tree = usize::try_from(input.u64()?).ok()?;
-            Some((tree, PathBuf::from(input.string()?)))
-        })?;
-        let generated = input
-            .seq(|input| input.string().map(PathBuf::from))?
-            .into_iter()
-            .collect();
-        let generated_by = input.seq(Reader::string)?;
-        let compilation = Compilation::read_snapshot(input.bytes()?)?;
-        if !input.is_done() {
-            return None;
-        }
-        let mut trees = HashMap::new();
-        let mut paths = HashMap::new();
+            })?;
+            let source_stamps: HashMap<PathBuf, Stamp> = input
+                .seq(|input| {
+                    let path = PathBuf::from(input.string()?);
+                    let length = input.u64()?;
+                    let modified = input.u128()?;
+                    Some((path, Stamp { length, modified }))
+                })?
+                .into_iter()
+                .collect();
+            let listed = input.seq(|input| {
+                let tree = usize::try_from(input.u64()?).ok()?;
+                Some((tree, PathBuf::from(input.string()?)))
+            })?;
+            let generated = input
+                .seq(|input| input.string().map(PathBuf::from))?
+                .into_iter()
+                .collect();
+            let generated_by = input.seq(Reader::string)?;
+            if !input.is_done() {
+                return None;
+            }
+            (
+                project,
+                references,
+                reference_stamps,
+                source_stamps,
+                listed,
+                generated,
+                generated_by,
+            )
+        };
+        drop(header_bytes);
+
+        let compilation = Compilation::read_snapshot_from(input, body_limit)?;
+        let mut trees = HashMap::with_capacity(listed.len());
+        let mut paths = HashMap::with_capacity(listed.len());
         for (tree, path) in listed {
             if tree >= compilation.trees().len() {
                 return None;
@@ -2892,7 +2936,7 @@ struct Through<'a> {
 }
 
 /// What a snapshot starts with.
-const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-2";
+const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-3";
 
 /// A file's length and modification time: enough to say it is the file it
 /// was, without reading it.

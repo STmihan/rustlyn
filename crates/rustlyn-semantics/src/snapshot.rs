@@ -45,23 +45,34 @@ impl Compilation {
     /// The compilation as bytes, for [`Compilation::read_snapshot`].
     #[must_use]
     pub fn write_snapshot(&self) -> Vec<u8> {
-        let mut out = Writer::default();
-        out.bytes.extend_from_slice(MAGIC);
+        let mut bytes = Vec::new();
+        let _ = self.write_snapshot_to(&mut bytes);
+        bytes
+    }
+
+    /// Streams the compilation snapshot directly to `out` using a fixed 1 MiB
+    /// buffer so large projects never materialize a full snapshot in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O error from `out`.
+    pub fn write_snapshot_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
+        let mut out = Writer::new(out);
+        out.write_slice(MAGIC);
         out.u32(FORMAT);
 
         // The files, with the preprocessor symbols each was parsed under.
         let trees = self.trees();
-        let mut option_sets: Vec<Vec<String>> = Vec::new();
+        let mut option_sets: Vec<&[String]> = Vec::new();
+        let mut option_map: HashMap<&[String], usize> = HashMap::new();
         let mut option_index: Vec<usize> = Vec::with_capacity(trees.len());
         for index in 0..trees.len() {
-            let defined = trees.defined(index).to_vec();
-            let at = option_sets
-                .iter()
-                .position(|set| *set == defined)
-                .unwrap_or_else(|| {
-                    option_sets.push(defined);
-                    option_sets.len() - 1
-                });
+            let defined = trees.defined(index);
+            let at = *option_map.entry(defined).or_insert_with(|| {
+                let next = option_sets.len();
+                option_sets.push(defined);
+                next
+            });
             option_index.push(at);
         }
         out.usize(option_sets.len());
@@ -149,15 +160,26 @@ impl Compilation {
                 out.u32(u32::from(*assembly));
             }
         }
-        out.bytes
+        out.finish()
     }
 
     /// A compilation read back from [`Compilation::write_snapshot`], or
     /// `None` when the bytes are from another version or are damaged.
     #[must_use]
     pub fn read_snapshot(bytes: &[u8]) -> Option<Self> {
-        let mut input = Reader { bytes, at: 0 };
-        if input.take(MAGIC.len())? != MAGIC || input.u32()? != FORMAT {
+        let mut cursor = std::io::Cursor::new(bytes);
+        Self::read_snapshot_from(&mut cursor, bytes.len())
+    }
+
+    /// Streams a compilation snapshot from `input` using a fixed 1 MiB buffer,
+    /// avoiding holding the entire serialized file in memory alongside the
+    /// reconstructed compilation.
+    #[must_use]
+    pub fn read_snapshot_from<R: std::io::Read>(input: &mut R, limit: usize) -> Option<Self> {
+        let mut input = Reader::new(input, limit);
+        let mut magic = [0u8; MAGIC.len()];
+        input.read_exact_into(&mut magic)?;
+        if &magic != MAGIC || input.u32()? != FORMAT {
             return None;
         }
 
@@ -182,11 +204,14 @@ impl Compilation {
             symbol.id = SymbolId(u32::try_from(id).ok()?);
             list.push(symbol);
         }
-        let mut index: FxHashMap<SymbolId, FxHashMap<String, Vec<SymbolId>>> = FxHashMap::default();
-        for _ in 0..input.usize()? {
+        let container_count = input.usize()?;
+        let mut index: FxHashMap<SymbolId, FxHashMap<String, Vec<SymbolId>>> =
+            FxHashMap::with_capacity_and_hasher(container_count, Default::default());
+        for _ in 0..container_count {
             let container = input.id()?;
-            let mut names = FxHashMap::default();
-            for _ in 0..input.usize()? {
+            let name_count = input.usize()?;
+            let mut names = FxHashMap::with_capacity_and_hasher(name_count, Default::default());
+            for _ in 0..name_count {
                 let name = input.string()?;
                 names.insert(name, input.ids()?);
             }
@@ -196,8 +221,9 @@ impl Compilation {
         let global = input.id()?;
         let metadata_floor = input.usize()?;
 
-        let mut declarations = HashMap::new();
-        for _ in 0..input.usize()? {
+        let declaration_count = input.usize()?;
+        let mut declarations = HashMap::with_capacity(declaration_count);
+        for _ in 0..declaration_count {
             let tree = input.usize()?;
             let span = input.span()?;
             declarations.insert((tree, span), input.id()?);
@@ -236,7 +262,7 @@ impl Compilation {
                 .collect::<Option<Vec<u16>>>()?;
             tree_assemblies_also.insert(tree, also);
         }
-        if input.at != bytes.len() || symbols.symbols.len() <= global.index() {
+        if !input.is_eof() || symbols.symbols.len() <= global.index() {
             return None;
         }
 
@@ -286,7 +312,7 @@ impl Compilation {
 
 // MARK: - symbols
 
-fn write_symbol(out: &mut Writer, symbol: &Symbol) {
+fn write_symbol(out: &mut Writer<'_>, symbol: &Symbol) {
     out.u8(symbol_kind(symbol.kind));
     out.str(&symbol.name);
     out.option_id(symbol.container);
@@ -546,7 +572,7 @@ fn read_symbol(input: &mut Reader<'_>) -> Option<Symbol> {
 
 // MARK: - what came out of metadata
 
-fn write_loaded(out: &mut Writer, loaded: &Loaded) {
+fn write_loaded(out: &mut Writer<'_>, loaded: &Loaded) {
     let mut types: Vec<_> = loaded.types.iter().collect();
     types.sort_by_key(|(id, _)| id.0);
     out.usize(types.len());
@@ -1057,17 +1083,71 @@ fn special_index(special: SpecialType) -> usize {
 
 // MARK: - the bytes
 
+/// Streaming buffer size (1 MiB) for snapshot reads and writes.
+const IO_BUFFER_BYTES: usize = 1 << 20;
+
 /// Integers as LEB128: most of what is written is a small id or a length.
-#[derive(Default)]
-struct Writer {
-    bytes: Vec<u8>,
+struct Writer<'a> {
+    out: &'a mut dyn std::io::Write,
+    buf: Vec<u8>,
+    error: Option<std::io::Error>,
 }
 
-impl Writer {
-    fn u8(&mut self, value: u8) {
-        self.bytes.push(value);
+impl<'a> Writer<'a> {
+    fn new(out: &'a mut dyn std::io::Write) -> Self {
+        Self {
+            out,
+            buf: Vec::with_capacity(IO_BUFFER_BYTES),
+            error: None,
+        }
     }
 
+    #[inline(never)]
+    fn flush_buf(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+        if self.error.is_none()
+            && let Err(error) = self.out.write_all(&self.buf)
+        {
+            self.error = Some(error);
+        }
+        self.buf.clear();
+    }
+
+    #[inline]
+    fn write_slice(&mut self, data: &[u8]) {
+        if self.buf.len() + data.len() > IO_BUFFER_BYTES {
+            self.flush_buf();
+            if data.len() >= IO_BUFFER_BYTES {
+                if self.error.is_none()
+                    && let Err(error) = self.out.write_all(data)
+                {
+                    self.error = Some(error);
+                }
+                return;
+            }
+        }
+        self.buf.extend_from_slice(data);
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.flush_buf();
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    #[inline]
+    fn u8(&mut self, value: u8) {
+        if self.buf.len() == IO_BUFFER_BYTES {
+            self.flush_buf();
+        }
+        self.buf.push(value);
+    }
+
+    #[inline]
     fn bool(&mut self, value: bool) {
         self.u8(u8::from(value));
     }
@@ -1077,28 +1157,31 @@ impl Writer {
         match token {
             Some(bytes) => {
                 self.u8(1);
-                self.bytes.extend_from_slice(&bytes);
+                self.write_slice(&bytes);
             }
             None => self.u8(0),
         }
     }
 
+    #[inline]
     fn u64(&mut self, mut value: u64) {
         loop {
             let byte = (value & 0x7f) as u8;
             value >>= 7;
             if value == 0 {
-                self.bytes.push(byte);
+                self.u8(byte);
                 return;
             }
-            self.bytes.push(byte | 0x80);
+            self.u8(byte | 0x80);
         }
     }
 
+    #[inline]
     fn u32(&mut self, value: u32) {
         self.u64(u64::from(value));
     }
 
+    #[inline]
     fn usize(&mut self, value: usize) {
         self.u64(value as u64);
     }
@@ -1112,7 +1195,7 @@ impl Writer {
 
     fn str(&mut self, text: &str) {
         self.usize(text.len());
-        self.bytes.extend_from_slice(text.as_bytes());
+        self.write_slice(text.as_bytes());
     }
 
     fn strings(&mut self, texts: &[String]) {
@@ -1291,20 +1374,83 @@ impl Writer {
 }
 
 struct Reader<'a> {
-    bytes: &'a [u8],
-    at: usize,
+    input: &'a mut dyn std::io::Read,
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+    limit: usize,
+    read_total: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, count: usize) -> Option<&'a [u8]> {
-        let end = self.at.checked_add(count)?;
-        let slice = self.bytes.get(self.at..end)?;
-        self.at = end;
-        Some(slice)
+    fn new(input: &'a mut dyn std::io::Read, limit: usize) -> Self {
+        Self {
+            input,
+            buf: vec![0u8; IO_BUFFER_BYTES.min(limit.max(64))],
+            pos: 0,
+            filled: 0,
+            limit,
+            read_total: 0,
+        }
     }
 
+    fn refill(&mut self) -> bool {
+        if self.pos < self.filled {
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.filled -= self.pos;
+        } else {
+            self.filled = 0;
+        }
+        self.pos = 0;
+        loop {
+            match self.input.read(&mut self.buf[self.filled..]) {
+                Ok(0) => return false,
+                Ok(n) => {
+                    self.filled += n;
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    fn read_exact_into(&mut self, mut dst: &mut [u8]) -> Option<()> {
+        let len = dst.len();
+        if len > self.limit.saturating_sub(self.read_total) {
+            return None;
+        }
+        while !dst.is_empty() {
+            let avail = self.filled - self.pos;
+            if avail > 0 {
+                let take = avail.min(dst.len());
+                dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+                self.pos += take;
+                dst = &mut dst[take..];
+            } else if dst.len() >= self.buf.len() {
+                self.input.read_exact(dst).ok()?;
+                break;
+            } else if !self.refill() {
+                return None;
+            }
+        }
+        self.read_total += len;
+        Some(())
+    }
+
+    fn is_eof(&mut self) -> bool {
+        self.pos == self.filled && !self.refill()
+    }
+
+    #[inline]
     fn u8(&mut self) -> Option<u8> {
-        Some(self.take(1)?[0])
+        if self.pos == self.filled && !self.refill() {
+            return None;
+        }
+        let byte = self.buf[self.pos];
+        self.pos += 1;
+        self.read_total += 1;
+        Some(byte)
     }
 
     /// Reads what `Writer::token` wrote: `None` for damage, `Some(None)` for
@@ -1312,7 +1458,11 @@ impl<'a> Reader<'a> {
     fn token(&mut self) -> Option<Option<[u8; 8]>> {
         match self.u8()? {
             0 => Some(None),
-            1 => <[u8; 8]>::try_from(self.take(8)?).ok().map(Some),
+            1 => {
+                let mut bytes = [0u8; 8];
+                self.read_exact_into(&mut bytes)?;
+                Some(Some(bytes))
+            }
             _ => None,
         }
     }
@@ -1345,7 +1495,7 @@ impl<'a> Reader<'a> {
         let value = usize::try_from(self.u64()?).ok()?;
         // No count in a well-formed snapshot is larger than what is left of
         // it; a damaged one must not ask for gigabytes.
-        (value <= self.bytes.len()).then_some(value)
+        (value <= self.limit).then_some(value)
     }
 
     fn usizes(&mut self) -> Option<Vec<usize>> {
@@ -1354,7 +1504,12 @@ impl<'a> Reader<'a> {
 
     fn string(&mut self) -> Option<String> {
         let length = self.usize()?;
-        String::from_utf8(self.take(length)?.to_vec()).ok()
+        if length > self.limit.saturating_sub(self.read_total) {
+            return None;
+        }
+        let mut bytes = vec![0u8; length];
+        self.read_exact_into(&mut bytes)?;
+        String::from_utf8(bytes).ok()
     }
 
     fn strings(&mut self) -> Option<Vec<String>> {
@@ -1572,17 +1727,19 @@ namespace Game {
 
     #[test]
     fn a_loaded_extension_type_ref_survives_a_snapshot_round_trip() {
-        let mut writer = Writer::default();
+        let mut bytes = Vec::new();
         let loaded = TypeSyntaxRef::loaded(SymbolId(42));
-        writer.option_type_ref(Some(loaded));
         let source = TypeSyntaxRef(Location::new(3, TextSpan::new(10, 5)));
-        writer.option_type_ref(Some(source));
-        writer.option_type_ref(None);
+        {
+            let mut writer = Writer::new(&mut bytes);
+            writer.option_type_ref(Some(loaded));
+            writer.option_type_ref(Some(source));
+            writer.option_type_ref(None);
+            writer.finish().expect("write to Vec");
+        }
 
-        let mut reader = Reader {
-            bytes: &writer.bytes,
-            at: 0,
-        };
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let mut reader = Reader::new(&mut cursor, bytes.len());
         let read_loaded = reader
             .option_type_ref()
             .expect("loaded ref reads back")
@@ -1590,6 +1747,6 @@ namespace Game {
         assert_eq!(read_loaded.loaded_symbol(), Some(SymbolId(42)));
         assert_eq!(reader.option_type_ref(), Some(Some(source)));
         assert_eq!(reader.option_type_ref(), Some(None));
-        assert_eq!(reader.at, writer.bytes.len());
+        assert!(reader.is_eof());
     }
 }
