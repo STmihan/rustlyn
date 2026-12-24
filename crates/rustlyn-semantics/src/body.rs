@@ -40,6 +40,7 @@ mod foreach;
 mod inference;
 mod instance_operators;
 mod interpolation;
+mod lambda_errors;
 mod lambdas;
 mod members;
 mod names;
@@ -175,6 +176,9 @@ pub struct BodyBinder<'a> {
     /// Whether this binding is an editor's: a lambda no delegate took is
     /// bound all the same (see `recover_lambdas_in`).
     recover_lambdas: bool,
+    /// How many lambdas are being bound only to see what they return, one
+    /// inside another: what such a binding reports is thrown away.
+    probing: usize,
     /// Whether the call being resolved has one candidate to choose among, so
     /// that inferred type arguments breaking its constraints are an error to
     /// report on the call and not a reason to find no method at all.
@@ -569,6 +573,7 @@ impl<'a> BodyBinder<'a> {
             syntax_found: std::cell::RefCell::new(HashMap::new()),
             answers_read: std::cell::Cell::new(usize::MAX),
             recover_lambdas: false,
+            probing: 0,
             lenient_constraints: std::cell::Cell::new(false),
             lambda_guesses: HashMap::new(),
             local_references: Vec::new(),

@@ -138,6 +138,16 @@ impl BodyBinder<'_> {
                         let types: Vec<Type> = ordered.iter().map(|a| a.ty.clone()).collect();
                         let spans: Vec<TextSpan> = ordered.iter().map(|a| a.span).collect();
                         let explicit = self.explicit_type_arguments(&callee);
+                        if self.report_through_lambdas(
+                            &candidates,
+                            &ordered,
+                            &Type::Void,
+                            &explicit,
+                            false,
+                            callee.span(),
+                        ) {
+                            return BoundExpression::error(span);
+                        }
                         self.report_no_overload(
                             &candidates,
                             &name,
@@ -645,6 +655,7 @@ impl BodyBinder<'_> {
                 .any(|argument| matches!(argument.kind, BoundExpressionKind::UnboundLambda(_)))
             && self.has_extension_named(&name, false))
         .then(|| (self.speculation_floor(), arguments.clone()));
+        let unresolved = self.speculation_floor();
         let resolved = if candidates.is_empty() {
             None
         } else if by_candidate {
@@ -856,6 +867,19 @@ impl BodyBinder<'_> {
                 && !matches!(receiver.kind, BoundExpressionKind::TypeExpression(_))
                 && !receiver_type.is_error()
             {
+                let mut given = vec![receiver.clone()];
+                given.extend(arguments.iter().cloned());
+                let extensions = self.extensions_here(&name);
+                if self.report_through_lambdas(
+                    &extensions,
+                    &given,
+                    &Type::Void,
+                    &explicit,
+                    true,
+                    name_node.span(),
+                ) {
+                    return BoundExpression::error(span);
+                }
                 let spans: Vec<TextSpan> = arguments.iter().map(|argument| argument.span).collect();
                 if self.report_no_extension_overload(
                     &name,
@@ -880,6 +904,20 @@ impl BodyBinder<'_> {
                 .as_deref()
                 .map_or(ErrorCode::ErrNoSuchMember, missing_member_code);
             self.report(code, name_node.span(), &[&container_name, &name]);
+            return BoundExpression::error(span);
+        }
+
+        if let Some(chosen) = &resolved
+            && explicit.is_empty()
+            && self.report_unsettled(
+                chosen,
+                &arguments,
+                &receiver_type,
+                false,
+                unresolved,
+                name_node.span(),
+            )
+        {
             return BoundExpression::error(span);
         }
 
@@ -1097,6 +1135,16 @@ impl BodyBinder<'_> {
                 )
             }
             None => {
+                if self.report_through_lambdas(
+                    &candidates,
+                    &arguments,
+                    &receiver_type,
+                    &explicit,
+                    false,
+                    name_node.span(),
+                ) {
+                    return BoundExpression::error(span);
+                }
                 let spans: Vec<TextSpan> = arguments.iter().map(|argument| argument.span).collect();
                 self.report_no_overload(
                     &candidates,
@@ -1388,6 +1436,18 @@ impl BodyBinder<'_> {
                             true,
                             name_node.span(),
                         );
+                    }
+                    if explicit.is_empty()
+                        && self.report_unsettled(
+                            &resolved,
+                            &arguments,
+                            &Type::Void,
+                            true,
+                            speculation,
+                            name_node.span(),
+                        )
+                    {
+                        return Some(BoundExpression::error(span));
                     }
                     settled = Some((resolved, arguments));
                     break;

@@ -25,6 +25,7 @@ use crate::types::Type;
 
 /// What an editor's binding guesses a lambda of a call that resolved to
 /// nothing takes and returns (see `guess_lambda_parameters`).
+#[derive(Clone)]
 pub(super) struct LambdaGuess {
     /// Its parameter types, an error for each nothing said.
     parameters: Vec<Type>,
@@ -946,6 +947,10 @@ impl BodyBinder<'_> {
                 // `Func<Task<TResult>>` that fixes `TResult` to the body's
                 // type, and against a `Func<TResult>` to the task itself.
                 let returns = self.task_as_declared(returns, &declared_return);
+                // Nothing, and a `null`, are no type to infer.
+                if matches!(returns, Type::Void | Type::Null) {
+                    continue;
+                }
                 self.infer_into(&declared_return, &returns, &type_parameters, &mut inferred);
             }
             self.unwind_speculation(floor);
@@ -1749,7 +1754,9 @@ impl BodyBinder<'_> {
     fn bind_to_probe(&mut self, lambda: &BoundExpression, target: &Type) -> Option<LambdaProbe> {
         let floor = self.speculation_floor();
         let outer_relabelled = std::mem::take(&mut self.dynamic_relabelled);
+        self.probing += 1;
         let bound = self.convert(lambda.clone(), target);
+        self.probing -= 1;
         let relabelled = std::mem::replace(&mut self.dynamic_relabelled, outer_relabelled);
         // The lambda's own index, not where the list ended before it was
         // bound: a lambda inside its body is recorded first.
@@ -2235,7 +2242,7 @@ impl BodyBinder<'_> {
     /// What the delegate a candidate takes in the place of argument `index`
     /// is handed, where nothing but the receiver and the type arguments
     /// written decide it.
-    fn delegate_in_place(
+    pub(super) fn delegate_in_place(
         &self,
         candidate: SymbolId,
         index: usize,
@@ -2852,7 +2859,7 @@ impl BodyBinder<'_> {
 
     /// [`Self::bind_lambda_body`] with no delegate to say what the lambda
     /// takes and returns.
-    fn bind_lambda_for_recovery(&mut self, node: &SyntaxNode) {
+    pub(super) fn bind_lambda_for_recovery(&mut self, node: &SyntaxNode) {
         let span = node.span();
         let outer_scopes = node
             .child_tokens()
@@ -2969,7 +2976,7 @@ impl BodyBinder<'_> {
     }
 }
 
-fn is_lambda(node: &SyntaxNode) -> bool {
+pub(super) fn is_lambda(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
         SyntaxKind::SimpleLambdaExpression

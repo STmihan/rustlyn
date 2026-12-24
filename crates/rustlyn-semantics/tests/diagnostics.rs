@@ -3326,3 +3326,43 @@ class Q {
     let refused = found.iter().filter(|line| line.starts_with("CS4010"));
     assert_eq!(refused.count(), 2, "{found:#?}");
 }
+
+#[test]
+fn what_is_wrong_in_a_lambda_of_a_call_nothing_takes_is_reported() {
+    let source = "using System;
+class IO<A> {
+    public IO<B> Bind<B>(Func<A, IO<B>> f) => null;
+    public IO<B> Map<B>(Func<A, B> f) => null;
+}
+static class X {
+    public static IO<B> Then<A, B>(this IO<A> io, Func<A, B> f) => null;
+    public static R One<R>(Func<R> f) => f();
+}
+class P {
+    static void M(IO<int> io) {
+        io.Map(x => nope1);
+        io.Bind(x => io.Bind(y => nope2));
+        io.Then(x => { return nope3; });
+        io.Map(x => x.Foo4).Map(y => y);
+        io.Bind(x => 1);
+        io.Bind((x, y) => io);
+        io.Then(x => { });
+        X.One(() => { });
+    }
+}";
+    let found = diagnose(source);
+    let expected = [
+        "CS0103 'nope1'",
+        "CS0103 'nope2'",
+        "CS0103 'nope3'",
+        "CS1061 'Foo4'",
+        "CS0411 'Bind'",
+        "CS0411 'Bind'",
+        "CS0411 'Then': The type arguments for method 'X.Then<A, B>(IO<A>, Func<A, B>)'",
+        "CS0411 'One'",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, expected) in found.iter().zip(expected) {
+        assert!(found.starts_with(expected), "{found}\n{expected}");
+    }
+}
