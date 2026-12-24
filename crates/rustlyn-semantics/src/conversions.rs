@@ -1392,7 +1392,7 @@ impl Binder<'_> {
             return false;
         }
         let substitution = self.type_substitution(from);
-        constructions.any(|base| base.substitute(&substitution) == *to)
+        constructions.any(|base| self.identity_converts(&base.substitute(&substitution), to))
     }
 
     /// The type `left op right` produces, or `None` when the operator does not
@@ -1582,16 +1582,12 @@ impl Binder<'_> {
         }
     }
 
-    /// The types a tuple holds, however it was spelled.
-    ///
-    /// `(int, string)` and `ValueTuple<int, string>` are one type with two
-    /// spellings, and a signature read out of metadata only ever uses the
-    /// second.
     /// A type with every `ValueTuple<...>` in it spelled as the tuple it is,
     /// so that `ArrayBuilder<ValueTuple<A, B>>` and `ArrayBuilder<(A, B)>`
     /// compare equal: they are one type with two spellings, and element
     /// names are not part of it (§8.3.11).
-    fn canonical(&self, ty: &Type) -> Type {
+    #[must_use]
+    pub fn canonical(&self, ty: &Type) -> Type {
         match ty {
             Type::Tuple(elements) => Type::Tuple(
                 elements
@@ -1610,10 +1606,10 @@ impl Binder<'_> {
                     .iter()
                     .map(|argument| self.canonical(argument))
                     .collect();
+                let symbols = self.compilation().symbols();
                 if !arguments.is_empty()
-                    && self
-                        .compilation()
-                        .symbols()
+                    && symbols.get(*symbol).name.starts_with("ValueTuple")
+                    && symbols
                         .qualified_name(*symbol)
                         .starts_with("System.ValueTuple`")
                 {
@@ -1639,6 +1635,11 @@ impl Binder<'_> {
         }
     }
 
+    /// The types a tuple holds, however it was spelled.
+    ///
+    /// `(int, string)` and `ValueTuple<int, string>` are one type with two
+    /// spellings, and a signature read out of metadata only ever uses the
+    /// second.
     #[must_use]
     pub fn tuple_elements(&self, ty: &Type) -> Option<Vec<Type>> {
         match ty {

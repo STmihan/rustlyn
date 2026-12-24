@@ -10019,9 +10019,10 @@ impl Emitter<'_> {
         let (mine, theirs) = (parameters(member), parameters(declared));
         own.len() == others.len()
             && mine.len() == theirs.len()
-            && same_return(&seen(member), &asked(declared))
+            && self.same_to_the_runtime(&seen(member), &asked(declared))
             && mine.iter().zip(&theirs).all(|(mine, theirs)| {
-                ref_kind(*mine) == ref_kind(*theirs) && same_return(&seen(*mine), &asked(*theirs))
+                ref_kind(*mine) == ref_kind(*theirs)
+                    && self.same_to_the_runtime(&seen(*mine), &asked(*theirs))
             })
     }
 
@@ -10060,7 +10061,7 @@ impl Emitter<'_> {
             symbols.get(*other).name.ends_with(&suffix)
                 && self
                     .explicit_interface(*other)
-                    .is_some_and(|named| same_return(&named, interface))
+                    .is_some_and(|named| self.same_to_the_runtime(&named, interface))
                 && self.interface_member(*other, interface) == Some(member)
         })
     }
@@ -10095,7 +10096,24 @@ impl Emitter<'_> {
             && left_parameters
                 .iter()
                 .zip(&right_parameters)
-                .all(|(left, right)| same_shape(&self.type_of(*left), &self.type_of(*right)))
+                .all(|(left, right)| {
+                    self.could_be_same(&self.type_of(*left), &self.type_of(*right))
+                })
+    }
+
+    /// [`same_return`], where a tuple written `ValueTuple<A, B>` on one side
+    /// is the `(A, B)` of the other.
+    fn same_to_the_runtime(&self, left: &Type, right: &Type) -> bool {
+        same_return(left, right)
+            || (mentions_tuple(left) || mentions_tuple(right))
+                && same_return(&self.binder.canonical(left), &self.binder.canonical(right))
+    }
+
+    /// [`same_shape`], the same way.
+    fn could_be_same(&self, left: &Type, right: &Type) -> bool {
+        same_shape(left, right)
+            || (mentions_tuple(left) || mentions_tuple(right))
+                && same_shape(&self.binder.canonical(left), &self.binder.canonical(right))
     }
 
     /// Remembers that a body explicitly implements an interface member, to be
@@ -10285,7 +10303,7 @@ impl Emitter<'_> {
                 .collect();
             theirs = theirs.substitute(&renamed);
         }
-        if same_return(&self.type_of(member), &theirs) {
+        if self.same_to_the_runtime(&self.type_of(member), &theirs) {
             return false;
         }
         let Some(class) = self.types.get(&container).copied() else {
@@ -10586,7 +10604,7 @@ impl Emitter<'_> {
                             .any(|modifier| symbol.modifiers.contains(modifier))
                         && symbol.as_property().is_some_and(|detail| detail.has_get)
                         && self.same_signature(method, *candidate)
-                        && same_shape(&self.type_of(method), &self.type_of(*candidate))
+                        && self.could_be_same(&self.type_of(method), &self.type_of(*candidate))
                 })
             });
             if hides || accessor_hides {
@@ -14020,6 +14038,18 @@ fn unify(pattern: &Type, actual: &Type, out: &mut HashMap<SymbolId, Type>) {
         | (Type::Pointer(left), Type::Pointer(right)) => unify(left, right, out),
         (_, Type::ByRef(right)) => unify(pattern, right, out),
         _ => {}
+    }
+}
+
+/// Whether a type is written with a tuple anywhere in it.
+fn mentions_tuple(ty: &Type) -> bool {
+    match ty {
+        Type::Tuple(_) => true,
+        Type::Named { type_arguments, .. } => type_arguments.iter().any(mentions_tuple),
+        Type::Array { element, .. } | Type::ByRef(element) | Type::Pointer(element) => {
+            mentions_tuple(element)
+        }
+        _ => false,
     }
 }
 

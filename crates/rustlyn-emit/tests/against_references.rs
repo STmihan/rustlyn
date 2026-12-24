@@ -31464,3 +31464,44 @@ class Program
         "3\nwalked as objects\n",
     );
 }
+
+/// `ValueTuple<A, B>` and `(A, B)` are one type: a method written over
+/// either answers an interface constructed over the other. The output is
+/// `csc`'s.
+#[test]
+fn a_method_over_a_tuple_answers_an_interface_of_its_value_tuple() {
+    check(
+        "ValueTupleInterface",
+        r#"
+using System;
+
+interface IOrder<T> { static abstract int Compare(T x, T y); }
+interface IPick<T> { T Pick(T x); }
+
+struct First<A, B> : IOrder<ValueTuple<A, B>>, IPick<ValueTuple<A, B>[]>
+{
+    public static int Compare((A, B) x, (A, B) y) => 1;
+    (A, B)[] IPick<ValueTuple<A, B>[]>.Pick((A, B)[] x) => x;
+}
+struct Second<A, B> : IOrder<(A Left, B Right)>
+{
+    public static int Compare(ValueTuple<A, B> x, ValueTuple<A, B> y) => 2;
+}
+class Program
+{
+    static int Compare<TOrder, T>(T x) where TOrder : IOrder<T> => TOrder.Compare(x, x);
+
+    static void Main()
+    {
+        Console.WriteLine(Compare<First<int, string>, (int, string)>((1, "")));
+        Console.WriteLine(Compare<Second<int, string>, (int, string)>((1, "")));
+        IPick<(int, string)[]> pick = new First<int, string>();
+        Console.WriteLine(pick.Pick(new[] { (3, "a") })[0]);
+    }
+}
+"#,
+        "1\n\
+         2\n\
+         (3, a)\n",
+    );
+}
