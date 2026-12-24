@@ -244,48 +244,101 @@ impl Session {
             &generated,
             cancel,
             &|batch| {
-                if batch.is_empty() || cancel() {
-                    return;
-                }
-                let mut cached_path: Option<&Path> = None;
-                let mut cached_lines: Option<Lines> = None;
-                let mut items = Vec::with_capacity(batch.len());
-                for reference in batch {
-                    if cached_path != Some(reference.path.as_path()) {
-                        let content = if reference.path == path {
-                            here.clone()
-                        } else {
-                            self.text_of(&semantic, &reference.path, None)
-                                .unwrap_or_default()
-                        };
-                        cached_lines = Some(Lines::new(content));
-                        cached_path = Some(reference.path.as_path());
-                    }
-                    let lines = cached_lines.as_ref().expect("populated above");
-                    let (line, character, length) = lines.position(reference.span);
-                    items.push(ReferenceItem {
-                        path: reference
-                            .path
-                            .strip_prefix(&self.root)
-                            .unwrap_or(&reference.path)
-                            .to_path_buf(),
-                        line,
-                        character,
-                        length,
-                        kind: reference.kind,
-                        container: reference.container.clone(),
-                        preview: reference.preview.clone(),
-                    });
-                }
-                if !items.is_empty() && !cancel() {
-                    on_batch(&items);
-                }
+                self.emit_reference_batch(&semantic, Some((path, &here)), batch, cancel, on_batch);
             },
         );
         if cancel() {
             return Err(Refusal::Cancelled);
         }
         word.ok_or(Refusal::NotAName)
+    }
+
+    /// Streams references across the project to the metadata symbol at UTF-16
+    /// `offset` inside a decompiled assembly (`dll_path`).
+    ///
+    /// Regular project files are scanned before generated files; stops early
+    /// and returns [`Refusal::Cancelled`] when `cancel` returns true.
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, when the assembly cannot be read,
+    /// when `offset` is not on a symbol, or when cancelled.
+    pub fn assembly_references_streaming(
+        &self,
+        dll_path: impl AsRef<Path>,
+        offset: u32,
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[ReferenceItem]) + Sync),
+    ) -> Result<String, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let byte = Utf16Map::new(&surface.text).to_byte(offset);
+        let (word, symbol) = semantic
+            .resolve_assembly_symbol(&surface, dll_path, byte)
+            .ok_or(Refusal::NotAName)?;
+        let generated = self.generated_folders();
+        semantic.references_of_symbol_streaming_with_generated(
+            symbol,
+            None,
+            &generated,
+            cancel,
+            &|batch| {
+                self.emit_reference_batch(&semantic, None, batch, cancel, on_batch);
+            },
+        );
+        if cancel() {
+            return Err(Refusal::Cancelled);
+        }
+        Ok(word)
+    }
+
+    fn emit_reference_batch(
+        &self,
+        semantic: &crate::semantic::Semantic,
+        open: Option<(&Path, &str)>,
+        batch: &[crate::semantic::Reference],
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[ReferenceItem]) + Sync),
+    ) {
+        if batch.is_empty() || cancel() {
+            return;
+        }
+        let mut cached_path: Option<&Path> = None;
+        let mut cached_lines: Option<Lines> = None;
+        let mut items = Vec::with_capacity(batch.len());
+        for reference in batch {
+            if cached_path != Some(reference.path.as_path()) {
+                let content = if let Some((open_path, open_text)) = open
+                    && reference.path == open_path
+                {
+                    open_text.to_owned()
+                } else {
+                    self.text_of(semantic, &reference.path, None)
+                        .unwrap_or_default()
+                };
+                cached_lines = Some(Lines::new(content));
+                cached_path = Some(reference.path.as_path());
+            }
+            let lines = cached_lines.as_ref().expect("populated above");
+            let (line, character, length) = lines.position(reference.span);
+            items.push(ReferenceItem {
+                path: reference
+                    .path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&reference.path)
+                    .to_path_buf(),
+                line,
+                character,
+                length,
+                kind: reference.kind,
+                container: reference.container.clone(),
+                preview: reference.preview.clone(),
+            });
+        }
+        if !items.is_empty() && !cancel() {
+            on_batch(&items);
+        }
     }
 
     /// Where the code lens of the file goes — each declaration's name, in

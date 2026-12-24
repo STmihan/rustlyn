@@ -35,6 +35,7 @@ use rustlyn_syntax::{ParseOptions, SyntaxKind, SyntaxNode, SyntaxToken, SyntaxTr
 use rustlyn_text::{SourceText, TextSpan};
 
 mod actions;
+mod assembly;
 mod assist;
 mod classify;
 mod complete;

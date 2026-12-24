@@ -228,6 +228,30 @@ impl Semantic {
         Some(documentation)
     }
 
+    /// Signature, container, and XML/doc-comment documentation for an already
+    /// resolved `symbol` (including metadata symbols from decompiled DLLs).
+    #[must_use]
+    pub fn documentation_of_symbol(&self, symbol: SymbolId) -> Documentation {
+        let arguments = HashMap::new();
+        let signature = super::describe_symbol_in(&self.compilation, symbol, &arguments);
+        let symbols = self.compilation.symbols();
+        let container = symbols
+            .get(symbol)
+            .container
+            .filter(|container| !symbols.get(*container).name.is_empty())
+            .map(|container| container_name(&self.compilation, container, &arguments))
+            .unwrap_or_default();
+        let xml = if self.compilation.is_from_metadata(symbol) {
+            self.metadata_documentation(symbol)
+        } else {
+            self.source_documentation(symbol)
+        };
+        let mut documentation = xml.map(|xml| parse_documentation(&xml)).unwrap_or_default();
+        documentation.signature = signature;
+        documentation.container = container;
+        documentation
+    }
+
     /// The `///` lines above a symbol's first declaration, without the
     /// slashes.
     pub(super) fn source_documentation(&self, symbol: SymbolId) -> Option<String> {

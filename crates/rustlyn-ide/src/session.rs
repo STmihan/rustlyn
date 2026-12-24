@@ -1906,6 +1906,58 @@ impl Session {
         }
     }
 
+    /// Looks up the path on disk of a referenced assembly by its file stem,
+    /// file name, or virtual decompiled `.cs` name (e.g. `"Newtonsoft.Json"`,
+    /// `"Newtonsoft.Json.dll"`, `"Newtonsoft.Json.cs"`).
+    #[must_use]
+    pub fn assembly_path(&self, stem_or_name: &str) -> Option<PathBuf> {
+        self.semantic()?.assembly_path(stem_or_name)
+    }
+
+    /// One-line signature description of the metadata symbol at UTF-16 `offset`
+    /// in a decompiled assembly (`dll_path`).
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, when the assembly cannot be read,
+    /// or when `offset` is not on a symbol.
+    pub fn assembly_describe(
+        &self,
+        dll_path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Result<String, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let byte = Utf16Map::new(&surface.text).to_byte(offset);
+        let (_, symbol) = semantic
+            .resolve_assembly_symbol(&surface, dll_path, byte)
+            .ok_or(Refusal::NotAName)?;
+        Ok(semantic.describe(&crate::semantic::Resolved::Symbol(symbol)))
+    }
+
+    /// Signature, container, and XML documentation for the metadata symbol at
+    /// UTF-16 `offset` in a decompiled assembly (`dll_path`).
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, when the assembly cannot be read,
+    /// or when `offset` is not on a symbol.
+    pub fn assembly_documentation(
+        &self,
+        dll_path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Result<crate::semantic::Documentation, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let byte = Utf16Map::new(&surface.text).to_byte(offset);
+        let (_, symbol) = semantic
+            .resolve_assembly_symbol(&surface, dll_path, byte)
+            .ok_or(Refusal::NotAName)?;
+        Ok(semantic.documentation_of_symbol(symbol))
+    }
+
     /// One method's IL, asked for by the token the surface handed out.
     ///
     /// # Errors

@@ -139,34 +139,87 @@ impl Semantic {
             return Some(word);
         }
 
-        let (name, targets) = match &target {
-            Resolved::Symbol(symbol) => (
-                self.search_name(*symbol),
-                self.cascade(*symbol)
-                    .into_iter()
-                    .map(Resolved::Symbol)
-                    .collect::<Vec<_>>(),
-            ),
-            Resolved::Local { name, .. } => (name.clone(), vec![target.clone()]),
-        };
+        match target {
+            Resolved::Local { ref name, .. } => {
+                let names: HashSet<String> = std::iter::once(name.clone()).collect();
+                let targets = [target];
+                let here = view.root.full_text();
+                let mut batch = view.references_to(&names, false, &targets, path, &here);
+                batch.sort_by_key(|reference| reference.span.start());
+                batch.dedup_by(|a, b| a.span == b.span);
+                if !batch.is_empty() && !cancel() {
+                    on_batch(&batch);
+                }
+                Some(word)
+            }
+            Resolved::Symbol(symbol) => {
+                self.references_of_symbol_streaming_with_generated(
+                    symbol,
+                    Some((path, tree, view)),
+                    generated_folders,
+                    cancel,
+                    on_batch,
+                );
+                Some(word)
+            }
+        }
+    }
+
+    /// Streams every reference to an already-resolved `symbol` across the
+    /// project in non-empty, duplicate-free batches, stopping early once
+    /// `cancel` returns true.
+    ///
+    /// Regular project files are scanned before generated files.
+    pub fn references_of_symbol_streaming(
+        &self,
+        symbol: SymbolId,
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[Reference]) + Sync),
+    ) {
+        self.references_of_symbol_streaming_with_generated(symbol, None, &[], cancel, on_batch);
+    }
+
+    pub(crate) fn references_of_symbol_streaming_with_generated(
+        &self,
+        symbol: SymbolId,
+        open_file: Option<(&Path, usize, View<'_>)>,
+        generated_folders: &[PathBuf],
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[Reference]) + Sync),
+    ) {
         if cancel() {
-            return Some(word);
+            return;
+        }
+        // A `private` non-explicit member in a metadata assembly cannot be
+        // referenced from any source file in the project.
+        if self.compilation.is_from_metadata(symbol) {
+            let info = self.compilation.symbols().get(symbol);
+            if info.accessibility == rustlyn_semantics::Accessibility::Private
+                && !info.name.contains('.')
+            {
+                return;
+            }
+        }
+
+        let name = self.search_name(symbol);
+        let targets: Vec<Resolved> = self
+            .cascade(symbol)
+            .into_iter()
+            .map(Resolved::Symbol)
+            .collect();
+        if cancel() {
+            return;
         }
         let creations = targets.iter().any(|target| self.is_made_by_new(target));
         let names: HashSet<String> = std::iter::once(name.clone()).collect();
-        let local = matches!(target, Resolved::Local { .. });
 
-        let indexers: Vec<SymbolId> = if local {
-            Vec::new()
-        } else {
-            targets
-                .iter()
-                .filter_map(|target| match target {
-                    Resolved::Symbol(symbol) if self.is_indexer(*symbol) => Some(*symbol),
-                    _ => None,
-                })
-                .collect()
-        };
+        let indexers: Vec<SymbolId> = targets
+            .iter()
+            .filter_map(|target| match target {
+                Resolved::Symbol(id) if self.is_indexer(*id) => Some(*id),
+                _ => None,
+            })
+            .collect();
         let emitted = (!indexers.is_empty()).then(|| Mutex::new(HashSet::new()));
         let emit_file_batch = |mut batch: Vec<Reference>| {
             if batch.is_empty() || cancel() {
@@ -185,46 +238,51 @@ impl Semantic {
             }
         };
 
-        // Phase 1: current open file first so results appear immediately.
-        let scoped = if local {
-            None
-        } else {
-            match targets.as_slice() {
-                [Resolved::Symbol(symbol)] => self.private_scope_trees(*symbol),
-                _ => None,
-            }
+        let scoped = match targets.as_slice() {
+            [Resolved::Symbol(id)] => self.private_scope_trees(*id),
+            _ => None,
         };
-        let search_open_file = local || scoped.as_ref().is_none_or(|trees| trees.contains(&tree));
-        if search_open_file {
-            if local || view.speculation.is_some() {
-                let here = view.root.full_text();
-                emit_file_batch(view.references_to(&names, creations, &targets, path, &here));
-            } else if let Some(source) = self.compilation.trees().source(tree)
-                && mentions(source.text(), &name, creations)
-            {
-                emit_file_batch(view.references_to(
-                    &names,
-                    creations,
-                    &targets,
-                    path,
-                    source.text(),
-                ));
-            }
-        }
-        drop(view);
 
-        if local || cancel() {
-            return Some(word);
+        // Phase 1: current open file first (when triggered from a source file).
+        let open_tree = if let Some((path, tree, mut view)) = open_file {
+            let search_open_file = scoped.as_ref().is_none_or(|trees| trees.contains(&tree));
+            if search_open_file {
+                if view.speculation.is_some() {
+                    let here = view.root.full_text();
+                    emit_file_batch(view.references_to(&names, creations, &targets, path, &here));
+                } else if let Some(source) = self.compilation.trees().source(tree)
+                    && mentions(source.text(), &name, creations)
+                {
+                    emit_file_batch(view.references_to(
+                        &names,
+                        creations,
+                        &targets,
+                        path,
+                        source.text(),
+                    ));
+                }
+            }
+            drop(view);
+            Some(tree)
+        } else {
+            None
+        };
+
+        if cancel() {
+            return;
         }
 
         // Phase 2 & 3: regular project files first, generated files last.
         let raw_candidates: Vec<usize> = match scoped {
-            Some(trees) => trees.into_iter().filter(|&other| other != tree).collect(),
+            Some(trees) => trees
+                .into_iter()
+                .filter(|&other| Some(other) != open_tree)
+                .collect(),
             None => self
                 .paths
                 .keys()
                 .copied()
-                .filter(|&other| other != tree)
+                .filter(|&other| Some(other) != open_tree)
                 .collect(),
         };
         let mut regular = Vec::with_capacity(raw_candidates.len());
@@ -284,8 +342,6 @@ impl Semantic {
                 }
             }
         }
-
-        Some(word)
     }
 
     /// Whether `symbol` is an indexer.

@@ -326,6 +326,14 @@ impl Semantic {
         })
     }
 
+    /// The declaration places of every implementation of an already-resolved
+    /// `symbol` (e.g. an interface or virtual member from a decompiled DLL).
+    #[must_use]
+    pub fn implementations_of_symbol(&self, symbol: SymbolId) -> Vec<Found> {
+        let symbols = self.implementation_symbols(symbol);
+        self.places_of_all(&symbols)
+    }
+
     /// The symbols [`Self::implementations`] leads to.
     #[must_use]
     pub fn implementation_symbols(&self, symbol: SymbolId) -> Vec<SymbolId> {
