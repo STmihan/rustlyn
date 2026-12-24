@@ -9770,6 +9770,64 @@ class P
 }
 
 #[test]
+fn a_static_explicit_implementation_answers_for_the_interface_it_names() {
+    check(
+        "static_explicit_implementations",
+        r#"
+using System;
+interface IOne<F> where F : IOne<F>
+{
+    static abstract string Empty<A>();
+    static abstract string Name { get; }
+    static abstract F operator +(F a, F b);
+}
+interface ITwo<F> where F : ITwo<F>
+{
+    static abstract string Empty<A>();
+    static abstract string Name { get; }
+    static abstract F operator +(F a, F b);
+}
+interface IBase { static abstract string Of(); }
+interface IDerived : IBase { static string IBase.Of() => "derived"; }
+class Through : IDerived { }
+class Both : IOne<Both>, ITwo<Both>
+{
+    static string IOne<Both>.Empty<A>() => "one";
+    static string ITwo<Both>.Empty<A>() => "two";
+    static string IOne<Both>.Name => "One";
+    static string ITwo<Both>.Name => "Two";
+    static Both IOne<Both>.operator +(Both a, Both b) => null;
+    static Both ITwo<Both>.operator +(Both a, Both b) => a;
+}
+class Mixed : IOne<Mixed>, ITwo<Mixed>
+{
+    public static string Empty<A>() => "public";
+    static string ITwo<Mixed>.Empty<A>() => "two";
+    public static string Name => "Public";
+    static string IOne<Mixed>.Name => "One";
+    public static Mixed operator +(Mixed a, Mixed b) => a;
+    static Mixed IOne<Mixed>.operator +(Mixed a, Mixed b) => null;
+}
+class P
+{
+    static void One<F>(F f) where F : IOne<F> => Console.WriteLine(F.Empty<int>() + F.Name + (f + f == null));
+    static void Two<F>(F f) where F : ITwo<F> => Console.WriteLine(F.Empty<int>() + F.Name + (f + f == null));
+    static string Of<T>() where T : IBase => T.Of();
+    static void Main()
+    {
+        One(new Both());
+        Two(new Both());
+        One(new Mixed());
+        Two(new Mixed());
+        Console.WriteLine(Of<Through>());
+    }
+}
+"#,
+        "oneOneTrue\ntwoTwoFalse\npublicOneTrue\ntwoPublicFalse\nderived\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",
