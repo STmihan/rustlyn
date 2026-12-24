@@ -12953,7 +12953,7 @@ impl Emitter<'_> {
             let Some(declared) = interface.symbol() else {
                 continue;
             };
-            let prefix = symbols.get(declared).name.clone();
+            let prefix = self.explicit_prefix(&interface);
             for member in symbols.get(declared).members.clone() {
                 let symbol = symbols.get(member);
                 let instance = !symbol.modifiers.contains(Modifiers::STATIC);

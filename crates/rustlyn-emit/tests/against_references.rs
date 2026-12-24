@@ -17177,6 +17177,33 @@ static class Program
 }
 
 #[test]
+fn a_forwarder_is_named_for_the_constructed_interface() {
+    // Two constructions of one interface, and two interfaces of one name,
+    // each get a method of their own: `N.I<System.Int32>.M`, as an explicit
+    // implementation is named.
+    check(
+        "ForwarderNames",
+        r#"
+using System;
+using System.Linq;
+using System.Reflection;
+namespace N { public interface I<T> { void M(in int x); } public interface J { void M(in int x); } }
+namespace O { public interface J { void M(in int x); } }
+public class C : N.I<int>, N.I<string>, N.J, O.J { public void M(in int x) { } }
+static class Program
+{
+    static void Main()
+    {
+        var methods = typeof(C).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+        Console.WriteLine(string.Join(" ", methods.Select(m => m.Name).OrderBy(name => name, StringComparer.Ordinal)));
+    }
+}
+"#,
+        "M N.I<System.Int32>.M N.I<System.String>.M N.J.M O.J.M\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.
