@@ -330,7 +330,7 @@ impl BodyBinder<'_> {
     /// property, a call that returns `ref` — held by a `ref` local, so that
     /// the member is called once and the variable read and written where it
     /// was found.
-    fn referenced_variable(
+    pub(super) fn referenced_variable(
         &mut self,
         target: &BoundExpression,
     ) -> (Vec<BoundExpression>, BoundExpression) {
@@ -390,7 +390,7 @@ impl BodyBinder<'_> {
         read
     }
 
-    fn stable_part(
+    pub(super) fn stable_part(
         &mut self,
         place: &BoundExpression,
         prelude: &mut Vec<BoundExpression>,
@@ -420,8 +420,32 @@ impl BodyBinder<'_> {
                     *index = kept;
                 }
             }
+            BoundExpressionKind::Dereference { operand } => {
+                let kept = self.keep_value(operand, prelude);
+                **operand = kept;
+            }
+            _ if self.hands_back_reference(place) => {
+                let (steps, held) = self.referenced_variable(place);
+                prelude.extend(steps);
+                stable = held;
+            }
             _ => return None,
         }
         Some(stable)
+    }
+
+    /// Whether an expression is a call, a property or an indexer that
+    /// returns by reference, and so names a variable.
+    pub(super) fn hands_back_reference(&self, value: &BoundExpression) -> bool {
+        let member = match &value.kind {
+            BoundExpressionKind::Call { method, .. } => *method,
+            BoundExpressionKind::Property { property, .. } => *property,
+            BoundExpressionKind::IndexerAccess { indexer, .. } => *indexer,
+            _ => return false,
+        };
+        matches!(
+            self.binder.type_of(member, &mut Diagnostics::new()),
+            Type::ByRef(_)
+        )
     }
 }

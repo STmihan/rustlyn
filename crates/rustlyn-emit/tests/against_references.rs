@@ -31566,3 +31566,76 @@ class Program
          field\n",
     );
 }
+
+/// `a[i].V += x` with an operator of the type's own: what locates the place
+/// is evaluated once, whatever the struct is held in. The output is
+/// `csc`'s.
+#[test]
+fn a_compound_assignment_through_an_operator_reaches_a_struct_where_it_lives() {
+    check(
+        "CompoundPlaces",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+
+struct Vec
+{
+    public int N;
+    public Vec(int n) { N = n; }
+    public static Vec operator +(Vec a, Vec b) => new Vec(a.N + b.N);
+    public static Vec operator -(Vec a, Vec b) => new Vec(a.N - b.N);
+    public static Vec operator ++(Vec a) => new Vec(a.N + 1);
+    public override string ToString() => $"<{N}>";
+}
+struct Inner { public Vec V; public Vec P { get => V; set => V = value; } public Vec this[int i] { get => V; set => V = value; } }
+struct Pose { public Vec Position; public Inner In; public Vec? Maybe; }
+class Holder { public Pose Pose; public Pose[] Row = new Pose[2]; public Pose[,] Grid = new Pose[2, 2]; public ref Pose Ref { get { Console.Write("R"); return ref Pose; } } }
+class Program
+{
+    static int calls;
+    static int Next() { Console.Write("n"); return calls++ % 2; }
+    static Holder holder = new Holder();
+    static Holder Get() { Console.Write("g"); return holder; }
+    static ref Pose ByRef() { Console.Write("r"); return ref holder.Pose; }
+    static unsafe void Pointers(Vec m)
+    {
+        Pose pose = default; Pose* p = &pose;
+        p->Position += m; (*p).In.V -= m; p[0].Position += m;
+        Console.WriteLine($"{pose.Position} {pose.In.V}");
+    }
+    static async Task Async(Pose[] a, Vec m)
+    {
+        await Task.Yield(); a[Next()].Position -= m; await Task.Yield(); a[Next()].In.V += await Task.FromResult(m);
+        a.AsSpan()[0].In.V -= m;
+        Console.WriteLine($"{a[0].Position} {a[0].In.V} {a[1].Position} {a[1].In.V}");
+    }
+    static void Main()
+    {
+        var m = new Vec(3); var a = new Pose[2];
+        a[Next()].Position -= m; a[Next()].In.V += m; a[0].In.P += m; a[1].In[Next()] += m; a[Next()].Position++;
+        Console.WriteLine($"{a[0].Position} {a[0].In.V} {a[1].Position} {a[1].In.V}");
+        Get().Pose.Position += m; Get().Pose.In.V -= m; Get().Row[Next()].Position += m; Get().Grid[Next(), Next()].In.V += m; Get().Pose.In.P += m;
+        ByRef().Position += m; ByRef().In.V -= m; holder.Ref.Position += m; holder.Ref.In.P -= m;
+        Console.WriteLine($"{holder.Pose.Position} {holder.Pose.In.V} {holder.Row[0].Position} {holder.Row[1].Position} {holder.Grid[0, 1].In.V} {holder.Grid[1, 0].In.V}");
+        Pointers(m); Async(new Pose[2], m).Wait();
+        Span<Pose> span = new Pose[2]; span[Next()].Position += m; span[1].In.V -= m; Console.WriteLine($"{span[0].Position} {span[1].Position} {span[1].In.V}");
+        a[0].Maybe += m; Console.Write(a[0].Maybe.HasValue); a[0].Maybe = m; a[Next() * 0].Maybe += m; Console.WriteLine(a[0].Maybe);
+        Vec?[] maybe = { m, null }; maybe[0] += m; maybe[1] += m; Console.WriteLine($"{maybe[0]} {maybe[1].HasValue}");
+        Console.WriteLine(a[Next()].Position += m);
+        var map = new Dictionary<string, Pose>(); CollectionsMarshal.GetValueRefOrAddDefault(map, "x", out _).Position += m; Console.WriteLine(map["x"].Position);
+    }
+}
+"#,
+        "nnnn<-3> <3> <1> <6>\n\
+         gggngnngrrRR<9> <-6> <3> <0> <0> <3>\n\
+         <6> <-3>\n\
+         nn<0> <0> <-3> <0>\n\
+         n<0> <3> <-3>\n\
+         Falsen<6>\n\
+         <6> False\n\
+         n<4>\n\
+         <3>\n",
+    );
+}
