@@ -28,15 +28,17 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::formats::json::Json;
 use crate::formats::xml::{Reader as Xml, Tag as Element};
+use crate::wire::{Reader as WireReader, Writer as WireWriter};
 
 /// A path with the length and modification time it was seen at.
 type Stamped = (PathBuf, (u64, u128));
 
-/// The files asked about, the stamps of their folders, and the answer kept.
-type KeptListing = (Vec<PathBuf>, Vec<(u64, u128)>, GeneratedListing);
+/// The stamped generated files and the deduplicated answer kept.
+type KeptListing = (Vec<Stamped>, GeneratedListing);
 
 /// Generated files to compile, and for each one kept that others had the same
 /// text as, those others: a generator writes the same file for each assembly
@@ -173,43 +175,67 @@ impl Project {
     /// for instance — and are kept alongside whatever the project files add.
     #[must_use]
     pub fn discover(root: &Path, symbols: &[String]) -> Self {
+        Self::discover_in(root, symbols, None).0
+    }
+
+    /// Works out the project in `root`, optionally reusing on-disk discovery
+    /// caches under `cache_dir`, and also returns Unity's generated-code
+    /// folders so a session need not scan `Library/Bee` again.
+    pub(crate) fn discover_in(
+        root: &Path,
+        symbols: &[String],
+        cache_dir: Option<&Path>,
+    ) -> (Self, Vec<PathBuf>) {
         // Unity writes its project files beside `Assets/`. A Unity project
         // without them there is described by the editor, not by whatever
         // `.csproj` a tool in a subfolder brought: a source generator's
         // project knows nothing of `UnityEngine`, and compiling the game by
         // it leaves every engine type unresolved.
         let finding = rustlyn_semantics::timing::phase("project files");
-        let paths = match unity_root(root) {
-            Some(unity) if !has_project_files(&unity) => Vec::new(),
+        let unity = unity_root(root);
+        let paths = match unity.as_deref() {
+            Some(unity) if !has_project_files(unity) => Vec::new(),
             _ => project_files(root),
         };
         drop(finding);
         let reading = rustlyn_semantics::timing::phase("project read");
+        let mut unity_scan: Option<UnityScan> = None;
         let mut project = if paths.is_empty() {
-            unity_project(root).unwrap_or_else(|| folder_project(root))
+            if let Some(unity) = unity.as_deref() {
+                let scan = UnityScan::run(unity, true);
+                let project = unity_project(unity, &scan);
+                unity_scan = Some(scan);
+                project
+            } else {
+                folder_project(root)
+            }
         } else {
             let mut project = msbuild_project(&paths);
             // Unity compiles everything under `Assets/`, and writes project
             // files only when its editor runs: a script added since is in no
             // `<Compile>` list yet. The files are the truth, the lists a
             // snapshot of them.
-            if unity_root(root).is_some() {
+            if unity.is_some() {
                 project.everything = true;
             }
             project
         };
         drop(reading);
         let generating = rustlyn_semantics::timing::phase("generated files");
+        let mut symbol_set: HashSet<String> = project.symbols.iter().cloned().collect();
         for symbol in symbols {
-            if !project.symbols.contains(symbol) {
+            if symbol_set.insert(symbol.clone()) {
                 project.symbols.push(symbol.clone());
             }
         }
-        if let Some(unity) = unity_root(root) {
+        let mut generated_folders = Vec::new();
+        if let Some(unity) = unity.as_deref() {
+            let scan = unity_scan.unwrap_or_else(|| UnityScan::run(unity, false));
             // Every assembly definition is an assembly, project file or not:
             // Unity writes the files only when an editor asks it to.
-            for name in unity_assembly_names(&unity) {
-                if !project.assemblies.contains(&name) {
+            let mut assembly_set: HashSet<String> = project.assemblies.iter().cloned().collect();
+            for name in scan.assembly_names() {
+                if assembly_set.insert(name.clone()) {
                     project.assemblies.push(name);
                     project
                         .language_versions
@@ -228,17 +254,17 @@ impl Project {
             // it is in: the project files' lists are only as new as the last
             // time Unity wrote them.
             project.owned_files.clear();
-            let owned = unity_ownership(&unity, &project.assemblies);
+            let owned = scan.ownership(unity, &project.assemblies);
             project.owned_folders.extend(owned);
             // What Unity builds is what it has compiled: it writes project
             // files for test assemblies it never compiles too. A definition
             // newer than its last compile is one it has not seen yet, and
             // counts as built. Until Unity has compiled anything, nothing
             // says which it skips.
-            let build = unity_build(&unity);
+            let build = unity_build(unity);
             project.owned_only = true;
             if !build.assemblies.is_empty() {
-                let added = unity_definitions_since(&unity, build.newest);
+                let added = scan.definitions_since(build.newest);
                 // A predefined assembly is compiled once it has a script.
                 project.unbuilt = project
                     .assemblies
@@ -252,6 +278,7 @@ impl Project {
                     .filter_map(|(index, _)| u16::try_from(index).ok())
                     .collect();
             }
+            let unbuilt_set: HashSet<u16> = project.unbuilt.iter().copied().collect();
             // What Unity's last compile of an assembly was given is newer than
             // any project file: its symbols, and which others it referenced.
             let count = project.assemblies.len();
@@ -272,21 +299,19 @@ impl Project {
             // indexes; the project files name them only as far as they are
             // new. Every script there of an assembly Unity builds is
             // compiled.
-            let mut cached = Vec::new();
-            cs_under(&unity.join("Library/PackageCache"), 0, &mut cached);
-            cached.retain(|path| !in_ignored_folder(path));
-            cached.sort();
             let listed: HashSet<&PathBuf> = project.files.iter().collect();
-            let cached: Vec<PathBuf> = cached
-                .into_iter()
-                .filter(|path| !listed.contains(path))
+            let cached: Vec<PathBuf> = scan
+                .package_cache_cs
+                .iter()
+                .filter(|path| !in_ignored_folder(path) && !listed.contains(path))
+                .cloned()
                 .collect();
             let paths: Vec<&Path> = cached.iter().map(PathBuf::as_path).collect();
             let owners = project.owners_of(&paths);
             let built: Vec<PathBuf> = cached
                 .iter()
                 .zip(owners)
-                .filter(|(_, owner)| *owner != u16::MAX && !project.unbuilt.contains(owner))
+                .filter(|(_, owner)| *owner != u16::MAX && !unbuilt_set.contains(owner))
                 .map(|(path, _)| path.clone())
                 .collect();
             project.files.extend(built);
@@ -323,7 +348,7 @@ impl Project {
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| {
-                    u16::try_from(*index).is_ok_and(|index| !project.unbuilt.contains(&index))
+                    u16::try_from(*index).is_ok_and(|index| !unbuilt_set.contains(&index))
                 })
                 .map(|(_, name)| name.to_ascii_lowercase())
                 .collect();
@@ -342,7 +367,7 @@ impl Project {
                     continue;
                 };
                 for symbol in defines {
-                    if !project.symbols.contains(symbol) {
+                    if symbol_set.insert(symbol.clone()) {
                         project.symbols.push(symbol.clone());
                     }
                 }
@@ -362,7 +387,8 @@ impl Project {
             // Tens of thousands of generated files against tens of thousands
             // listed: a search of the list for each took half a minute.
             let mut listed: HashSet<PathBuf> = project.files.iter().cloned().collect();
-            let (generated, copies) = unity_generated_files(&unity);
+            generated_folders = unity_generated_folders(unity);
+            let (generated, copies) = unity_generated_files(&generated_folders, cache_dir);
             for path in generated {
                 if listed.insert(path.clone()) {
                     project.files.push(path);
@@ -378,7 +404,7 @@ impl Project {
         }
         drop(generating);
         project.override_symbols(symbols);
-        project
+        (project, generated_folders)
     }
 
     /// Applies the caller's symbols over what the project files and Unity's
@@ -425,15 +451,21 @@ impl Project {
             .iter()
             .map(|(path, index)| (path.as_path(), *index))
             .collect();
+        // Later entries for the same folder win, matching `max_by_key`.
+        let mut folders: HashMap<&Path, u16> = HashMap::with_capacity(self.owned_folders.len());
+        for (folder, index) in &self.owned_folders {
+            folders.insert(folder.as_path(), *index);
+        }
         paths
             .iter()
             .map(|path| {
                 files.get(path).copied().unwrap_or_else(|| {
-                    self.owned_folders
-                        .iter()
-                        .filter(|(folder, _)| path.starts_with(folder))
-                        .max_by_key(|(folder, _)| folder.components().count())
-                        .map_or(u16::MAX, |(_, index)| *index)
+                    if folders.is_empty() {
+                        return u16::MAX;
+                    }
+                    path.ancestors()
+                        .find_map(|ancestor| folders.get(ancestor).copied())
+                        .unwrap_or(u16::MAX)
                 })
             })
             .collect()
@@ -531,8 +563,8 @@ fn project_files(root: &Path) -> Vec<PathBuf> {
 
 /// Whether `directory` itself holds a solution or a project file.
 fn has_project_files(directory: &Path) -> bool {
-    read_dir(directory).iter().any(|path| {
-        path.is_file()
+    read_dir_kinds(directory).iter().any(|(path, is_dir)| {
+        !is_dir
             && path.extension().is_some_and(|extension| {
                 extension == "sln" || extension == "slnx" || extension == "csproj"
             })
@@ -540,22 +572,40 @@ fn has_project_files(directory: &Path) -> bool {
 }
 
 fn solutions_in(directory: &Path) -> Vec<PathBuf> {
-    let mut solutions: Vec<PathBuf> = read_dir(directory)
+    let mut solutions: Vec<PathBuf> = read_dir_kinds(directory)
         .into_iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "sln" || extension == "slnx")
+        .filter(|(path, is_dir)| {
+            !is_dir
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "sln" || extension == "slnx")
         })
+        .map(|(path, _)| path)
         .collect();
     solutions.sort();
     solutions
 }
 
 fn subdirectories(directory: &Path) -> Vec<PathBuf> {
-    read_dir(directory)
+    read_dir_kinds(directory)
         .into_iter()
-        .filter(|path| path.is_dir() && !is_skipped(path))
+        .filter(|(path, is_dir)| *is_dir && !is_skipped(path))
+        .map(|(path, _)| path)
         .collect()
+}
+
+/// Whether a directory entry is a directory, using `file_type()` so normal
+/// files and folders never pay an extra `stat` syscall on Windows NTFS, while
+/// symlinks and NTFS junctions fall back to following the link.
+pub(crate) fn entry_is_dir(entry: &std::fs::DirEntry) -> Option<bool> {
+    let kind = entry.file_type().ok()?;
+    if kind.is_dir() {
+        Some(true)
+    } else if kind.is_file() {
+        Some(false)
+    } else {
+        Some(entry.path().is_dir())
+    }
 }
 
 /// The entries of a directory with whether each is one, as the listing
@@ -566,8 +616,7 @@ fn read_dir_kinds(directory: &Path) -> Vec<(PathBuf, bool)> {
             entries
                 .filter_map(|entry| {
                     let entry = entry.ok()?;
-                    let directory = entry.file_type().ok()?.is_dir()
-                        || (entry.file_type().ok()?.is_symlink() && entry.path().is_dir());
+                    let directory = entry_is_dir(&entry)?;
                     Some((entry.path(), directory))
                 })
                 .collect()
@@ -575,16 +624,195 @@ fn read_dir_kinds(directory: &Path) -> Vec<(PathBuf, bool)> {
         .unwrap_or_default()
 }
 
-/// A file's length and modification time.
-pub(crate) fn stamp_of(path: &Path) -> (u64, u128) {
-    let metadata = std::fs::metadata(path).ok();
+/// Length and modification time from metadata already read.
+pub(crate) fn stamp_from_metadata(metadata: &std::fs::Metadata) -> (u64, u128) {
     (
-        metadata.as_ref().map_or(0, std::fs::Metadata::len),
+        metadata.len(),
         metadata
-            .and_then(|metadata| metadata.modified().ok())
+            .modified()
+            .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |since| since.as_nanos()),
     )
+}
+
+/// Length and modification time of a directory entry, avoiding an extra
+/// `stat` syscall on Windows NTFS for regular files.
+pub(crate) fn entry_stamp(entry: &std::fs::DirEntry, is_regular: bool) -> (u64, u128) {
+    let metadata = if is_regular {
+        entry.metadata().ok()
+    } else {
+        std::fs::metadata(entry.path()).ok()
+    };
+    metadata.as_ref().map_or((0, 0), stamp_from_metadata)
+}
+
+/// A file's length and modification time.
+pub(crate) fn stamp_of(path: &Path) -> (u64, u128) {
+    std::fs::metadata(path)
+        .ok()
+        .as_ref()
+        .map_or((0, 0), stamp_from_metadata)
+}
+
+/// Runs `work` for every index in `0..count` across worker threads with the
+/// default OS stack, returning answers in index order.
+pub(crate) fn parallel_io<T: Send>(count: usize, work: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let threads = rustlyn_semantics::parallel::threads().min(count);
+    if threads <= 1 {
+        return (0..count).map(work).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<(usize, T)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .name("rustlyn-io".into())
+                    .spawn_scoped(scope, || {
+                        let mut done = Vec::new();
+                        loop {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            if index >= count {
+                                break;
+                            }
+                            done.push((index, work(index)));
+                        }
+                        done
+                    })
+                    .expect("an io worker thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap_or_default())
+            .collect()
+    });
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, value)| value).collect()
+}
+
+/// Walks directory trees starting from `seeds` (`(directory, depth, tag)`) in
+/// parallel using `entry.file_type()`. `visit` returns whether to descend into
+/// a directory entry.
+fn walk_dirs_parallel<S, I, F>(seeds: Vec<(PathBuf, usize, u8)>, init: I, visit: F) -> Vec<S>
+where
+    S: Send,
+    I: Fn() -> S + Sync,
+    F: Fn(&mut S, &std::fs::DirEntry, PathBuf, bool, usize, u8) -> bool + Sync,
+{
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    let threads = rustlyn_semantics::parallel::threads();
+    if threads <= 1 {
+        let mut local = init();
+        let mut stack = seeds;
+        while let Some((dir, depth, tag)) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Some(is_dir) = entry_is_dir(&entry) else {
+                    continue;
+                };
+                let path = entry.path();
+                if is_dir {
+                    if visit(&mut local, &entry, path.clone(), true, depth, tag) {
+                        stack.push((path, depth + 1, tag));
+                    }
+                } else {
+                    visit(&mut local, &entry, path, false, depth, tag);
+                }
+            }
+        }
+        return vec![local];
+    }
+
+    struct WalkState {
+        pending: Vec<(PathBuf, usize, u8)>,
+        active: usize,
+    }
+    let queue = std::sync::Mutex::new(WalkState {
+        pending: seeds,
+        active: 0,
+    });
+    let ready = std::sync::Condvar::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let queue = &queue;
+                let ready = &ready;
+                let init = &init;
+                let visit = &visit;
+                std::thread::Builder::new()
+                    .name("rustlyn-walk".into())
+                    .spawn_scoped(scope, move || {
+                        let mut local = init();
+                        let mut subdirs = Vec::new();
+                        loop {
+                            let mut current = loop {
+                                let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(item) = state.pending.pop() {
+                                    state.active += 1;
+                                    break item;
+                                }
+                                if state.active == 0 {
+                                    ready.notify_all();
+                                    return local;
+                                }
+                                state = ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                            };
+                            loop {
+                                let (dir, depth, tag) = current;
+                                subdirs.clear();
+                                if let Ok(entries) = std::fs::read_dir(&dir) {
+                                    for entry in entries.flatten() {
+                                        let Some(is_dir) = entry_is_dir(&entry) else {
+                                            continue;
+                                        };
+                                        let path = entry.path();
+                                        if is_dir {
+                                            if visit(
+                                                &mut local,
+                                                &entry,
+                                                path.clone(),
+                                                true,
+                                                depth,
+                                                tag,
+                                            ) {
+                                                subdirs.push((path, depth + 1, tag));
+                                            }
+                                        } else {
+                                            visit(&mut local, &entry, path, false, depth, tag);
+                                        }
+                                    }
+                                }
+                                if subdirs.is_empty() {
+                                    let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                    state.active -= 1;
+                                    if state.pending.is_empty() && state.active == 0 {
+                                        ready.notify_all();
+                                    }
+                                    break;
+                                }
+                                let keep = subdirs.pop().expect("non-empty");
+                                if !subdirs.is_empty() {
+                                    let mut state = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                    state.pending.append(&mut subdirs);
+                                    ready.notify_all();
+                                }
+                                current = keep;
+                            }
+                        }
+                    })
+                    .expect("a walk worker thread")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("walk worker"))
+            .collect()
+    })
 }
 
 fn read_dir(directory: &Path) -> Vec<PathBuf> {
@@ -616,8 +844,8 @@ pub fn csproj_files(root: &Path) -> Vec<PathBuf> {
 }
 
 fn walk_projects(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    for path in read_dir(directory) {
-        if path.is_dir() {
+    for (path, is_dir) in read_dir_kinds(directory) {
+        if is_dir {
             if depth < 4 && !is_skipped(&path) {
                 walk_projects(&path, depth + 1, found);
             }
@@ -844,8 +1072,8 @@ fn compile_items(directory: &Path, include: &str) -> Vec<PathBuf> {
 }
 
 fn files_matching(directory: &Path, name: &str, recursive: bool, found: &mut Vec<PathBuf>) {
-    for path in read_dir(directory) {
-        if path.is_dir() {
+    for (path, is_dir) in read_dir_kinds(directory) {
+        if is_dir {
             if recursive && !is_skipped(&path) {
                 files_matching(&path, name, recursive, found);
             }
@@ -895,8 +1123,8 @@ impl ProjectFile {
         // share: `<ImplicitUsings>`, `<Using>` items, the frameworks.
         // A condition there may ask which framework is being built, and
         // the project says: the first it names, as for its symbols.
-        let own_frameworks: Vec<String> = Xml::new(&text)
-            .elements()
+        let elements = Xml::new(&text).elements();
+        let own_frameworks: Vec<String> = elements
             .iter()
             .filter(|element| matches!(element.name, "TargetFramework" | "TargetFrameworks"))
             .filter_map(|element| element.text.clone())
@@ -911,8 +1139,7 @@ impl ProjectFile {
         let framework = own_frameworks.first().cloned().unwrap_or_default();
         // Only the SDK reads them, and makes `global using`s: a Unity
         // project's files are of the old kind, whatever lies above them.
-        let sdk = Xml::new(&text)
-            .elements()
+        let sdk = elements
             .iter()
             .any(|element| element.name == "Project" && element.attribute("Sdk").is_some());
         if sdk && let Some(props) = nearest_above(&project.directory, "Directory.Build.props") {
@@ -922,8 +1149,7 @@ impl ProjectFile {
         if !own_frameworks.is_empty() {
             project.frameworks.clear();
         }
-        let xml = Xml::new(&text);
-        for element in xml.elements() {
+        for element in elements {
             match element.name {
                 "Project" => {
                     project.sdk = element.attribute("Sdk").map(str::to_string);
@@ -1259,10 +1485,11 @@ fn msbuild_project(paths: &[PathBuf]) -> Project {
 }
 
 fn msbuild_project_read(paths: &[PathBuf]) -> Project {
-    let files: Vec<ProjectFile> = paths
-        .iter()
-        .filter_map(|path| ProjectFile::read(path))
-        .collect();
+    let files: Vec<ProjectFile> =
+        parallel_io(paths.len(), |index| ProjectFile::read(&paths[index]))
+            .into_iter()
+            .flatten()
+            .collect();
 
     // An assembly the project builds from source is not also a reference:
     // Unity's project files point at `Library/ScriptAssemblies/X.dll` for the
@@ -1278,13 +1505,14 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut roots = Vec::new();
     let mut compile = Vec::new();
     let mut generated = String::new();
+    let mut seen_symbols: HashSet<String> = HashSet::new();
     let mut seen_usings = HashSet::new();
     for file in &files {
         for path in &file.hint_paths {
             references.add(path, &built);
         }
         for symbol in file.defines.iter().cloned().chain(file.implicit_defines()) {
-            if !symbols.contains(&symbol) {
+            if seen_symbols.insert(symbol.clone()) {
                 symbols.push(symbol);
             }
         }
@@ -1442,6 +1670,7 @@ fn framework_rank(framework: &str) -> (u32, u32, u32) {
 struct References {
     paths: Vec<PathBuf>,
     names: HashSet<String>,
+    missing: HashSet<PathBuf>,
 }
 
 impl References {
@@ -1450,12 +1679,15 @@ impl References {
             return;
         };
         let name = stem.to_string_lossy().to_ascii_lowercase();
-        if built.contains(&name) || !path.is_file() {
+        if built.contains(&name) || self.names.contains(&name) || self.missing.contains(path) {
             return;
         }
-        if self.names.insert(name) {
-            self.paths.push(path.to_path_buf());
+        if !path.is_file() {
+            self.missing.insert(path.to_path_buf());
+            return;
         }
+        self.names.insert(name);
+        self.paths.push(path.to_path_buf());
     }
 }
 
@@ -1534,7 +1766,7 @@ fn dotnet_roots() -> Vec<PathBuf> {
             roots.push(PathBuf::from(path));
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         roots.push(PathBuf::from(home).join(".dotnet"));
     }
     for path in [
@@ -1616,7 +1848,9 @@ fn netstandard_references(framework: &str) -> Option<Vec<PathBuf>> {
         }
     }
     let home = PathBuf::from(std::env::var_os("NUGET_PACKAGES").or_else(|| {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".nuget/packages").into())
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|home| PathBuf::from(home).join(".nuget/packages").into())
     })?);
     for version in read_dir(&home.join("netstandard.library")) {
         let directory = version.join("build/netstandard2.0/ref");
@@ -1639,34 +1873,12 @@ fn dlls_in(directory: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn dlls_under(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    for path in read_dir(directory) {
-        if path.is_dir() {
-            if depth < 8 && !is_skipped(&path) {
-                dlls_under(&path, depth + 1, found);
-            }
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
-        {
-            found.push(path);
-        }
-    }
-}
-
-fn cs_under(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    for path in read_dir(directory) {
-        if path.is_dir() {
-            if depth < 16 && !is_skipped(&path) {
-                cs_under(&path, depth + 1, found);
-            }
-        } else if path.extension().is_some_and(|extension| extension == "cs") {
-            found.push(path);
-        }
-    }
-}
-
 // MARK: - Unity
+
+/// Magic header and version for the on-disk cache of deduplicated Unity
+/// generated files (`<cache_dir>/generated-files.bin`).
+const GENERATED_CACHE_MAGIC: &[u8] = b"rln-gen-1";
+const GENERATED_CACHE_VERSION: u32 = 1;
 
 /// Where Unity leaves what its source generators wrote.
 ///
@@ -1680,38 +1892,36 @@ fn unity_generated_folders(unity: &Path) -> Vec<PathBuf> {
     let mut folders = vec![unity.join("Temp/GeneratedCode")];
     let mut responses = Vec::new();
     rsp_under(&unity.join("Library/Bee"), 0, &mut responses);
+    responses.sort_by(|a, b| a.0.cmp(&b.0));
     // The response files change when Unity compiles: until then, what they
     // say is what they said.
-    let stamps: Vec<(PathBuf, (u64, u128))> = responses
-        .iter()
-        .map(|response| (response.clone(), stamp_of(response)))
-        .collect();
     static KEPT: std::sync::Mutex<Option<(Vec<Stamped>, Vec<PathBuf>)>> =
         std::sync::Mutex::new(None);
     if let Ok(kept) = KEPT.lock()
         && let Some((kept_stamps, answer)) = kept.as_ref()
-        && *kept_stamps == stamps
+        && *kept_stamps == responses
         && answer.first() == folders.first()
     {
         return answer.clone();
     }
-    let answer = unity_generated_folders_read(folders.remove(0), responses, unity);
+    let paths: Vec<PathBuf> = responses.iter().map(|(path, _)| path.clone()).collect();
+    let answer = unity_generated_folders_read(folders.remove(0), &paths, unity);
     if let Ok(mut kept) = KEPT.lock() {
-        *kept = Some((stamps, answer.clone()));
+        *kept = Some((responses, answer.clone()));
     }
     answer
 }
 
 fn unity_generated_folders_read(
     first: PathBuf,
-    responses: Vec<PathBuf>,
+    responses: &[PathBuf],
     unity: &Path,
 ) -> Vec<PathBuf> {
-    let mut folders = vec![first];
-    for response in responses {
-        let Ok(text) = std::fs::read_to_string(&response) else {
-            continue;
+    let per_file: Vec<Vec<PathBuf>> = parallel_io(responses.len(), |index| {
+        let Ok(text) = std::fs::read_to_string(&responses[index]) else {
+            return Vec::new();
         };
+        let mut found = Vec::new();
         for argument in text.split(['\n', '\r']) {
             let argument = argument.trim();
             let Some(rest) = argument
@@ -1727,7 +1937,17 @@ fn unity_generated_folders_read(
             } else {
                 unity.join(folder)
             };
-            if !folders.contains(&folder) {
+            if !found.contains(&folder) {
+                found.push(folder);
+            }
+        }
+        found
+    });
+    let mut folders = vec![first];
+    let mut seen: HashSet<PathBuf> = folders.iter().cloned().collect();
+    for list in per_file {
+        for folder in list {
+            if seen.insert(folder.clone()) {
                 folders.push(folder);
             }
         }
@@ -1735,16 +1955,103 @@ fn unity_generated_folders_read(
     folders
 }
 
-/// The response files Unity's build writes for the compiler.
-fn rsp_under(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    for (path, is_dir) in read_dir_kinds(directory) {
+/// The compiler response files Unity's build writes, skipping `.mvfrm.rsp`
+/// and `.dll.rsp` auxiliary manifests that never carry compiler flags.
+fn rsp_under(directory: &Path, depth: usize, found: &mut Vec<Stamped>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let path = entry.path();
+        let is_dir = kind.is_dir() || (!kind.is_file() && path.is_dir());
         if is_dir {
             if depth < 3 {
                 rsp_under(&path, depth + 1, found);
             }
         } else if path.extension().is_some_and(|extension| extension == "rsp") {
-            found.push(path);
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.ends_with(".mvfrm.rsp") || name.ends_with(".dll.rsp") {
+                continue;
+            }
+            let stamp = entry_stamp(&entry, kind.is_file());
+            found.push((path, stamp));
         }
+    }
+}
+
+/// Persisted state for [`unity_generated_files`].
+struct GeneratedDiskCache {
+    /// Sorted by path: `(path, (len, modified_ns), content_hash)`.
+    entries: Vec<(PathBuf, (u64, u128), u64)>,
+    listing: GeneratedListing,
+}
+
+fn generated_cache_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("generated-files.bin")
+}
+
+fn read_generated_cache(cache_dir: &Path) -> Option<GeneratedDiskCache> {
+    let bytes = std::fs::read(generated_cache_path(cache_dir)).ok()?;
+    let mut reader = WireReader::new(&bytes);
+    if reader.bytes()? != GENERATED_CACHE_MAGIC || reader.u32()? != GENERATED_CACHE_VERSION {
+        return None;
+    }
+    let entries = reader.seq(|r| {
+        let path = PathBuf::from(r.string()?);
+        let len = r.u64()?;
+        let modified = r.u128()?;
+        let hash = r.u64()?;
+        Some((path, (len, modified), hash))
+    })?;
+    let kept = reader.seq(|r| r.string().map(PathBuf::from))?;
+    let copies = reader.seq(|r| {
+        let first = PathBuf::from(r.string()?);
+        let copy = PathBuf::from(r.string()?);
+        Some((first, copy))
+    })?;
+    if !reader.is_done() {
+        return None;
+    }
+    Some(GeneratedDiskCache {
+        entries,
+        listing: (kept, copies),
+    })
+}
+
+fn write_generated_cache(
+    cache_dir: &Path,
+    entries: &[(PathBuf, (u64, u128), u64)],
+    listing: &GeneratedListing,
+) {
+    let path = generated_cache_path(cache_dir);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let mut writer = WireWriter::new();
+    writer.bytes(GENERATED_CACHE_MAGIC);
+    writer.u32(GENERATED_CACHE_VERSION);
+    writer.seq(entries, |w, (path, (len, modified), hash)| {
+        w.str(&path.to_string_lossy());
+        w.u64(*len);
+        w.u128(*modified);
+        w.u64(*hash);
+    });
+    writer.seq(&listing.0, |w, path| w.str(&path.to_string_lossy()));
+    writer.seq(&listing.1, |w, (first, copy)| {
+        w.str(&first.to_string_lossy());
+        w.str(&copy.to_string_lossy());
+    });
+    let partial = path.with_extension(format!("{}.partial", std::process::id()));
+    if std::fs::write(&partial, writer.finish()).is_ok()
+        && std::fs::rename(&partial, &path).is_err()
+    {
+        let _ = std::fs::remove_file(&partial);
     }
 }
 
@@ -1755,71 +2062,161 @@ fn rsp_under(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
 /// it runs on would declare everything in it as many times. The same text
 /// is kept once; different text declaring the same name in two assemblies
 /// is not told apart, and shows as the duplicate it would be in one.
-fn unity_generated_files(unity: &Path) -> GeneratedListing {
-    let mut files = Vec::new();
-    for folder in unity_generated_folders(unity) {
-        generated_under(&folder, 0, &mut files);
-    }
-    files.sort();
-    files.dedup();
-    // Telling copies apart means reading every file, tens of thousands in a
-    // large project, on every compile: the answer is kept for as long as no
-    // file is added, removed or written.
-    // A file added, removed or renamed changes its folder's time; one
-    // written again in place changes only its own, and a copy is a copy
-    // still.
-    let mut folders: Vec<PathBuf> = files
+fn unity_generated_files(folders: &[PathBuf], cache_dir: Option<&Path>) -> GeneratedListing {
+    let seeds: Vec<(PathBuf, usize, u8)> = folders
         .iter()
-        .filter_map(|path| path.parent().map(Path::to_path_buf))
+        .filter(|folder| folder.is_dir())
+        .map(|folder| (folder.clone(), 0, 0))
         .collect();
-    folders.sort();
-    folders.dedup();
-    let stamps: Vec<(u64, u128)> = folders.iter().map(|folder| stamp_of(folder)).collect();
+    if seeds.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let parts = walk_dirs_parallel(
+        seeds,
+        Vec::<Stamped>::new,
+        |local, entry, path, is_dir, depth, _| {
+            if is_dir {
+                // Unlike the project walk, no folder name is skipped: an assembly
+                // may be called anything.
+                return depth < 8;
+            }
+            if path.extension().is_some_and(|extension| extension == "cs") {
+                let is_regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+                local.push((path, entry_stamp(entry, is_regular)));
+            }
+            false
+        },
+    );
+    let mut stamped: Vec<Stamped> = parts.into_iter().flatten().collect();
+    stamped.sort_by(|a, b| a.0.cmp(&b.0));
+    stamped.dedup_by(|a, b| a.0 == b.0);
+    if stamped.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let all_have_mtime = stamped.iter().all(|(_, (_, modified))| *modified != 0);
     static KEPT: std::sync::Mutex<Option<KeptListing>> = std::sync::Mutex::new(None);
-    if let Ok(kept) = KEPT.lock()
-        && let Some((paths, kept_stamps, answer)) = kept.as_ref()
-        && *paths == files
-        && *kept_stamps == stamps
+    if all_have_mtime
+        && let Ok(kept) = KEPT.lock()
+        && let Some((kept_stamps, answer)) = kept.as_ref()
+        && *kept_stamps == stamped
     {
         return answer.clone();
     }
-    let listed = files.clone();
-    let mut seen: HashMap<Vec<u8>, PathBuf> = HashMap::new();
-    let mut copies = Vec::new();
-    files.retain(|path| {
-        let Ok(bytes) = std::fs::read(path) else {
-            return false;
+
+    let disk = cache_dir.and_then(read_generated_cache);
+    if all_have_mtime
+        && let Some(cached) = &disk
+        && cached.entries.len() == stamped.len()
+        && cached
+            .entries
+            .iter()
+            .zip(&stamped)
+            .all(|((c_path, c_stamp, _), (path, stamp))| c_path == path && c_stamp == stamp)
+    {
+        if let Ok(mut kept) = KEPT.lock() {
+            *kept = Some((stamped, cached.listing.clone()));
+        }
+        return cached.listing.clone();
+    }
+
+    let known_hashes: HashMap<PathBuf, ((u64, u128), u64)> = disk
+        .map(|cached| {
+            cached
+                .entries
+                .into_iter()
+                .map(|(path, stamp, hash)| (path, (stamp, hash)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut hashes: Vec<Option<u64>> = vec![None; stamped.len()];
+    let mut missing: Vec<usize> = Vec::new();
+    for (index, (path, stamp)) in stamped.iter().enumerate() {
+        if stamp.1 != 0
+            && let Some(&(cached_stamp, hash)) = known_hashes.get(path)
+            && cached_stamp == *stamp
+        {
+            hashes[index] = Some(hash);
+        } else {
+            missing.push(index);
+        }
+    }
+    if !missing.is_empty() {
+        let computed: Vec<Option<u64>> = parallel_io(missing.len(), |i| {
+            let path = &stamped[missing[i]].0;
+            let bytes = std::fs::read(path).ok()?;
+            Some(crate::fingerprint::hash(&bytes))
+        });
+        for (i, hash) in computed.into_iter().enumerate() {
+            hashes[missing[i]] = hash;
+        }
+    }
+
+    // Group readable files by `(len, hash)`. Unique buckets never need byte
+    // comparison; buckets with >= 2 files verify exact byte equality in
+    // parallel so memory stays bounded to one bucket per worker.
+    let mut buckets: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    let mut cache_entries: Vec<(PathBuf, (u64, u128), u64)> = Vec::with_capacity(stamped.len());
+    for (index, ((path, stamp), hash)) in stamped.iter().zip(&hashes).enumerate() {
+        let Some(hash) = *hash else {
+            continue;
         };
-        match seen.get(&bytes) {
-            Some(first) => {
-                copies.push((first.clone(), path.clone()));
-                false
-            }
-            None => {
-                seen.insert(bytes, path.clone());
-                true
+        cache_entries.push((path.clone(), *stamp, hash));
+        buckets.entry((stamp.0, hash)).or_default().push(index);
+    }
+
+    let mut keep_flags = vec![false; stamped.len()];
+    let mut collisions: Vec<Vec<usize>> = Vec::new();
+    for indices in buckets.into_values() {
+        if indices.len() == 1 {
+            keep_flags[indices[0]] = true;
+        } else {
+            collisions.push(indices);
+        }
+    }
+    let resolved = parallel_io(collisions.len(), |bucket| {
+        let indices = &collisions[bucket];
+        let mut distinct: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+        let mut kept_indices = Vec::new();
+        let mut bucket_copies = Vec::new();
+        for &index in indices {
+            let path = &stamped[index].0;
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            if let Some((_, first)) = distinct.iter().find(|(known, _)| *known == bytes) {
+                bucket_copies.push((first.clone(), path.clone()));
+            } else {
+                distinct.push((bytes, path.clone()));
+                kept_indices.push(index);
             }
         }
+        (kept_indices, bucket_copies)
     });
-    let answer = (files, copies);
-    if let Ok(mut kept) = KEPT.lock() {
-        *kept = Some((listed, stamps, answer.clone()));
+    let mut copies: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (kept_indices, bucket_copies) in resolved {
+        for index in kept_indices {
+            keep_flags[index] = true;
+        }
+        copies.extend(bucket_copies);
+    }
+    copies.sort_by(|a, b| a.1.cmp(&b.1));
+    let kept_files: Vec<PathBuf> = stamped
+        .iter()
+        .zip(keep_flags)
+        .filter(|(_, keep)| *keep)
+        .map(|((path, _), _)| path.clone())
+        .collect();
+    let answer = (kept_files, copies);
+
+    if let Some(cache_dir) = cache_dir {
+        write_generated_cache(cache_dir, &cache_entries, &answer);
+    }
+    if all_have_mtime && let Ok(mut kept) = KEPT.lock() {
+        *kept = Some((stamped, answer.clone()));
     }
     answer
-}
-
-/// `.cs` files under a folder of generated code. Unlike the project walk,
-/// no folder name is skipped: an assembly may be called anything.
-fn generated_under(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    for (path, is_dir) in read_dir_kinds(directory) {
-        if is_dir {
-            if depth < 8 {
-                generated_under(&path, depth + 1, found);
-            }
-        } else if path.extension().is_some_and(|extension| extension == "cs") {
-            found.push(path);
-        }
-    }
 }
 
 /// Every C# file under `directory`, at any depth.
@@ -1848,29 +2245,323 @@ pub fn is_generated(folders: &[PathBuf], path: &Path) -> bool {
     folders.iter().any(|folder| path.starts_with(folder))
 }
 
+/// Zone tags carried by [`UnityScan`] during its single parallel walk so each
+/// entry knows which Unity tree it belongs to without `Path::starts_with`.
+const ZONE_ASSETS: u8 = 1;
+const ZONE_PACKAGES: u8 = 2;
+const ZONE_PACKAGE_CACHE: u8 = 4;
+const ZONE_OTHER: u8 = 8;
+
+/// Parsed `.asmdef` metadata gathered in one pass.
+struct AsmdefInfo {
+    folder: PathBuf,
+    name: String,
+    guid: Option<String>,
+    modified: Option<std::time::SystemTime>,
+}
+
+/// Everything Unity discovery needs from `Assets/`, `Packages/`,
+/// `Library/PackageCache/`, and non-skipped top-level folders, collected in
+/// a single parallel directory walk without per-file `stat` syscalls.
+struct UnityScan {
+    definitions: Vec<AsmdefInfo>,
+    references: Vec<(PathBuf, String)>,
+    editor_dirs: Vec<PathBuf>,
+    package_cache_cs: Vec<PathBuf>,
+    dlls: Vec<PathBuf>,
+}
+
+impl UnityScan {
+    fn run(unity: &Path, collect_dlls: bool) -> Self {
+        let assets = unity.join("Assets");
+        let packages = unity.join("Packages");
+        let package_cache = unity.join("Library/PackageCache");
+
+        let mut seeds: Vec<(PathBuf, usize, u8)> = Vec::new();
+        let mut root_markers: Vec<(PathBuf, bool, u8, Option<std::time::SystemTime>)> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(unity) {
+            for entry in entries.flatten() {
+                let Some(is_dir) = entry_is_dir(&entry) else {
+                    continue;
+                };
+                let path = entry.path();
+                if is_dir {
+                    if is_skipped(&path) {
+                        continue;
+                    }
+                    if path == assets {
+                        seeds.push((path, 0, ZONE_ASSETS));
+                    } else if path == packages {
+                        seeds.push((path, 0, ZONE_PACKAGES));
+                    } else {
+                        seeds.push((path, 1, ZONE_OTHER));
+                    }
+                } else if let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str)
+                    && matches!(ext, "asmdef" | "asmref")
+                {
+                    let is_asmdef = ext == "asmdef";
+                    let modified = is_asmdef
+                        .then(|| entry.metadata().ok().and_then(|meta| meta.modified().ok()))
+                        .flatten();
+                    root_markers.push((path, is_asmdef, ZONE_OTHER, modified));
+                }
+            }
+        }
+        if package_cache.is_dir() {
+            seeds.push((package_cache, 0, ZONE_PACKAGE_CACHE));
+        }
+
+        #[derive(Default)]
+        struct ScanPart {
+            markers: Vec<(PathBuf, bool, u8, Option<std::time::SystemTime>)>,
+            editor_dirs: Vec<PathBuf>,
+            package_cache_cs: Vec<PathBuf>,
+            dlls: Vec<PathBuf>,
+        }
+
+        let parts = walk_dirs_parallel(
+            seeds,
+            ScanPart::default,
+            |local, entry, path, is_dir, depth, tag| {
+                if is_dir {
+                    if is_skipped(&path) {
+                        return false;
+                    }
+                    if tag == ZONE_ASSETS
+                        && depth <= 16
+                        && path.file_name().is_some_and(|name| name == "Editor")
+                    {
+                        local.editor_dirs.push(path);
+                    }
+                    return depth < 16;
+                }
+                let Some(ext) = path.extension().and_then(std::ffi::OsStr::to_str) else {
+                    return false;
+                };
+                match ext {
+                    "cs" if tag == ZONE_PACKAGE_CACHE => {
+                        local.package_cache_cs.push(path);
+                    }
+                    "asmdef" => {
+                        let modified = entry.metadata().ok().and_then(|meta| meta.modified().ok());
+                        local.markers.push((path, true, tag, modified));
+                    }
+                    "asmref" => {
+                        local.markers.push((path, false, tag, None));
+                    }
+                    _ if collect_dlls
+                        && depth <= 8
+                        && (tag & (ZONE_ASSETS | ZONE_PACKAGES | ZONE_PACKAGE_CACHE)) != 0
+                        && ext.eq_ignore_ascii_case("dll") =>
+                    {
+                        local.dlls.push(path);
+                    }
+                    _ => {}
+                }
+                false
+            },
+        );
+
+        let mut markers = root_markers;
+        let mut editor_dirs = Vec::new();
+        let mut package_cache_cs = Vec::new();
+        let mut dlls = Vec::new();
+        for part in parts {
+            markers.extend(part.markers);
+            editor_dirs.extend(part.editor_dirs);
+            package_cache_cs.extend(part.package_cache_cs);
+            dlls.extend(part.dlls);
+        }
+        markers.sort_by(|a, b| a.0.cmp(&b.0));
+        editor_dirs.sort();
+        package_cache_cs.sort();
+        dlls.sort();
+
+        enum ParsedMarker {
+            Def(AsmdefInfo),
+            Ref(PathBuf, String),
+        }
+        let parsed: Vec<Option<ParsedMarker>> = parallel_io(markers.len(), |index| {
+            let (path, is_asmdef, _, modified) = &markers[index];
+            let text = std::fs::read_to_string(path).ok()?;
+            let json = Json::parse(text.as_bytes())?;
+            let folder = path.parent()?.to_path_buf();
+            if *is_asmdef {
+                let name = json.get("name").and_then(Json::as_str)?.to_string();
+                let meta =
+                    std::fs::read_to_string(path.with_extension("asmdef.meta")).unwrap_or_default();
+                let guid = meta
+                    .lines()
+                    .find_map(|line| line.strip_prefix("guid:"))
+                    .map(|guid| guid.trim().to_string());
+                Some(ParsedMarker::Def(AsmdefInfo {
+                    folder,
+                    name,
+                    guid,
+                    modified: *modified,
+                }))
+            } else {
+                let reference = json.get("reference").and_then(Json::as_str)?.to_string();
+                Some(ParsedMarker::Ref(folder, reference))
+            }
+        });
+
+        let mut definitions = Vec::new();
+        let mut references = Vec::new();
+        for item in parsed.into_iter().flatten() {
+            match item {
+                ParsedMarker::Def(def) => definitions.push(def),
+                ParsedMarker::Ref(folder, reference) => references.push((folder, reference)),
+            }
+        }
+
+        // Keep only `Editor` folders under `Assets` that are neither claimed
+        // by an `.asmdef`/`.asmref` nor nested inside another `Editor` folder.
+        let defined: HashSet<&Path> = definitions
+            .iter()
+            .map(|def| def.folder.as_path())
+            .chain(references.iter().map(|(folder, _)| folder.as_path()))
+            .collect();
+        let editor_dirs = editor_dirs
+            .into_iter()
+            .filter(|dir| {
+                let mut cursor = Some(dir.as_path());
+                while let Some(ancestor) = cursor {
+                    if ancestor == assets {
+                        break;
+                    }
+                    if defined.contains(ancestor) {
+                        return false;
+                    }
+                    if ancestor != dir.as_path()
+                        && ancestor.file_name().is_some_and(|name| name == "Editor")
+                    {
+                        return false;
+                    }
+                    cursor = ancestor.parent();
+                }
+                true
+            })
+            .collect();
+
+        Self {
+            definitions,
+            references,
+            editor_dirs,
+            package_cache_cs,
+            dlls,
+        }
+    }
+
+    /// The assemblies a Unity project compiles: the predefined ones, and one
+    /// for each assembly definition anywhere in the project or its packages
+    /// (including local packages referenced via `file:` outside `Packages/`).
+    fn assembly_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = [
+            "Assembly-CSharp",
+            "Assembly-CSharp-Editor",
+            "Assembly-CSharp-firstpass",
+            "Assembly-CSharp-Editor-firstpass",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let mut seen: HashSet<String> = names.iter().cloned().collect();
+        for def in &self.definitions {
+            if seen.insert(def.name.clone()) {
+                names.push(def.name.clone());
+            }
+        }
+        names
+    }
+
+    /// The assembly definitions written after `since`: ones Unity has not
+    /// compiled yet, which it will.
+    fn definitions_since(&self, since: Option<std::time::SystemTime>) -> HashSet<String> {
+        let Some(since) = since else {
+            return HashSet::new();
+        };
+        self.definitions
+            .iter()
+            .filter(|def| def.modified.is_some_and(|written| written > since))
+            .map(|def| def.name.clone())
+            .collect()
+    }
+
+    /// The folders whose scripts go into each of `assemblies`, as Unity
+    /// decides: an assembly definition takes the folder it is in, an assembly
+    /// reference adds its folder to the definition it names, and what is left
+    /// under `Assets/` goes into the predefined assemblies — the editor ones
+    /// for an `Editor` folder, the first-pass ones under `Plugins` and
+    /// `Standard Assets`.
+    fn ownership(&self, unity: &Path, assemblies: &[String]) -> Vec<(PathBuf, u16)> {
+        let index_of: HashMap<&str, u16> = assemblies
+            .iter()
+            .enumerate()
+            .filter_map(|(at, known)| Some((known.as_str(), u16::try_from(at).ok()?)))
+            .collect();
+        let mut by_guid: HashMap<&str, &str> = HashMap::new();
+        for def in &self.definitions {
+            if let Some(guid) = &def.guid {
+                by_guid.insert(guid.as_str(), def.name.as_str());
+            }
+        }
+        let mut owned: Vec<(PathBuf, u16)> = Vec::new();
+        for def in &self.definitions {
+            if let Some(&index) = index_of.get(def.name.as_str()) {
+                owned.push((def.folder.clone(), index));
+            }
+        }
+        for (folder, reference) in &self.references {
+            let name = reference
+                .strip_prefix("GUID:")
+                .and_then(|guid| by_guid.get(guid).copied())
+                .unwrap_or(reference.as_str());
+            if let Some(&index) = index_of.get(name) {
+                owned.push((folder.clone(), index));
+            }
+        }
+        // The predefined assemblies, for what no definition took.
+        let assets = unity.join("Assets");
+        if let Some(&index) = index_of.get("Assembly-CSharp") {
+            owned.push((assets.clone(), index));
+        }
+        let first_pass_dirs: [PathBuf; 3] =
+            ["Plugins", "Standard Assets", "Pro Standard Assets"].map(|first| assets.join(first));
+        if let Some(&index) = index_of.get("Assembly-CSharp-firstpass") {
+            for dir in &first_pass_dirs {
+                owned.push((dir.clone(), index));
+            }
+        }
+        for folder in &self.editor_dirs {
+            let first_pass = first_pass_dirs.iter().any(|dir| folder.starts_with(dir));
+            let name = if first_pass {
+                "Assembly-CSharp-Editor-firstpass"
+            } else {
+                "Assembly-CSharp-Editor"
+            };
+            if let Some(&index) = index_of.get(name) {
+                owned.push((folder.clone(), index));
+            }
+        }
+        owned
+    }
+}
+
 /// A Unity project that has never had its project files written.
 ///
 /// It compiles everything under `Assets/` and every package, against the
 /// engine of the editor it was last opened with — which is the editor's own
 /// `Managed/` folder (see `unity_managed`) and the .NET Standard it ships.
-fn unity_project(root: &Path) -> Option<Project> {
-    let project = unity_root(root)?;
-
+fn unity_project(project: &Path, scan: &UnityScan) -> Project {
     let built = HashSet::new();
     let mut references = References::default();
     // Plugins the project carries: precompiled, so they are references.
-    let mut plugins = Vec::new();
-    dlls_under(&project.join("Assets"), 0, &mut plugins);
-    dlls_under(&project.join("Packages"), 0, &mut plugins);
-    let cache = project.join("Library/PackageCache");
-    dlls_under(&cache, 0, &mut plugins);
-    plugins.sort();
     // An editor-only native plugin has no metadata and is dropped when read;
     // what is left is managed.
-    for path in &plugins {
+    for path in &scan.dlls {
         references.add(path, &built);
     }
-    if let Some(contents) = unity_editor_contents(&project) {
+    if let Some(contents) = unity_editor_contents(project) {
         let managed = unity_managed(&contents).unwrap_or_else(|| contents.join("Managed"));
         for path in dlls_in(&managed.join("UnityEngine"))
             .iter()
@@ -1897,18 +2588,20 @@ fn unity_project(root: &Path) -> Option<Project> {
 
     // Package sources live in the package cache, which no editor indexes: it
     // is generated. They are compiled all the same.
-    let mut files = Vec::new();
-    cs_under(&cache, 0, &mut files);
-    files.retain(|path| {
-        !path.components().any(|component| {
-            let name = component.as_os_str().to_string_lossy();
-            name.ends_with('~') || name == "Tests"
+    let files: Vec<PathBuf> = scan
+        .package_cache_cs
+        .iter()
+        .filter(|path| {
+            !path.components().any(|component| {
+                let name = component.as_os_str().to_string_lossy();
+                name.ends_with('~') || name == "Tests"
+            })
         })
-    });
-    files.sort();
-    let assemblies = unity_assembly_names(&project);
+        .cloned()
+        .collect();
+    let assemblies = scan.assembly_names();
 
-    Some(Project {
+    Project {
         kind: ProjectKind::Unity,
         projects: 0,
         roots: Vec::new(),
@@ -1929,38 +2622,7 @@ fn unity_project(root: &Path) -> Option<Project> {
         assemblies,
         owned_files: Vec::new(),
         owned_folders: Vec::new(),
-    })
-}
-
-/// The assemblies a Unity project compiles: the predefined ones, and one
-/// for each assembly definition in it or in its packages.
-fn unity_assembly_names(project: &Path) -> Vec<String> {
-    let mut names: Vec<String> = [
-        "Assembly-CSharp",
-        "Assembly-CSharp-Editor",
-        "Assembly-CSharp-firstpass",
-        "Assembly-CSharp-Editor-firstpass",
-    ]
-    .map(str::to_string)
-    .to_vec();
-    let mut definitions = Vec::new();
-    // The folders `unity_ownership` looks in: a package may lie anywhere in
-    // the repository, named by `file:` in the manifest.
-    asmdefs_under(project, 0, &mut definitions);
-    asmdefs_under(&project.join("Library/PackageCache"), 0, &mut definitions);
-    definitions.sort();
-    for path in definitions {
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        if let Some(name) = Json::parse(text.as_bytes())
-            .and_then(|json| json.get("name").and_then(Json::as_str).map(str::to_string))
-            && !names.contains(&name)
-        {
-            names.push(name);
-        }
     }
-    names
 }
 
 /// What Unity's last compile of each assembly was given: its symbols and
@@ -1985,38 +2647,52 @@ struct UnityBuild {
     newest: Option<std::time::SystemTime>,
 }
 
+fn is_bee_artifact_ref(reference: &str) -> bool {
+    reference.contains("Library/Bee/artifacts/") || reference.contains("Library\\Bee\\artifacts\\")
+}
+
 fn unity_build(unity: &Path) -> UnityBuild {
-    let mut newest_of: HashMap<String, (PathBuf, std::time::SystemTime)> = HashMap::new();
-    for dag in read_dir(&unity.join("Library/Bee/artifacts")) {
-        if dag.extension().is_none_or(|extension| extension != "dag") {
+    let mut newest_of: HashMap<String, (PathBuf, (u64, u128), std::time::SystemTime)> =
+        HashMap::new();
+    for (dag, is_dir) in read_dir_kinds(&unity.join("Library/Bee/artifacts")) {
+        if !is_dir || dag.extension().is_none_or(|extension| extension != "dag") {
             continue;
         }
-        for file in read_dir(&dag) {
-            let name = file
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        let Ok(entries) = std::fs::read_dir(&dag) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
             let Some(assembly) = name.strip_suffix(".rsp") else {
                 continue;
             };
             if assembly.ends_with(".mvfrm") || assembly.ends_with(".dll") {
                 continue;
             }
-            let written = std::fs::metadata(&file)
-                .and_then(|meta| meta.modified())
+            let is_regular = entry.file_type().is_ok_and(|kind| kind.is_file());
+            let metadata = if is_regular {
+                entry.metadata().ok()
+            } else {
+                std::fs::metadata(entry.path()).ok()
+            };
+            let written = metadata
+                .as_ref()
+                .and_then(|meta| meta.modified().ok())
                 .unwrap_or(std::time::UNIX_EPOCH);
+            let stamp = metadata.as_ref().map_or((0, 0), stamp_from_metadata);
             if newest_of
                 .get(assembly)
-                .is_none_or(|(_, known)| *known < written)
+                .is_none_or(|(_, _, known)| *known < written)
             {
-                newest_of.insert(assembly.to_string(), (file, written));
+                newest_of.insert(assembly.to_string(), (entry.path(), stamp, written));
             }
         }
     }
     // Reading them is a few megabytes; they change only when Unity compiles.
     let mut stamps: Vec<Stamped> = newest_of
         .values()
-        .map(|(path, _)| (path.clone(), stamp_of(path)))
+        .map(|(path, stamp, _)| (path.clone(), *stamp))
         .collect();
     stamps.sort();
     static KEPT: std::sync::Mutex<Option<(Vec<Stamped>, UnityBuild)>> = std::sync::Mutex::new(None);
@@ -2026,18 +2702,33 @@ fn unity_build(unity: &Path) -> UnityBuild {
     {
         return build.clone();
     }
-    let mut build = UnityBuild {
-        newest: newest_of.values().map(|(_, written)| *written).max(),
-        ..UnityBuild::default()
-    };
-    for (assembly, (path, _)) in &newest_of {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
+    let mut entries: Vec<(String, PathBuf, std::time::SystemTime)> = newest_of
+        .into_iter()
+        .map(|(assembly, (path, _, written))| (assembly, path, written))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    struct ParsedRsp {
+        assembly: String,
+        defines: Vec<String>,
+        references: Vec<String>,
+        metadata: Vec<String>,
+        warnings: WarningOptions,
+        nullable: bool,
+        generated: Vec<PathBuf>,
+        plugin_candidates: Vec<PathBuf>,
+    }
+
+    let parsed: Vec<Option<ParsedRsp>> = parallel_io(entries.len(), |index| {
+        let (assembly, path, _) = &entries[index];
+        let text = std::fs::read_to_string(path).ok()?;
         let mut defines = Vec::new();
         let mut references = Vec::new();
         let mut metadata = Vec::new();
         let mut warnings = WarningOptions::default();
+        let mut nullable = false;
+        let mut generated = Vec::new();
+        let mut plugin_candidates = Vec::new();
         for line in text.lines() {
             let line = line.trim();
             if let Some(folder) = line
@@ -2050,17 +2741,13 @@ fn unity_build(unity: &Path) -> UnityBuild {
                 } else {
                     unity.join(folder)
                 };
-                build.generated.push((assembly.clone(), folder));
+                generated.push(folder);
             }
             if let Some(setting) = line
                 .strip_prefix("-nullable:")
                 .or_else(|| line.strip_prefix("/nullable:"))
             {
-                if nullable_annotations(setting) {
-                    build.nullable.insert(assembly.clone());
-                } else {
-                    build.nullable.remove(assembly);
-                }
+                nullable = nullable_annotations(setting);
             }
             if let Some(level) = line
                 .strip_prefix("-warn:")
@@ -2093,23 +2780,17 @@ fn unity_build(unity: &Path) -> UnityBuild {
                 // Another assembly of the project is referenced as Unity
                 // built it: `Library/Bee/artifacts/<dag>/<Name>.ref.dll`.
                 let reference = reference.trim().trim_matches('"');
-                // A precompiled assembly: one of the project's own files, or
-                // the engine's — `Unity.CompilationPipeline.Common`, which
-                // only an IL post-processor of a package references and no
-                // project file names.
-                if !reference.contains("Library/Bee/artifacts/") {
+                if !is_bee_artifact_ref(reference) {
                     let path = Path::new(reference);
                     let path = if path.is_absolute() {
                         path.to_path_buf()
                     } else {
                         unity.join(reference)
                     };
-                    if path.is_file() {
-                        build.plugins.push(path);
-                    }
+                    plugin_candidates.push(path);
                 }
-                if reference.contains("Library/Bee/artifacts/")
-                    && let Some(file) = reference.rsplit('/').next()
+                if is_bee_artifact_ref(reference)
+                    && let Some(file) = reference.rsplit(['/', '\\']).next()
                     && let Some(name) = file
                         .strip_suffix(".ref.dll")
                         .or_else(|| file.strip_suffix(".dll"))
@@ -2122,173 +2803,56 @@ fn unity_build(unity: &Path) -> UnityBuild {
                 }
             }
         }
-        build.metadata.insert(assembly.clone(), metadata);
-        build.warnings.insert(assembly.clone(), warnings);
+        Some(ParsedRsp {
+            assembly: assembly.clone(),
+            defines,
+            references,
+            metadata,
+            warnings,
+            nullable,
+            generated,
+            plugin_candidates,
+        })
+    });
+
+    let mut build = UnityBuild {
+        newest: entries.iter().map(|(_, _, written)| *written).max(),
+        ..UnityBuild::default()
+    };
+    let mut candidate_set: HashSet<PathBuf> = HashSet::new();
+    for item in parsed.into_iter().flatten() {
+        for folder in item.generated {
+            build.generated.push((item.assembly.clone(), folder));
+        }
+        if item.nullable {
+            build.nullable.insert(item.assembly.clone());
+        }
+        candidate_set.extend(item.plugin_candidates);
+        build.metadata.insert(item.assembly.clone(), item.metadata);
+        build.warnings.insert(item.assembly.clone(), item.warnings);
         build
             .assemblies
-            .insert(assembly.clone(), (defines, references));
+            .insert(item.assembly, (item.defines, item.references));
     }
+    // Check each unique precompiled assembly once (in parallel) rather than
+    // repeating `is_file()` across every `.rsp` that references it.
+    let mut candidates: Vec<PathBuf> = candidate_set.into_iter().collect();
+    candidates.sort();
+    let existing = parallel_io(candidates.len(), |index| candidates[index].is_file());
+    build.plugins = candidates
+        .into_iter()
+        .zip(existing)
+        .filter_map(|(path, exists)| exists.then_some(path))
+        .collect();
+
     if let Ok(mut kept) = KEPT.lock() {
         *kept = Some((stamps, build.clone()));
     }
     build
 }
 
-/// The assembly definitions written after `since`: ones Unity has not
-/// compiled yet, which it will.
-fn unity_definitions_since(unity: &Path, since: Option<std::time::SystemTime>) -> HashSet<String> {
-    let Some(since) = since else {
-        return HashSet::new();
-    };
-    let mut markers = Vec::new();
-    asmdefs_under(unity, 0, &mut markers);
-    asmdefs_under(&unity.join("Library/PackageCache"), 0, &mut markers);
-    markers
-        .into_iter()
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "asmdef")
-        })
-        .filter(|path| {
-            std::fs::metadata(path)
-                .and_then(|meta| meta.modified())
-                .is_ok_and(|written| written > since)
-        })
-        .filter_map(|path| {
-            let json = Json::parse(&std::fs::read(&path).ok()?)?;
-            json.get("name").and_then(Json::as_str).map(str::to_string)
-        })
-        .collect()
-}
-
 /// The C# Unity compiles scripts as, 2021.2 to 6000.
 const UNITY_LANGUAGE_VERSION: &str = "9.0";
-
-/// The folders whose scripts go into each of `assemblies`, as Unity
-/// decides: an assembly definition takes the folder it is in, an assembly
-/// reference adds its folder to the definition it names, and what is left
-/// under `Assets/` goes into the predefined assemblies — the editor ones
-/// for an `Editor` folder, the first-pass ones under `Plugins` and
-/// `Standard Assets`.
-fn unity_ownership(unity: &Path, assemblies: &[String]) -> Vec<(PathBuf, u16)> {
-    let index_of = |name: &str| {
-        assemblies
-            .iter()
-            .position(|known| known == name)
-            .and_then(|at| u16::try_from(at).ok())
-    };
-    let mut markers = Vec::new();
-    asmdefs_under(unity, 0, &mut markers);
-    asmdefs_under(&unity.join("Library/PackageCache"), 0, &mut markers);
-    // An `.asmref` names its definition by the GUID in the definition's
-    // `.meta`, or by its name.
-    let mut by_guid: HashMap<String, String> = HashMap::new();
-    let mut definitions: Vec<(PathBuf, String)> = Vec::new();
-    let mut references: Vec<(PathBuf, String)> = Vec::new();
-    for path in &markers {
-        let Some(json) = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| Json::parse(text.as_bytes()))
-        else {
-            continue;
-        };
-        let Some(folder) = path.parent() else {
-            continue;
-        };
-        if path
-            .extension()
-            .is_some_and(|extension| extension == "asmdef")
-        {
-            let Some(name) = json.get("name").and_then(Json::as_str) else {
-                continue;
-            };
-            let meta =
-                std::fs::read_to_string(path.with_extension("asmdef.meta")).unwrap_or_default();
-            if let Some(guid) = meta.lines().find_map(|line| line.strip_prefix("guid:")) {
-                by_guid.insert(guid.trim().to_string(), name.to_string());
-            }
-            definitions.push((folder.to_path_buf(), name.to_string()));
-        } else if let Some(reference) = json.get("reference").and_then(Json::as_str) {
-            references.push((folder.to_path_buf(), reference.to_string()));
-        }
-    }
-    let mut owned: Vec<(PathBuf, u16)> = Vec::new();
-    for (folder, name) in &definitions {
-        if let Some(index) = index_of(name) {
-            owned.push((folder.clone(), index));
-        }
-    }
-    for (folder, reference) in &references {
-        let name = reference
-            .strip_prefix("GUID:")
-            .and_then(|guid| by_guid.get(guid))
-            .map_or(reference.as_str(), String::as_str);
-        if let Some(index) = index_of(name) {
-            owned.push((folder.clone(), index));
-        }
-    }
-    // The predefined assemblies, for what no definition took.
-    let defined: Vec<PathBuf> = definitions
-        .iter()
-        .map(|(folder, _)| folder.clone())
-        .chain(references.iter().map(|(folder, _)| folder.clone()))
-        .collect();
-    let assets = unity.join("Assets");
-    if let Some(index) = index_of("Assembly-CSharp") {
-        owned.push((assets.clone(), index));
-    }
-    for first in ["Plugins", "Standard Assets", "Pro Standard Assets"] {
-        if let Some(index) = index_of("Assembly-CSharp-firstpass") {
-            owned.push((assets.join(first), index));
-        }
-    }
-    let mut editors = Vec::new();
-    editor_folders(&assets, &defined, 0, &mut editors);
-    for folder in editors {
-        let first_pass = ["Plugins", "Standard Assets", "Pro Standard Assets"]
-            .iter()
-            .any(|first| folder.starts_with(assets.join(first)));
-        let name = if first_pass {
-            "Assembly-CSharp-Editor-firstpass"
-        } else {
-            "Assembly-CSharp-Editor"
-        };
-        if let Some(index) = index_of(name) {
-            owned.push((folder, index));
-        }
-    }
-    owned
-}
-
-/// Every `Editor` folder under `directory` that no assembly definition
-/// takes.
-fn editor_folders(directory: &Path, defined: &[PathBuf], depth: usize, found: &mut Vec<PathBuf>) {
-    for path in read_dir(directory) {
-        if !path.is_dir() || is_skipped(&path) || depth > 16 || defined.contains(&path) {
-            continue;
-        }
-        if path.file_name().is_some_and(|name| name == "Editor") {
-            found.push(path);
-        } else {
-            editor_folders(&path, defined, depth + 1, found);
-        }
-    }
-}
-
-fn asmdefs_under(directory: &Path, depth: usize, found: &mut Vec<PathBuf>) {
-    for path in read_dir(directory) {
-        if path.is_dir() {
-            if depth < 16 && !is_skipped(&path) {
-                asmdefs_under(&path, depth + 1, found);
-            }
-        } else if path
-            .extension()
-            .is_some_and(|extension| extension == "asmdef" || extension == "asmref")
-        {
-            found.push(path);
-        }
-    }
-}
 
 /// The Unity project at `root`, or in the one folder under it that holds
 /// one — a game's repository often has the project a level down.
@@ -2339,9 +2903,10 @@ fn unity_editor_contents(project: &Path) -> Option<PathBuf> {
         .trim()
         .to_string();
     let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default();
-    [
+    let mut candidates = vec![
         PathBuf::from(format!(
             "/Applications/Unity/Hub/Editor/{version}/Unity.app/Contents"
         )),
@@ -2351,9 +2916,15 @@ fn unity_editor_contents(project: &Path) -> Option<PathBuf> {
         home.join(format!("Unity/Hub/Editor/{version}/Editor/Data")),
         PathBuf::from(format!("/opt/unity/Editor/{version}/Editor/Data")),
         PathBuf::from("/Applications/Unity/Unity.app/Contents"),
-    ]
-    .into_iter()
-    .find(|contents| unity_managed(contents).is_some())
+    ];
+    if let Some(programs) = std::env::var_os("ProgramFiles") {
+        let programs = PathBuf::from(programs);
+        candidates.push(programs.join(format!("Unity/Hub/Editor/{version}/Editor/Data")));
+        candidates.push(programs.join("Unity/Editor/Data"));
+    }
+    candidates
+        .into_iter()
+        .find(|contents| unity_managed(contents).is_some())
 }
 
 /// The folder of an editor's `Contents` that holds the engine's assemblies.
@@ -2424,10 +2995,11 @@ pub fn compiled_files(project: &Project, paths: &[PathBuf]) -> Vec<PathBuf> {
     } else {
         Vec::new()
     };
+    let unbuilt: HashSet<u16> = project.unbuilt.iter().copied().collect();
     for (index, path) in paths.iter().enumerate() {
         let built = owners
             .get(index)
-            .is_none_or(|owner| *owner != u16::MAX && !project.unbuilt.contains(owner));
+            .is_none_or(|owner| *owner != u16::MAX && !unbuilt.contains(owner));
         if path.extension().is_some_and(|extension| extension == "cs")
             && project.compiles(path)
             && built
@@ -2439,7 +3011,7 @@ pub fn compiled_files(project: &Project, paths: &[PathBuf]) -> Vec<PathBuf> {
     // What a project file names is compiled too, but for an assembly Unity
     // does not build.
     let named: Vec<&Path> = project.files.iter().map(PathBuf::as_path).collect();
-    let named_owners = if project.unbuilt.is_empty() {
+    let named_owners = if unbuilt.is_empty() {
         Vec::new()
     } else {
         project.owners_of(&named)
@@ -2447,7 +3019,7 @@ pub fn compiled_files(project: &Project, paths: &[PathBuf]) -> Vec<PathBuf> {
     for (index, path) in project.files.iter().enumerate() {
         let built = named_owners
             .get(index)
-            .is_none_or(|owner| !project.unbuilt.contains(owner));
+            .is_none_or(|owner| !unbuilt.contains(owner));
         if built && seen.insert(path) {
             files.push(path.clone());
         }
@@ -3280,6 +3852,140 @@ mod tests {
                 PathBuf::from("/p/App/A.cs"),
                 PathBuf::from("/p/Legacy/Old.cs")
             ]
+        );
+    }
+
+    #[test]
+    fn unity_scan_handles_editor_folders_asmrefs_and_windows_rsp_slashes() {
+        let dir = TempDir::new("unity-scan-edges");
+        dir.write(
+            "ProjectSettings/ProjectVersion.txt",
+            "m_EditorVersion: 2022.3.76f1\n",
+        );
+        dir.write("Assets/Game.cs", "class Game {}");
+        dir.write("Assets/Editor/Ed.cs", "class Ed {}");
+        dir.write("Assets/Editor/Nested/Editor/Ed2.cs", "class Ed2 {}");
+        dir.write("Assets/Plugins/Sub/Editor/PlugEd.cs", "class PlugEd {}");
+        dir.write("Assets/MyLib/MyLib.asmdef", r#"{"name":"MyLib"}"#);
+        dir.write(
+            "Assets/MyLib/MyLib.asmdef.meta",
+            "fileFormatVersion: 2\nguid: abcdef123456\n",
+        );
+        // An Editor folder inside an asmdef belongs to MyLib, not Assembly-CSharp-Editor.
+        dir.write("Assets/MyLib/Editor/LibEd.cs", "class LibEd {}");
+        dir.write(
+            "Assets/Extra/Extra.asmref",
+            r#"{"reference":"GUID:abcdef123456"}"#,
+        );
+        dir.write("Assets/Extra/Extra.cs", "class Extra {}");
+        // Windows backslashes in `-r:` reference to a Bee artifact.
+        dir.write(
+            "Library/Bee/artifacts/1.dag/Assembly-CSharp.rsp",
+            "-r:\"Library\\Bee\\artifacts\\1.dag\\MyLib.ref.dll\"\n",
+        );
+        dir.write("Library/Bee/artifacts/1.dag/MyLib.rsp", "-define:MYLIB\n");
+        // Auxiliary `.mvfrm.rsp` files must be ignored.
+        dir.write(
+            "Library/Bee/artifacts/1.dag/MyLib.dll.mvfrm.rsp",
+            "Library\\Bee\\artifacts\\mvdfrm\\Something.mvfrm\n",
+        );
+
+        let project = Project::discover(&dir.0, &[]);
+        let index = |name: &str| {
+            u16::try_from(
+                project
+                    .assemblies
+                    .iter()
+                    .position(|known| known == name)
+                    .unwrap_or_else(|| panic!("missing assembly {name}: {:?}", project.assemblies)),
+            )
+            .unwrap()
+        };
+        let check_files = [
+            dir.0.join("Assets/Game.cs"),
+            dir.0.join("Assets/Editor/Ed.cs"),
+            dir.0.join("Assets/Editor/Nested/Editor/Ed2.cs"),
+            dir.0.join("Assets/Plugins/Sub/Editor/PlugEd.cs"),
+            dir.0.join("Assets/MyLib/Editor/LibEd.cs"),
+            dir.0.join("Assets/Extra/Extra.cs"),
+        ];
+        let refs: Vec<&Path> = check_files.iter().map(PathBuf::as_path).collect();
+        let owners = project.owners_of(&refs);
+        assert_eq!(owners[0], index("Assembly-CSharp"));
+        assert_eq!(owners[1], index("Assembly-CSharp-Editor"));
+        assert_eq!(owners[2], index("Assembly-CSharp-Editor"));
+        assert_eq!(owners[3], index("Assembly-CSharp-Editor-firstpass"));
+        assert_eq!(owners[4], index("MyLib"));
+        assert_eq!(owners[5], index("MyLib"));
+        assert_eq!(
+            project.assembly_references[usize::from(index("Assembly-CSharp"))],
+            vec![index("MyLib")]
+        );
+    }
+
+    #[test]
+    fn generated_files_disk_cache_survives_restarts_and_detects_in_place_edits() {
+        let dir = TempDir::new("gen-disk-cache");
+        let cache = dir.0.join(".cache");
+        dir.write(
+            "ProjectSettings/ProjectVersion.txt",
+            "m_EditorVersion: 6000.0.0f1\n",
+        );
+        dir.write("Assets/Player.cs", "class Player {}");
+        let shared = "public static class Shared { public static int X = 1; }\n";
+        let g1 = dir.write("Temp/GeneratedCode/A/Shared.g.cs", shared);
+        let g2 = dir.write("Temp/GeneratedCode/B/Shared.g.cs", shared);
+
+        let (first, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        assert!(generated_cache_path(&cache).is_file());
+        assert_eq!(
+            first
+                .files
+                .iter()
+                .filter(|path| path.ends_with("Shared.g.cs"))
+                .count(),
+            1
+        );
+        assert!(first.files.contains(&g1));
+        assert!(!first.files.contains(&g2));
+
+        // Second discovery reads back cleanly from the disk cache.
+        let (second, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        assert_eq!(first.files, second.files);
+        assert_eq!(first.shared_files, second.shared_files);
+
+        // Corrupting the disk cache falls back to recomputing.
+        std::fs::write(generated_cache_path(&cache), b"corrupt").expect("write");
+        let (recovered, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        assert_eq!(first.files, recovered.files);
+
+        // Overwriting `g2` in place with different length/content invalidates
+        // the cache so both distinct generated files are now compiled.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::fs::write(
+            &g2,
+            "public static class SharedB { public static int Y = 2; }\n",
+        )
+        .expect("rewrite");
+        let (updated, _) = Project::discover_in(&dir.0, &[], Some(&cache));
+        assert!(updated.files.contains(&g1));
+        assert!(updated.files.contains(&g2));
+    }
+
+    #[test]
+    fn owners_of_picks_deepest_folder_and_last_duplicate() {
+        let mut project = folder_project(Path::new("/nowhere"));
+        project.owned_folders = vec![
+            (PathBuf::from("/p/Assets"), 0),
+            (PathBuf::from("/p/Assets/Sub"), 1),
+            (PathBuf::from("/p/Assets/Sub"), 2),
+        ];
+        let a = PathBuf::from("/p/Assets/A.cs");
+        let b = PathBuf::from("/p/Assets/Sub/B.cs");
+        let c = PathBuf::from("/p/Other/C.cs");
+        assert_eq!(
+            project.owners_of(&[a.as_path(), b.as_path(), c.as_path()]),
+            vec![0, 2, u16::MAX]
         );
     }
 }

@@ -1727,17 +1727,19 @@ namespace Game {
 
     #[test]
     fn a_loaded_extension_type_ref_survives_a_snapshot_round_trip() {
-        let mut writer = Writer::default();
+        let mut bytes = Vec::new();
         let loaded = TypeSyntaxRef::loaded(SymbolId(42));
-        writer.option_type_ref(Some(loaded));
         let source = TypeSyntaxRef(Location::new(3, TextSpan::new(10, 5)));
-        writer.option_type_ref(Some(source));
-        writer.option_type_ref(None);
+        {
+            let mut writer = Writer::new(&mut bytes);
+            writer.option_type_ref(Some(loaded));
+            writer.option_type_ref(Some(source));
+            writer.option_type_ref(None);
+            writer.finish().expect("write to Vec");
+        }
 
-        let mut reader = Reader {
-            bytes: &writer.bytes,
-            at: 0,
-        };
+        let mut cursor = std::io::Cursor::new(bytes.as_slice());
+        let mut reader = Reader::new(&mut cursor, bytes.len());
         let read_loaded = reader
             .option_type_ref()
             .expect("loaded ref reads back")
@@ -1745,6 +1747,6 @@ namespace Game {
         assert_eq!(read_loaded.loaded_symbol(), Some(SymbolId(42)));
         assert_eq!(reader.option_type_ref(), Some(Some(source)));
         assert_eq!(reader.option_type_ref(), Some(None));
-        assert_eq!(reader.at, writer.bytes.len());
+        assert!(reader.is_eof());
     }
 }
