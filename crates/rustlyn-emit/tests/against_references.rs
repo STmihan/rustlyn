@@ -17108,10 +17108,71 @@ static class Program
         IMap<string, int> shared = new Shared<string>();
         shared["x"] = 5;
         Console.WriteLine(map[3] + " " + shared["x"]);
+        Console.WriteLine(typeof(Map<int, int>).GetMethod("get_Item").IsVirtual);
     }
 }
 "#,
-        "three 6\n",
+        "three 6\nFalse\n",
+    );
+}
+
+#[test]
+fn an_interface_is_answered_by_a_method_of_a_base_class_the_runtime_cannot_find() {
+    // The base's `in` has no modifier where the interface's has one, or the
+    // member is static and has no slot: the class that lists the interface
+    // calls the base's from a method of its own, generic where the base's
+    // is, with its constraints said in the class's terms.
+    check(
+        "InheritedInForwarder",
+        r#"
+using System;
+using System.Collections.Generic;
+public interface IEq<T> { }
+public struct Eq : IEq<int> { }
+public interface I<T>
+{
+    void M(in T x);
+    int F<U>(in T x, U u) where U : struct, IEq<T>;
+    T this[in T key] { get; set; }
+    int Default(in T x) => 0;
+}
+public class Base<TOther, T>
+{
+    T held;
+    public void M(in T x) => Console.WriteLine("Base.M " + x);
+    public int F<U>(in T x, U u) where U : struct, IEq<T> => 5;
+    public T this[in T key] { get => held; set => held = value; }
+    public int Default(in T x) => 7;
+}
+public class Middle<T> : Base<string, T> { }
+public class Derived<T> : Middle<T>, I<T> { public void M(string other, int more) { } public void M(long other) { } }
+public interface IStatic<T> where T : IStatic<T>
+{
+    static abstract int N { get; }
+    static abstract int Add(int x);
+    static abstract int Count<U>(in U u);
+    static virtual int Own => 1;
+}
+public class Statics { public static int N => 2; public static int Add(int x) => x + 1; public static int Count<U>(in U u) => 4; }
+public class E : Statics, IStatic<E> { public static int Own => 3; }
+public interface IConvert { List<TOut> ConvertAll<TOut>(Converter<int, TOut> converter); }
+public class Numbers : List<int>, IConvert { }
+static class Program
+{
+    static string Ask<T>() where T : IStatic<T> => T.N + " " + T.Add(9) + " " + T.Count("u") + " " + T.Own;
+    static void Main()
+    {
+        I<int> i = new Derived<int>();
+        i.M(1);
+        i[2] = 8;
+        Console.WriteLine(i.F(1, new Eq()) + " " + i[2] + " " + i.Default(1));
+        Console.WriteLine(Ask<E>());
+        IConvert numbers = new Numbers { 1, 2 };
+        Console.WriteLine(string.Join(",", numbers.ConvertAll(x => "n" + x)));
+    }
+}
+"#,
+        "Base.M 1\n5 8 7\n2 10 4 3\nn1,n2\n",
     );
 }
 

@@ -982,6 +982,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 });
                 let target = match setter {
                     None => this.method_token_on(*implementation, through.as_ref())?,
+                    Some(setter) if through.is_some() => {
+                        this.forwarded_token(*implementation, through.as_ref(), *setter)?
+                    }
                     Some(setter) => {
                         let planned = if *setter {
                             &this.emitter.setters
@@ -1012,8 +1015,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     && (modifiers.contains(Modifiers::VIRTUAL)
                         || modifiers.contains(Modifiers::ABSTRACT)
                         || modifiers.contains(Modifiers::OVERRIDE));
-                let arguments = method.parameters.len();
-                for position in 0..=arguments {
+                let target = this.forwarded_instantiation(target, method)?;
+                let arguments = method.parameters.len() + usize::from(method.instance);
+                for position in 0..arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
                 }
                 let pushes = usize::from(!matches!(method.return_type, Type::Void));
@@ -1022,7 +1026,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 } else {
                     Instruction::Call(target)
                 };
-                this.stream.call_effect(call, arguments + 1, pushes);
+                this.stream.call_effect(call, arguments, pushes);
             }
             // A written class constructor runs the field initializers first:
             // C# says they happen before its body, and there is only one
