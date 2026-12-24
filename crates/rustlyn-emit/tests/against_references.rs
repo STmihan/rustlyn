@@ -31687,3 +31687,43 @@ class Program
          s0 s2 s3 4\n",
     );
 }
+
+/// `async` lambdas pass over the overloads whose delegate returns anything
+/// but a task (§12.19.3). The output is `csc`'s.
+#[test]
+fn an_async_lambda_is_for_a_delegate_that_returns_a_task() {
+    check(
+        "AsyncLambdaOverloads",
+        r#"
+using System;
+using System.Threading.Tasks;
+
+class Box<A> { }
+class Program
+{
+    static int Of(Func<int> f) => 1;
+    static int Of(Func<Task<int>> f) => 2;
+    static int Run(Action a) => 1;
+    static int Run(Func<Task> a) => 2;
+    static int Lift<A>(Func<int, Box<A>> f) => 1;
+    static int Lift<A>(Func<int, A> f) => 2;
+    static int Lift<A>(Func<int, Task<Box<A>>> f) => 3;
+    static int Lift<A>(Func<int, ValueTask<A>> f) => 4;
+
+    static void Main()
+    {
+        Console.WriteLine($"{Of(async () => 1)} {Of(async () => { await Task.Yield(); return 1; })} {Of(() => 1)}");
+        Console.WriteLine($"{Run(async () => { })} {Run(async () => await Task.Yield())} {Run(() => { })}");
+        Console.WriteLine(Lift<string>(async e => { while (true) { await Task.Yield(); if (e == 1) return new Box<string>(); } }));
+        Console.WriteLine(Lift<string>(async e => { while (true) { await Task.Yield(); if (e == 1) return ""; } }));
+        Console.WriteLine(Lift<string>(e => { while (true) { if (e == 1) return ""; } }));
+    }
+}
+"#,
+        "2 2 1\n\
+         2 2 1\n\
+         3\n\
+         4\n\
+         2\n",
+    );
+}

@@ -1029,6 +1029,22 @@ impl BodyBinder<'_> {
         type_arguments.first().cloned().unwrap_or(Type::Void)
     }
 
+    /// Whether an `async` function can be declared to return this: nothing,
+    /// a task, or a task-like type (§15.15.1).
+    pub(super) fn is_async_return(&self, declared: &Type) -> bool {
+        let Type::Named { symbol, .. } = declared else {
+            return matches!(declared, Type::Void | Type::Error);
+        };
+        let compilation = self.binder.compilation();
+        [
+            "System.Threading.Tasks.Task",
+            "System.Threading.Tasks.Task`1",
+        ]
+        .into_iter()
+        .any(|name| compilation.type_by_metadata_name(name) == Some(*symbol))
+            || self.binder.async_method_builder(*symbol).is_some()
+    }
+
     pub(super) fn check_return(&mut self, node: &SyntaxNode, value: &BoundExpression) {
         let expected = self.expected_return();
         if matches!(expected, Type::Void | Type::Error) {

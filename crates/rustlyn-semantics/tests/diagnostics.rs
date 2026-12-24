@@ -3313,3 +3313,16 @@ fn a_type_argument_that_meets_a_new_or_unmanaged_constraint_is_quiet() {
     );
     assert_eq!(new_and_unmanaged_errors(&source), Vec::<String>::new());
 }
+
+#[test]
+fn an_async_lambda_for_a_delegate_that_returns_no_task_is_cs4010() {
+    let found = diagnose(
+        "using System;
+class Q {
+    static int N(Func<string> f) => 1;
+    static void Main() { N(async () => \"\"); Func<int> f = async () => 1; Action a = async () => { }; }
+}",
+    );
+    let refused = found.iter().filter(|line| line.starts_with("CS4010"));
+    assert_eq!(refused.count(), 2, "{found:#?}");
+}

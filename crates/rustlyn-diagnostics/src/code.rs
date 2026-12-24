@@ -161,6 +161,7 @@ error_codes! {
     ErrConcreteMissingBody = 501, Error, "'{0}' must declare a body because it is not marked abstract, extern, or partial";
     ErrAbstractHasBody = 500, Error, "'{0}' cannot declare a body because it is marked abstract";
     ErrReturnExpected = 161, Error, "'{0}': not all code paths return a value";
+    ErrCantConvAsyncAnonFuncReturns = 4010, Error, "Cannot convert async {0} to delegate type '{1}'. An async {0} may return void, Task or Task<T>, none of which are convertible to '{1}'.";
     ErrAnonymousReturnExpected = 1643, Error, "Not all code paths return a value in lambda expression of type '{0}'";
     ErrBadParamRef = 1676, Error, "Parameter {0} must be declared with the '{1}' keyword";
     ErrBadParamExtraRef = 1677, Error, "Parameter {0} should not be declared with the '{1}' keyword";

@@ -1968,6 +1968,14 @@ impl BodyBinder<'_> {
         // one given to an `Action` returns nothing: both sides are compared
         // with the task taken off.
         let is_async = self.is_async_lambda(argument);
+        // No `async` lambda becomes a delegate that returns anything but a
+        // task; a type parameter still being inferred may yet be one.
+        if is_async
+            && !self.is_async_return(&expected)
+            && !self.mentions_foreign_type_parameter(&expected)
+        {
+            return Fit::Bad;
+        }
         let expected = if is_async {
             self.task_result(&expected)
         } else {
@@ -2549,6 +2557,31 @@ impl BodyBinder<'_> {
         let is_async = node
             .child_tokens()
             .any(|token| token.kind() == SyntaxKind::AsyncKeyword);
+        if is_async
+            && !self.is_async_return(&return_type)
+            && !self.mentions_foreign_type_parameter(&return_type)
+        {
+            let at = node
+                .child_tokens()
+                .find(|token| {
+                    matches!(
+                        token.kind(),
+                        SyntaxKind::EqualsGreaterThanToken | SyntaxKind::DelegateKeyword
+                    )
+                })
+                .map_or(span, |token| token.span());
+            let shown = self.display(target);
+            let what = if node.kind() == SyntaxKind::AnonymousMethodExpression {
+                "anonymous method"
+            } else {
+                "lambda expression"
+            };
+            self.report(
+                rustlyn_diagnostics::ErrorCode::ErrCantConvAsyncAnonFuncReturns,
+                at,
+                &[what, &shown],
+            );
+        }
         let task_type = is_async.then(|| return_type.clone());
         let return_type = if is_async {
             self.task_result(&return_type)
