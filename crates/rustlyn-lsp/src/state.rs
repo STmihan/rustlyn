@@ -22,7 +22,8 @@ use crate::position::{
 };
 use crate::uri::{
     VirtualDocs, VirtualTarget, WorkspacePaths, is_decompiled_uri, is_generated_uri,
-    is_virtual_uri, parse_decompiled_uri_name, parse_generated_uri_relative, path_to_file_uri,
+    is_virtual_uri, normalize_windows_path, parse_decompiled_uri_name,
+    parse_generated_uri_relative, parse_uri_or_fallback, path_lookup_key, path_to_file_uri,
 };
 
 /// LSP JSON-RPC error codes.
@@ -382,14 +383,15 @@ impl ServerState {
     }
 
     /// Resolves a `rustlyn-generated://` virtual URI to its underlying compiled
-    /// or on-disk file path, falling back to well-known generated folders when a
-    /// client reopens a persisted virtual tab after server restart.
+    /// or generated `.cs` file path, rejecting non-`.cs` paths, unknown files,
+    /// and symlinks escaping the allowed generated roots.
     #[must_use]
     pub fn resolve_generated_path(&self, uri: &str) -> Option<PathBuf> {
         if let Some(target) = self.virtual_docs.resolve(uri) {
             return match target {
                 VirtualTarget::GeneratedFile(path) => {
-                    Some(self.paths.normalize_session_path(&path))
+                    let norm = self.paths.normalize_session_path(&path);
+                    self.is_allowed_generated_path(&norm).then_some(norm)
                 }
                 VirtualTarget::DecompiledAssembly(_) => None,
             };
@@ -398,21 +400,83 @@ impl ServerState {
             return None;
         }
         let rel = parse_generated_uri_relative(uri)?;
+        if !is_csharp_extension(&rel) {
+            return None;
+        }
         let root = self.paths.root();
         let candidates = [
-            root.join("Temp").join("GeneratedCode").join(&rel),
-            root.join("obj").join("rustlyn-generated").join(&rel),
-            root.join(&rel),
+            (
+                root.join("Temp").join("GeneratedCode"),
+                root.join("Temp").join("GeneratedCode").join(&rel),
+            ),
+            (
+                root.join("obj").join("rustlyn-generated"),
+                root.join("obj").join("rustlyn-generated").join(&rel),
+            ),
+            (root.to_path_buf(), root.join(&rel)),
         ];
         let semantic = self.session.semantic();
-        for candidate in candidates {
+        for (allowed_root, candidate) in candidates {
             let norm = self.paths.normalize_session_path(&candidate);
-            if semantic.as_deref().is_some_and(|s| s.text(&norm).is_some()) || norm.is_file() {
-                self.virtual_docs.register_generated(uri, &norm);
-                return Some(norm);
+            if !self.is_allowed_generated_candidate(&norm, &allowed_root, semantic.as_deref()) {
+                continue;
             }
+            self.virtual_docs.register_generated(uri, &norm);
+            return Some(norm);
         }
         None
+    }
+
+    /// Reads the text of a validated generated `.cs` document, checking the
+    /// compiled snapshot first and enforcing extension and root containment
+    /// before touching the filesystem.
+    #[must_use]
+    pub fn read_generated_text(&self, path: &Path) -> Option<String> {
+        let norm = self.paths.normalize_session_path(path);
+        if !self.is_allowed_generated_path(&norm) {
+            return None;
+        }
+        if let Some(text) = self
+            .session
+            .semantic()
+            .and_then(|s| s.text(&norm).map(str::to_owned))
+        {
+            return Some(text);
+        }
+        std::fs::read_to_string(&norm).ok()
+    }
+
+    fn is_allowed_generated_candidate(
+        &self,
+        path: &Path,
+        allowed_root: &Path,
+        semantic: Option<&rustlyn_ide::semantic::Semantic>,
+    ) -> bool {
+        if !is_csharp_extension(path) || !is_within_allowed_root(path, allowed_root) {
+            return false;
+        }
+        if semantic.is_some_and(|s| s.is_generated(path)) {
+            return true;
+        }
+        let root = self.paths.root();
+        let is_dedicated_gen_dir = allowed_root == root.join("Temp").join("GeneratedCode")
+            || allowed_root == root.join("obj").join("rustlyn-generated");
+        is_dedicated_gen_dir
+            && (semantic.is_some_and(|s| s.text(path).is_some())
+                || (self.session.is_generated(path) && path.is_file()))
+    }
+
+    fn is_allowed_generated_path(&self, path: &Path) -> bool {
+        let semantic = self.session.semantic();
+        let root = self.paths.root();
+        let allowed_roots = [
+            root.join("Temp").join("GeneratedCode"),
+            root.join("obj").join("rustlyn-generated"),
+            root.to_path_buf(),
+        ];
+        allowed_roots
+            .iter()
+            .any(|allowed| self.is_allowed_generated_candidate(path, allowed, semantic.as_deref()))
     }
 
     /// Converts a `rustlyn_ide::Location` into an LSP `Location`, routing
@@ -501,15 +565,18 @@ impl ServerState {
 
         for abs in sorted_paths {
             let list = &by_file[&abs];
-            let uri = path_to_file_uri(&abs);
+            let open_doc = self.docs.get_by_path(&abs);
+            let uri = open_doc
+                .as_ref()
+                .map_or_else(|| path_to_file_uri(&abs), |d| parse_uri_or_fallback(&d.uri));
             let is_new = !abs.exists()
-                && self.docs.get(uri.as_str()).is_none()
+                && open_doc.is_none()
                 && semantic.as_ref().is_none_or(|s| s.text(&abs).is_none());
 
             let text_owned;
             let text_ref: &str = if abs == asked_path {
                 asked_text
-            } else if let Some(open) = self.docs.get(uri.as_str()) {
+            } else if let Some(open) = open_doc.as_ref() {
                 text_owned = self
                     .session_text_for(&abs, &open.text)
                     .unwrap_or_else(|| open.text.to_string());
@@ -541,7 +608,7 @@ impl ServerState {
 
         if needs_doc_changes {
             let mut ops: Vec<DocumentChangeOperation> = Vec::new();
-            for (_, uri, is_new, edits) in file_edits {
+            for (abs, uri, is_new, edits) in file_edits {
                 if is_new && self.client_caps.workspace_edit_create_resource {
                     ops.push(DocumentChangeOperation::Op(ResourceOp::Create(
                         CreateFile {
@@ -554,7 +621,7 @@ impl ServerState {
                         },
                     )));
                 }
-                let version = self.docs.version(uri.as_str());
+                let version = self.docs.version_by_path(&abs);
                 ops.push(DocumentChangeOperation::Edit(lsp_types::TextDocumentEdit {
                     text_document: OptionalVersionedTextDocumentIdentifier { uri, version },
                     edits: edits.into_iter().map(lsp_types::OneOf::Left).collect(),
@@ -594,5 +661,154 @@ impl ServerState {
             document_changes: None,
             change_annotations: None,
         }
+    }
+}
+
+fn is_csharp_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cs"))
+}
+
+fn is_within_allowed_root(candidate: &Path, allowed_root: &Path) -> bool {
+    if candidate.exists() {
+        let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
+            return false;
+        };
+        let Ok(canon_root) = std::fs::canonicalize(allowed_root) else {
+            return false;
+        };
+        let c_norm = normalize_windows_path(&canon_candidate);
+        let r_norm = normalize_windows_path(&canon_root);
+        let c_key = path_lookup_key(&c_norm);
+        let r_key = path_lookup_key(&r_norm);
+        return Path::new(&c_key).starts_with(Path::new(&r_key));
+    }
+    let c_norm = normalize_windows_path(candidate);
+    let r_norm = normalize_windows_path(allowed_root);
+    let c_key = path_lookup_key(&c_norm);
+    let r_key = path_lookup_key(&r_norm);
+    Path::new(&c_key).starts_with(Path::new(&r_key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustlyn_ide::session::Change;
+
+    fn temp_workspace(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("rustlyn-lsp-state-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        dir
+    }
+
+    fn make_test_state(root: &Path) -> ServerState {
+        let session = Arc::new(Session::new(root, None, Vec::new()));
+        let paths = WorkspacePaths::new(root);
+        let virtual_docs = VirtualDocs::new(true, &root.join(".cache"));
+        let caps = ClientCaps::from_raw_initialize(&serde_json::json!({}));
+        let legend = SemanticLegend::negotiate(&[], &[]);
+        ServerState::new(session, paths, virtual_docs, caps, legend)
+    }
+
+    #[test]
+    fn generated_uri_rejects_arbitrary_files_and_non_cs_extensions() {
+        let root = temp_workspace("gen-guard");
+        let outside = temp_workspace("gen-outside");
+        let outside_cs = outside.join("Escape.cs");
+        std::fs::write(&outside_cs, "class Escape {}").expect("write outside cs");
+        let secret = root.join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET").expect("write secret");
+        let dot_env = root.join(".env");
+        std::fs::write(&dot_env, "KEY=VAL").expect("write .env");
+        let regular_cs = root.join("Regular.cs");
+        std::fs::write(&regular_cs, "class Regular {}").expect("write cs");
+
+        let state = make_test_state(&root);
+
+        assert_eq!(
+            state.resolve_generated_path("rustlyn-generated:///.env"),
+            None
+        );
+        assert_eq!(
+            state.resolve_generated_path("rustlyn-generated:///secret.txt"),
+            None
+        );
+        assert_eq!(
+            state.resolve_generated_path("rustlyn-generated:///Regular.cs"),
+            None,
+            "regular non-generated .cs file must not be exposed"
+        );
+        assert_eq!(state.read_generated_text(&dot_env), None);
+        assert_eq!(state.read_generated_text(&regular_cs), None);
+        assert!(!is_within_allowed_root(&outside_cs, &root));
+
+        // Even if someone registers a non-.cs path manually, read_generated_text blocks it.
+        state
+            .virtual_docs
+            .register_generated("rustlyn-generated:///evil.env", &dot_env);
+        assert_eq!(
+            state.resolve_generated_path("rustlyn-generated:///evil.env"),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn changes_to_workspace_edit_matches_percent_encoded_open_doc() {
+        let root = temp_workspace("ws-edit-uri");
+        let file = root.join("Other.cs");
+        std::fs::write(&file, "class Other {\r\n    int X;\r\n}\r\n").expect("write Other.cs");
+
+        let state = make_test_state(&root);
+        let client_uri = if cfg!(windows) {
+            let s = path_to_file_uri(&file).to_string();
+            s.replacen(":/", "%3A/", 1).to_ascii_lowercase()
+        } else {
+            path_to_file_uri(&file).to_string()
+        };
+        let client_uri = if cfg!(windows) {
+            // Keep path casing matching `file` so only drive/colon encoding differs.
+            let raw = normalize_windows_path(&file)
+                .to_string_lossy()
+                .replace('\\', "/");
+            format!("file:///{}", raw.replacen(":/", "%3A/", 1)).replacen(
+                &raw[..1],
+                &raw[..1].to_ascii_lowercase(),
+                1,
+            )
+        } else {
+            client_uri
+        };
+        state.docs.open(
+            client_uri.clone(),
+            normalize_windows_path(&file),
+            7,
+            "class Other {\n    int X;\n}\n".to_owned(),
+        );
+
+        let edit = state.changes_to_workspace_edit(
+            &root.join("Asked.cs"),
+            "",
+            &Changes {
+                changes: vec![Change {
+                    path: file.clone(),
+                    start: 0,
+                    length: 0,
+                    text: "// header\r\n".to_owned(),
+                }],
+                renames: Vec::new(),
+            },
+        );
+        #[allow(clippy::mutable_key_type)] // required by `lsp_types::WorkspaceEdit::changes`
+        let changes = edit.changes.expect("changes map");
+        let (uri, edits) = changes.iter().next().expect("one file edit");
+        assert_eq!(uri.as_str(), client_uri);
+        assert_eq!(edits[0].new_text, "// header\n");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

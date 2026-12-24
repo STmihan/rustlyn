@@ -66,6 +66,18 @@ impl LineIndex {
         self.byte_starts.len()
     }
 
+    /// Document-wide UTF-16 offset where `line` starts, or `None` if out of range.
+    #[must_use]
+    pub fn line_utf16_start(&self, line: usize) -> Option<u32> {
+        self.utf16_starts.get(line).copied()
+    }
+
+    /// UTF-16 content length of `line` (excluding `\r` and `\n`), or `None` if out of range.
+    #[must_use]
+    pub fn line_content_utf16_len(&self, line: usize) -> Option<u32> {
+        self.line_utf16_lens.get(line).copied()
+    }
+
     /// Converts an LSP UTF-16 `Position` to a UTF-8 byte offset in `text`.
     #[must_use]
     pub fn position_to_byte(&self, text: &str, pos: Position) -> usize {

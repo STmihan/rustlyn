@@ -372,6 +372,7 @@ pub fn run_event_loop(
     drop(heavy_low_tx);
     drop(compile_tx);
     drop(outbox_tx);
+    drop(outbox_rx);
 
     for handle in worker_handles {
         let _ = handle.join();

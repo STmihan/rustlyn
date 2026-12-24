@@ -189,35 +189,37 @@ fn encode_tokens(
                 });
             }
         } else {
-            // Split multi-line tokens so clients with `multilineTokenSupport: false` accept them.
-            let mut offset = run.start;
-            let end_offset = run.start.saturating_add(run.length);
-            while offset < end_offset {
-                let pos = line_index.utf16_to_position(offset);
-                let next_line_pos = lsp_types::Position::new(pos.line + 1, 0);
-                let chunk_end = if pos.line < end_pos.line {
-                    // Advance up to the start of the next line (excluding newline).
-                    let mut probe = offset + 1;
-                    while probe < end_offset && line_index.utf16_to_position(probe).line == pos.line
-                    {
-                        probe += 1;
-                    }
-                    let _ = next_line_pos;
-                    probe
+            // Split multi-line tokens excluding `\r\n` / `\n` so clients with
+            // `multilineTokenSupport: false` accept every line segment.
+            let mut line = start_pos.line;
+            while line <= end_pos.line {
+                let start_col = if line == start_pos.line {
+                    start_pos.character
                 } else {
-                    end_offset
+                    0
                 };
-                let len = chunk_end.saturating_sub(offset);
+                let end_col = if line == end_pos.line {
+                    end_pos.character
+                } else {
+                    line_index
+                        .line_content_utf16_len(line as usize)
+                        .unwrap_or(start_col)
+                };
+                let len = end_col.saturating_sub(start_col);
                 if len > 0 {
                     abs.push(AbsoluteToken {
-                        line: pos.line,
-                        start: pos.character,
+                        line,
+                        start: start_col,
                         length: len,
                         token_type,
                         modifiers,
                     });
                 }
-                offset = chunk_end;
+                if line == end_pos.line || line_index.line_utf16_start(line as usize + 1).is_none()
+                {
+                    break;
+                }
+                line += 1;
             }
         }
     }
@@ -227,10 +229,11 @@ fn encode_tokens(
     let mut data = Vec::with_capacity(abs.len());
     let mut prev_line = 0u32;
     let mut prev_start = 0u32;
+    let mut prev_end = 0u32;
 
     for tok in abs {
         // Avoid overlapping tokens on the same line.
-        if tok.line == prev_line && tok.start < prev_start {
+        if tok.line == prev_line && tok.start < prev_end {
             continue;
         }
         let delta_line = tok.line - prev_line;
@@ -248,7 +251,64 @@ fn encode_tokens(
         });
         prev_line = tok.line;
         prev_start = tok.start;
+        prev_end = tok.start.saturating_add(tok.length);
     }
 
     data
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustlyn_ide::semantic::{SemanticClass, SemanticModifiers};
+
+    #[test]
+    fn multiline_tokens_exclude_crlf_and_skip_overlapping_tokens() {
+        let text = "abc\r\ndefg\r\nhi";
+        let index = LineIndex::new(text);
+        let legend = SemanticLegend::negotiate(&[], &[]);
+        let runs = vec![
+            // Spans across all three lines: `abc\r\ndefg\r\nhi`.
+            SemanticRun {
+                start: 0,
+                length: text.encode_utf16().count() as u32,
+                class: SemanticClass::ClassName,
+                modifiers: SemanticModifiers::empty(),
+            },
+            // Overlaps line 0 inside `abc` (must be skipped by `prev_end`).
+            SemanticRun {
+                start: 1,
+                length: 2,
+                class: SemanticClass::MethodName,
+                modifiers: SemanticModifiers::empty(),
+            },
+        ];
+
+        let encoded = encode_tokens(&runs, &index, &legend);
+        assert_eq!(encoded.len(), 3, "{encoded:?}");
+        assert_eq!(
+            (
+                encoded[0].delta_line,
+                encoded[0].delta_start,
+                encoded[0].length
+            ),
+            (0, 0, 3)
+        );
+        assert_eq!(
+            (
+                encoded[1].delta_line,
+                encoded[1].delta_start,
+                encoded[1].length
+            ),
+            (1, 0, 4)
+        );
+        assert_eq!(
+            (
+                encoded[2].delta_line,
+                encoded[2].delta_start,
+                encoded[2].length
+            ),
+            (1, 0, 2)
+        );
+    }
 }

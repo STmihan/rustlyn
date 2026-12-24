@@ -515,8 +515,11 @@ struct SupervisorState {
 
 impl SupervisorState {
     fn run(&mut self, rx: Receiver<GenHostCommand>) {
+        let mut pending: VecDeque<GenHostCommand> = VecDeque::new();
         loop {
-            let cmd = if self.client.is_some()
+            let cmd = if let Some(queued) = pending.pop_front() {
+                Some(queued)
+            } else if self.client.is_some()
                 && let Some(last) = self.last_used
             {
                 let elapsed = last.elapsed();
@@ -547,7 +550,9 @@ impl SupervisorState {
                     break;
                 }
                 GenHostCommand::StartupCheck => {
-                    self.handle_startup_check(&rx);
+                    if self.handle_startup_check(&rx, &mut pending) {
+                        break;
+                    }
                 }
                 GenHostCommand::FileOpened(path) => {
                     self.handle_file_opened(path);
@@ -612,14 +617,18 @@ impl SupervisorState {
         }
     }
 
-    fn handle_startup_check(&mut self, rx: &Receiver<GenHostCommand>) {
+    fn handle_startup_check(
+        &mut self,
+        rx: &Receiver<GenHostCommand>,
+        pending: &mut VecDeque<GenHostCommand>,
+    ) -> bool {
         if self.unavailable {
-            return;
+            return false;
         }
         self.reload_specs();
         if self.ordered_names.is_empty() {
             log_debug!("no assemblies with analyzers discovered for genhost");
-            return;
+            return false;
         }
 
         let mut project_total = 0usize;
@@ -646,7 +655,7 @@ impl SupervisorState {
             log_info!(
                 "all {project_total} project generator stamps fresh (deferring {package_total} package assemblies); skipping rustlyn-genhost launch"
             );
-            return;
+            return false;
         }
 
         log_info!(
@@ -658,10 +667,11 @@ impl SupervisorState {
         let mut last_priority: Option<u8> = None;
 
         for (name, stamp) in stale {
-            // Yield cleanly if shutdown arrived during cold batch generation.
-            if matches!(rx.try_recv(), Ok(GenHostCommand::Shutdown)) {
+            // Drain queued commands without dropping `FileOpened` / `FilesChanged`
+            // arriving during cold batch generation.
+            if drain_commands_unless_shutdown(rx, pending) {
                 self.stop_client();
-                return;
+                return true;
             }
             let Some(spec) = self.specs.get(&name).cloned() else {
                 continue;
@@ -703,6 +713,7 @@ impl SupervisorState {
         if pending_notify {
             (self.on_generated_changed)();
         }
+        false
     }
 
     /// Lazily runs `loadAssembly` for a Unity package assembly (`priority >= 2`)
@@ -792,12 +803,18 @@ impl SupervisorState {
             return;
         }
 
-        // Map changed `.cs` paths to their owning assemblies.
+        // Map changed `.cs` paths to their owning assemblies, registering newly
+        // created `.cs` files that belong to SDK `.csproj` projects.
         let mut by_assembly: HashMap<String, Vec<PathBuf>> = HashMap::new();
         for path in paths {
             let key = path_lookup_key(&path);
-            if let Some(asm) = self.source_to_assembly.get(&key) {
-                by_assembly.entry(asm.clone()).or_default().push(path);
+            let asm = if let Some(existing) = self.source_to_assembly.get(&key) {
+                Some(existing.clone())
+            } else {
+                self.register_new_sdk_source(&path, &key)
+            };
+            if let Some(asm) = asm {
+                by_assembly.entry(asm).or_default().push(path);
             }
         }
         if by_assembly.is_empty() {
@@ -889,7 +906,14 @@ impl SupervisorState {
             resp.elapsed_ms
         );
 
-        write_stamp(&self.stamp_path(&spec.name), stamp);
+        if !has_fatal_warning(&resp.warnings) {
+            write_stamp(&self.stamp_path(&spec.name), stamp);
+        } else {
+            log_warn!(
+                "skipping stamp write for '{}' due to generator/host warnings",
+                spec.name
+            );
+        }
         if resp.generated_count > 0 {
             self.mark_resident(&spec.name);
         }
@@ -913,10 +937,9 @@ impl SupervisorState {
             if path.is_file() {
                 // Prefer disk contents on save; fall back to open doc text if needed.
                 let text = std::fs::read_to_string(path).ok().or_else(|| {
-                    self.docs.as_ref().and_then(|docs| {
-                        let uri = crate::uri::path_to_file_uri_string(path);
-                        docs.get(&uri).map(|d| d.text.to_string())
-                    })
+                    self.docs
+                        .as_ref()
+                        .and_then(|docs| docs.get_by_path(path).map(|d| d.text.to_string()))
                 });
                 changed.push((path.clone(), text));
             } else {
@@ -953,7 +976,11 @@ impl SupervisorState {
             resp.elapsed_ms
         );
 
-        write_stamp(&self.stamp_path(assembly), stamp);
+        if !has_fatal_warning(&resp.warnings) {
+            write_stamp(&self.stamp_path(assembly), stamp);
+        } else {
+            log_warn!("skipping stamp write for '{assembly}' due to generator/host warnings");
+        }
         self.mark_resident(assembly);
         Ok(resp.changed)
     }
@@ -1008,6 +1035,57 @@ impl SupervisorState {
         self.last_used = None;
     }
 
+    fn register_new_sdk_source(&mut self, path: &Path, key: &str) -> Option<String> {
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cs"))
+        {
+            return None;
+        }
+        let mut best: Option<(usize, String, PathBuf)> = None;
+        for (name, spec) in &self.specs {
+            if !spec
+                .spec_file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csproj"))
+            {
+                continue;
+            }
+            let Some(proj_dir) = spec.spec_file.parent() else {
+                continue;
+            };
+            let proj_key = path_lookup_key(proj_dir);
+            if !Path::new(key).starts_with(Path::new(&proj_key)) {
+                continue;
+            }
+            let depth = proj_key.len();
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| depth > *best_len)
+            {
+                best = Some((depth, name.clone(), PathBuf::from(proj_key)));
+            }
+        }
+        let (_, assembly, proj_key) = best?;
+        // Skip generated/build outputs inside the innermost project's `bin/` or `obj/`.
+        if let Ok(rel) = Path::new(key).strip_prefix(&proj_key)
+            && rel.components().next().is_some_and(|c| {
+                let s = c.as_os_str().to_string_lossy();
+                s.eq_ignore_ascii_case("bin") || s.eq_ignore_ascii_case("obj")
+            })
+        {
+            return None;
+        }
+        if let Some(spec) = self.specs.get_mut(&assembly)
+            && !spec.sources.iter().any(|s| path_lookup_key(s) == key)
+        {
+            spec.sources.push(path.to_path_buf());
+        }
+        self.source_to_assembly
+            .insert(key.to_owned(), assembly.clone());
+        Some(assembly)
+    }
+
     fn assembly_output_dir(&self, assembly: &str) -> PathBuf {
         self.gen_cache_dir.join(assembly)
     }
@@ -1028,4 +1106,136 @@ fn write_stamp(path: &Path, stamp: &str) {
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(path, stamp);
+}
+
+fn drain_commands_unless_shutdown(
+    rx: &Receiver<GenHostCommand>,
+    pending: &mut VecDeque<GenHostCommand>,
+) -> bool {
+    while let Ok(cmd) = rx.try_recv() {
+        if matches!(cmd, GenHostCommand::Shutdown) {
+            return true;
+        }
+        pending.push_back(cmd);
+    }
+    false
+}
+
+fn has_fatal_warning(warnings: &[String]) -> bool {
+    warnings
+        .iter()
+        .any(|w| w.contains(" threw ") || w.starts_with("failed to ") || w.starts_with("invalid "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_commands_preserves_queued_work_and_stops_on_shutdown() {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut pending = VecDeque::new();
+        tx.send(GenHostCommand::FileOpened(PathBuf::from("A.cs")))
+            .expect("send open");
+        tx.send(GenHostCommand::FilesChanged {
+            paths: vec![PathBuf::from("B.cs")],
+            config_changed: false,
+        })
+        .expect("send change");
+
+        assert!(!drain_commands_unless_shutdown(&rx, &mut pending));
+        assert_eq!(pending.len(), 2);
+        assert!(matches!(pending[0], GenHostCommand::FileOpened(_)));
+        assert!(matches!(pending[1], GenHostCommand::FilesChanged { .. }));
+
+        tx.send(GenHostCommand::FileOpened(PathBuf::from("C.cs")))
+            .expect("send open 2");
+        tx.send(GenHostCommand::Shutdown).expect("send shutdown");
+        assert!(drain_commands_unless_shutdown(&rx, &mut pending));
+    }
+
+    #[test]
+    fn has_fatal_warning_flags_generator_exceptions_and_load_errors() {
+        assert!(!has_fatal_warning(&[]));
+        assert!(has_fatal_warning(&[
+            "generator 'MyGen' threw InvalidOperationException: boom".to_owned()
+        ]));
+        assert!(has_fatal_warning(&[
+            "failed to load analyzer 'Foo.dll': bad image".to_owned()
+        ]));
+        assert!(has_fatal_warning(&[
+            "invalid reference path 'x': illegal chars".to_owned()
+        ]));
+    }
+
+    #[test]
+    fn register_new_sdk_source_picks_innermost_csproj_and_skips_obj_bin() {
+        let root = std::env::temp_dir().join(format!("rustlyn-genhost-sdk-{}", std::process::id()));
+        let outer_proj = root.join("Outer.csproj");
+        let inner_proj = root.join("Sub").join("Inner.csproj");
+        let mut state = SupervisorState {
+            workspace_root: root.clone(),
+            gen_cache_dir: root.join("cache"),
+            launch: GenHostLaunch::Executable(root.join("genhost.exe")),
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            docs: None,
+            on_generated_changed: Box::new(|| {}),
+            client: None,
+            last_used: None,
+            specs: HashMap::new(),
+            ordered_names: Vec::new(),
+            source_to_assembly: HashMap::new(),
+            resident: VecDeque::new(),
+            unavailable: false,
+        };
+        state.specs.insert(
+            "Outer".to_owned(),
+            AssemblySpec {
+                name: "Outer".to_owned(),
+                spec_file: outer_proj,
+                lang_version: None,
+                nullable: None,
+                defines: Vec::new(),
+                sources: Vec::new(),
+                references: Vec::new(),
+                analyzers: Vec::new(),
+                additional_files: Vec::new(),
+                analyzer_config_files: Vec::new(),
+                priority: 1,
+            },
+        );
+        state.specs.insert(
+            "Inner".to_owned(),
+            AssemblySpec {
+                name: "Inner".to_owned(),
+                spec_file: inner_proj,
+                lang_version: None,
+                nullable: None,
+                defines: Vec::new(),
+                sources: Vec::new(),
+                references: Vec::new(),
+                analyzers: Vec::new(),
+                additional_files: Vec::new(),
+                analyzer_config_files: Vec::new(),
+                priority: 1,
+            },
+        );
+
+        let new_inner = root.join("Sub").join("NewFile.cs");
+        let key_inner = path_lookup_key(&new_inner);
+        assert_eq!(
+            state
+                .register_new_sdk_source(&new_inner, &key_inner)
+                .as_deref(),
+            Some("Inner")
+        );
+        assert_eq!(
+            state.source_to_assembly.get(&key_inner).map(String::as_str),
+            Some("Inner")
+        );
+
+        let obj_file = root.join("Sub").join("obj").join("Generated.cs");
+        let key_obj = path_lookup_key(&obj_file);
+        assert_eq!(state.register_new_sdk_source(&obj_file, &key_obj), None);
+    }
 }

@@ -461,24 +461,9 @@ pub fn document_symbol(
     let (doc, expected_version) = state.resolve_doc(&uri)?;
     state.check_fresh(cancel, &uri, expected_version)?;
 
-    // Ensure the document in Session matches our resolved text (including line endings).
-    // Close temporary open entries afterwards so unopened/generated files never leak into
-    // `Session`'s open-document overlay map.
-    let was_open = state.session.document(&doc.path).is_some();
-    if !was_open
-        || state
-            .session
-            .document(&doc.path)
-            .is_none_or(|d| d.text() != &*doc.text)
-    {
-        let _ = state.session.open_text(&doc.path, &doc.text);
-    }
-
-    let outline_res = state.session.outline(&doc.path);
-    if !was_open {
-        state.session.close(&doc.path);
-    }
-    let outline = match outline_res {
+    // Compute outline read-only without mutating `Session::open` so concurrent
+    // Lane 1a requests never race with Lane 0 `didOpen`/`didChange`.
+    let outline = match state.session.outline_text(&doc.path, &doc.text) {
         Ok(outline) => outline,
         Err(_) => {
             return Ok(serde_json::to_value(Vec::<DocumentSymbol>::new()).unwrap_or(Value::Null));

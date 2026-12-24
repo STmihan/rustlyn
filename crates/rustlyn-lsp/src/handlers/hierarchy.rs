@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::handlers::navigation::declaration_to_symbol_kind;
 use crate::position::single_line_range;
 use crate::state::{CancelToken, RpcFailure, ServerState};
-use crate::uri::{is_decompiled_uri, parse_uri_or_fallback};
+use crate::uri::is_decompiled_uri;
 
 /// `textDocument/prepareCallHierarchy`
 pub fn prepare_call_hierarchy(
@@ -299,7 +299,6 @@ fn item_location(state: &ServerState, item: &Item) -> Option<(lsp_types::Uri, Ra
         .map(to_lsp_range)
         .map(|full| clamp_enclosing(full, selection_range))
         .unwrap_or(selection_range);
-    let _ = parse_uri_or_fallback;
     Some((uri, range, selection_range))
 }
 

@@ -60,17 +60,14 @@ pub fn text_document_content(
                 }
             }
         }
-        VirtualTarget::GeneratedFile(path) => state
-            .session
-            .semantic()
-            .and_then(|s| s.text(&path).map(str::to_owned))
-            .or_else(|| std::fs::read_to_string(&path).ok())
-            .ok_or_else(|| {
+        VirtualTarget::GeneratedFile(path) => {
+            state.read_generated_text(&path).ok_or_else(|| {
                 RpcFailure::RequestFailed(format!(
                     "generated source is no longer available: {}",
                     path.display()
                 ))
-            })?,
+            })?
+        }
     };
 
     state.check_cancelled(cancel)?;

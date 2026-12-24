@@ -33,10 +33,25 @@ internal sealed class NonLockingAnalyzerLoadContext : AssemblyLoadContext
         if (string.IsNullOrEmpty(name))
             return null;
 
-        // Always share Roslyn & core runtime assemblies with the default context so
-        // IIncrementalGenerator / ISourceGenerator / GeneratorAttribute match type identity.
+        // Always share Roslyn & core host contract assemblies with the default context
+        // so IIncrementalGenerator / ISourceGenerator / GeneratorAttribute match type identity.
         if (IsSharedHostAssembly(name))
             return null;
+
+        // Share System.* assemblies that exist in the host's default context/runtime pack,
+        // while still allowing sibling NuGet packages (e.g. System.CodeDom,
+        // System.Composition.*, System.Text.Encoding.CodePages) to resolve locally.
+        if (name.StartsWith("System.", StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                return AssemblyLoadContext.Default.LoadFromAssemblyName(new AssemblyName(name));
+            }
+            catch (FileNotFoundException)
+            {
+                // Not in the host runtime pack; fall through to local resolution.
+            }
+        }
 
         // First try resolving via the analyzer's dependency graph (.deps.json).
         string? resolvedPath = _resolver.ResolveAssemblyToPath(assemblyName);
@@ -65,8 +80,7 @@ internal sealed class NonLockingAnalyzerLoadContext : AssemblyLoadContext
             || name.Equals("System.Collections.Immutable", StringComparison.OrdinalIgnoreCase)
             || name.Equals("System.Reflection.Metadata", StringComparison.OrdinalIgnoreCase)
             || name.Equals("netstandard", StringComparison.OrdinalIgnoreCase)
-            || name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase)
-            || name.StartsWith("System.", StringComparison.OrdinalIgnoreCase);
+            || name.Equals("mscorlib", StringComparison.OrdinalIgnoreCase);
     }
 }
 

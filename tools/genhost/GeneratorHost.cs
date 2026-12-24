@@ -217,13 +217,20 @@ internal sealed class GeneratorHost
             compilation = compilation.RemoveSyntaxTrees(toRemove);
         }
 
-        // 2. Add or replace changed syntax trees.
-        var toAdd = new List<SyntaxTree>();
+        // 2. Deduplicate changed entries (last-write-wins) so a repeated new
+        //    path is only added once instead of calling ReplaceSyntaxTree early.
+        var dedupedChanged = new Dictionary<string, ChangedFile>(PathComparer);
         foreach (ChangedFile item in req.Changed ?? [])
         {
             if (string.IsNullOrWhiteSpace(item.Path))
                 continue;
-            string fullPath = Path.GetFullPath(item.Path);
+            dedupedChanged[Path.GetFullPath(item.Path)] = item;
+        }
+
+        // 3. Add or replace changed syntax trees.
+        var toAdd = new List<SyntaxTree>();
+        foreach (var (fullPath, item) in dedupedChanged)
+        {
             SyntaxTree? newTree;
             try
             {
@@ -386,7 +393,7 @@ internal sealed class GeneratorHost
             if (!string.IsNullOrEmpty(parent))
                 Directory.CreateDirectory(parent);
 
-            File.WriteAllBytes(fullPath, emittedBytes[relPath]);
+            WriteFileAtomic(fullPath, emittedBytes[relPath]);
             fileHashes[relPath] = hash;
             changedFiles.Add(relPath.Replace('\\', '/'));
         }
@@ -412,6 +419,32 @@ internal sealed class GeneratorHost
         }
 
         return new SyncResult(generatedCount, changedFiles, removedFiles);
+    }
+
+    private static void WriteFileAtomic(string fullPath, byte[] bytes)
+    {
+        string dir = Path.GetDirectoryName(fullPath) ?? ".";
+        string tmpPath = Path.Combine(
+            dir,
+            $".{Path.GetFileName(fullPath)}.{Environment.ProcessId}.{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllBytes(tmpPath, bytes);
+            File.Move(tmpPath, fullPath, overwrite: true);
+        }
+        catch
+        {
+            try
+            {
+                if (File.Exists(tmpPath))
+                    File.Delete(tmpPath);
+            }
+            catch
+            {
+                // Ignore best-effort cleanup failure.
+            }
+            throw;
+        }
     }
 
     private static Dictionary<string, byte[]> LoadExistingOutputHashes(string outputDir)
