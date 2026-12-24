@@ -17081,6 +17081,41 @@ static unsafe class Program
 }
 
 #[test]
+fn an_indexer_of_a_generic_type_forwards_its_in_parameter() {
+    // The accessors are called on the type's own construction, as a method
+    // of a generic type is.
+    check(
+        "GenericIndexerInForwarder",
+        r#"
+using System;
+public interface IMap<TKey, TValue> { TValue this[in TKey key] { get; set; } }
+public class Map<TKey, TValue> : IMap<TKey, TValue>
+{
+    TValue held;
+    public TValue this[in TKey key] { get => held; set => held = value; }
+}
+public struct Shared<T> : IMap<T, int>
+{
+    static int held;
+    public int this[in T key] { get { return held + 1; } set { held = value; } }
+}
+static class Program
+{
+    static void Main()
+    {
+        IMap<int, string> map = new Map<int, string>();
+        map[3] = "three";
+        IMap<string, int> shared = new Shared<string>();
+        shared["x"] = 5;
+        Console.WriteLine(map[3] + " " + shared["x"]);
+    }
+}
+"#,
+        "three 6\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.

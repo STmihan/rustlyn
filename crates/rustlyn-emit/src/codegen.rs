@@ -937,12 +937,13 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             MethodSource::Forwarding {
                 target,
                 implementation,
+                setter,
                 ..
             } => {
                 let target = match implementation {
                     Some(implementation) => {
                         let own = this.emitter.own_construction(plan.symbol);
-                        this.method_token_on(*implementation, own.as_ref())?
+                        this.forwarded_token(*implementation, own.as_ref(), *setter)?
                     }
                     None => *target,
                 };
@@ -12381,6 +12382,23 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             self.emitter.check_not_static_generic(method)?;
         }
         self.method_token(method)
+    }
+
+    /// The method, or the accessor of the property, a forwarding method calls
+    /// through a construction of the type that declares it.
+    fn forwarded_token(
+        &mut self,
+        implementation: SymbolId,
+        through: Option<&Type>,
+        setter: bool,
+    ) -> Result<Token, EmitError> {
+        let symbols = self.emitter.compilation.symbols();
+        if symbols.get(implementation).kind == SymbolKind::Property {
+            self.emitter
+                .property_accessor(implementation, through, setter)
+        } else {
+            self.method_token_on(implementation, through)
+        }
     }
 
     /// What a forwarding method calls: the method given, with the forwarder's

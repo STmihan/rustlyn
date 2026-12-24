@@ -123,12 +123,13 @@ pub(crate) enum MethodSource {
     /// `member`'s, the interface's. In a generic class the call names the
     /// method on the class's own construction, `implementation` being that
     /// method, since a `MethodDef` of a generic type cannot be called
-    /// directly; a generic method is called with the forwarder's own type
+    /// directly — or the property, and `setter` which accessor of it; a generic method is called with the forwarder's own type
     /// parameters.
     Forwarding {
         target: Token,
         member: SymbolId,
         implementation: Option<SymbolId>,
+        setter: bool,
     },
     /// A private method that implements an interface member the class lists
     /// by calling the member of a base class that C# picks to answer it,
@@ -12872,8 +12873,7 @@ impl Emitter<'_> {
     ) -> Vec<MethodPlan> {
         let symbols = self.compilation.symbols();
         // A generic class calls its own method through the construction the
-        // body names (`R<!0>::Search`), which the forwarder of a method
-        // knows how to write; an accessor's is not written yet.
+        // body names (`R<!0>::Search`).
         let generic = symbols
             .get(class)
             .as_named_type()
@@ -12938,6 +12938,7 @@ impl Emitter<'_> {
                                 target,
                                 member,
                                 implementation: generic.then_some(implementation),
+                                setter: false,
                             },
                             token,
                             name: format!("{prefix}.{}", symbol.name),
@@ -12970,7 +12971,7 @@ impl Emitter<'_> {
                             },
                         });
                     }
-                    SymbolKind::Property if !generic => {
+                    SymbolKind::Property => {
                         let (Some(wanted), Some(found)) = (
                             symbol.as_property(),
                             symbols.get(implementation).as_property(),
@@ -13018,7 +13019,8 @@ impl Emitter<'_> {
                                 source: MethodSource::Forwarding {
                                     target,
                                     member,
-                                    implementation: None,
+                                    implementation: generic.then_some(implementation),
+                                    setter,
                                 },
                                 token,
                                 name: format!(
