@@ -10698,6 +10698,79 @@ class C
 }
 
 #[test]
+fn a_struct_field_reached_through_a_type_parameter_is_written_in_the_object() {
+    // Only a class constraint gives a `T` fields, so a `T` variable holds a
+    // reference to them: the address of `t.Span` is an offset from the
+    // object, not from the variable `t`.
+    check(
+        "StructFieldThroughTypeParameter",
+        r#"
+using System;
+struct Inner { public int N; public void Bump() => N++; }
+struct Span
+{
+    public string File;
+    public int Start { get; set; }
+    public Inner In;
+    public override string ToString() => File + ":" + Start + ":" + In.N;
+}
+class Node { public Span Span; }
+class Leaf : Node { }
+class Holder<T> where T : Node, new()
+{
+    public T Value = new T();
+    public void Write() { Value.Span.Start += 2; Value.Span.In.Bump(); }
+}
+class Program
+{
+    static void Add(ref int n, int by) => n += by;
+    static T Create<T>() where T : Node, new() =>
+        new T() { Span = { File = "a", Start = 3, In = { N = 7 } } };
+    static void Local<T>(T node) where T : Node
+    {
+        var t = node;
+        t.Span.File = "b";
+        t.Span.Start += 5;
+        t.Span.In.N++;
+        t.Span.In.Bump();
+        Add(ref t.Span.In.N, 10);
+        ref Inner inner = ref t.Span.In;
+        inner.N += 100;
+    }
+    static void ByValue<T>(T t) where T : Node { t.Span.Start = 20; t.Span.In.Bump(); }
+    static void ByRef<T>(ref T t) where T : Node { t.Span.Start++; t.Span.In.Bump(); }
+    // `in` makes the reference read-only, not the object it refers to.
+    static void ByIn<T>(in T t) where T : Node { t.Span.Start++; t.Span.In.Bump(); }
+    static void Each<T>(T[] all) where T : Node
+    {
+        all[0].Span.In.Bump();
+        foreach (var t in all) { t.Span.Start++; t.Span.In.Bump(); }
+    }
+    static void Main()
+    {
+        var leaf = Create<Leaf>();
+        Console.WriteLine(leaf.Span);
+        Local(leaf);
+        Console.WriteLine(leaf.Span);
+        ByValue(leaf);
+        Console.WriteLine(leaf.Span);
+        ByRef(ref leaf);
+        Console.WriteLine(leaf.Span);
+        ByIn(in leaf);
+        Console.WriteLine(leaf.Span);
+        Each(new[] { leaf });
+        Console.WriteLine(leaf.Span);
+        var holder = new Holder<Leaf>();
+        holder.Write();
+        Console.WriteLine(holder.Value.Span);
+    }
+}
+"#,
+        "a:3:7\nb:8:119\nb:20:120\nb:21:121\nb:22:122\nb:23:124\n:2:1\n",
+    );
+}
+
+#[test]
 fn foreach_takes_an_in_or_ref_returning_get_enumerator_extension() {
     check(
         "ForEachThroughReferences",

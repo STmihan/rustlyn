@@ -2931,6 +2931,17 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         self.emit_receiver(receiver)
     }
 
+    /// Whether a variable of this type holds its fields itself, so that a
+    /// field's address is an offset from the variable's.
+    ///
+    /// A `T` never does: only a class constraint gives it fields, so what
+    /// the variable holds is a reference to them. `is_value_type` answers
+    /// yes for that `T`, and an `ldflda` off the variable's own address
+    /// would write over the stack instead of the object.
+    fn stores_fields_inline(&self, ty: &Type) -> bool {
+        self.emitter.is_value_type(ty) && !matches!(ty, Type::TypeParameter(_))
+    }
+
     /// Whether an expression is a local the code may not assign, which a
     /// `using` or a `foreach` declares.
     fn is_readonly_local(&self, value: &BoundExpression) -> bool {
@@ -2976,7 +2987,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     && self.emitter.compilation.is_ref_readonly_field(*field))
                     || (!self.is_ref_field(*field)
                         && receiver.as_deref().is_some_and(|receiver| {
-                            self.emitter.is_value_type(&receiver.ty)
+                            self.stores_fields_inline(&receiver.ty)
                                 && (self.is_readonly_variable(receiver)
                                     || self.is_readonly_local(receiver))
                         }))
@@ -3246,7 +3257,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             BoundExpressionKind::Field {
                 receiver: Some(receiver),
                 field,
-            } if self.emitter.is_value_type(&receiver.ty) => {
+            } if self.stores_fields_inline(&receiver.ty) => {
                 let token = self.field_token_on(*field, Some(&receiver.ty))?;
                 let held = self.is_ref_field(*field);
                 self.address_of(receiver)?.map(|base| {
