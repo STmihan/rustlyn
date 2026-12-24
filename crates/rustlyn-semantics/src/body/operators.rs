@@ -564,7 +564,12 @@ impl BodyBinder<'_> {
             let (resolved, _, given) = plain;
             return Some(self.extension_operator_call(resolved, given, span));
         }
-        let (method, receiver) = resolved?;
+        let (method, found_on, through) = resolved?;
+        // The operator of a constructed type is a member of that
+        // construction, which stands as the receiver of the call so that
+        // the emitter names it (`Wrapper<T>.op_Equality`).
+        let named = self.operator_receiver(method, &found_on, through.as_ref(), span);
+        let receiver = through.unwrap_or(found_on);
         let ty = self.member_type(method, &receiver);
         let arguments = self.convert_arguments(
             method,
@@ -573,22 +578,9 @@ impl BodyBinder<'_> {
             &HashMap::new(),
             span,
         );
-        // The operator of a constructed type is a member of that
-        // construction, which stands as the receiver of the call so that
-        // the emitter names it (`Wrapper<T>.op_Equality`).
-        let container = self.binder.compilation().symbols().get(method).container;
-        let through = container
-            .filter(|container| receiver.symbol() == Some(*container))
-            .map(|container| {
-                Box::new(BoundExpression::new(
-                    BoundExpressionKind::TypeExpression(container),
-                    receiver.clone(),
-                    span,
-                ))
-            });
         Some(BoundExpression::new(
             BoundExpressionKind::Call {
-                receiver: through,
+                receiver: named,
                 method,
                 type_arguments: Vec::new(),
                 arguments,
@@ -663,7 +655,7 @@ impl BodyBinder<'_> {
         operands: &[Type],
         arguments: &[Type],
         evidence: &Evidence,
-    ) -> Option<(SymbolId, Type)> {
+    ) -> Option<(SymbolId, Type, Option<Type>)> {
         operands.iter().find_map(|receiver| {
             let group: Vec<SymbolId> = candidates
                 .iter()
@@ -673,8 +665,8 @@ impl BodyBinder<'_> {
             if group.is_empty() {
                 return None;
             }
-            self.resolve_overload(&group, arguments, evidence, receiver)
-                .map(|method| (method, receiver.clone()))
+            self.resolve_call(&group, arguments, evidence, receiver, &[])
+                .map(|resolved| (resolved.method, receiver.clone(), resolved.through))
         })
     }
 
@@ -837,16 +829,7 @@ impl BodyBinder<'_> {
         let result = self.member_type(method, declaring);
         let arguments =
             self.convert_arguments(method, vec![operand], declaring, &HashMap::new(), span);
-        let container = self.binder.compilation().symbols().get(method).container;
-        let receiver = container
-            .filter(|container| declaring.symbol() == Some(*container))
-            .map(|container| {
-                Box::new(BoundExpression::new(
-                    BoundExpressionKind::TypeExpression(container),
-                    declaring.clone(),
-                    span,
-                ))
-            });
+        let receiver = self.operator_receiver(method, declaring, None, span);
         BoundExpression::new(
             BoundExpressionKind::Call {
                 receiver,

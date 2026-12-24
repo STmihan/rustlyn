@@ -1040,21 +1040,38 @@ impl BodyBinder<'_> {
         let (target_named, value_named) = (named(&target), named(&value.ty));
         // A type parameter's operator is its constraint's (C# 11): through
         // `IConv<T>`, the operator's `T` is the `T` at hand.
-        let constraint = |ty: &Type| match ty {
-            Type::TypeParameter(parameter) => self
-                .binder
-                .base_types_of(*parameter)
-                .iter()
-                .find(|base| container.is_some() && base.symbol() == container)
-                .cloned(),
+        // Of several, it is the one whose operator takes the value and gives
+        // the target.
+        let constraint = |ty: &Type| match (ty, container) {
+            (Type::TypeParameter(parameter), Some(container)) => {
+                let constructions = self.binder.constructions_of(ty, container);
+                let taken = symbols
+                    .get(operator)
+                    .as_method()
+                    .and_then(|detail| detail.parameters.first().copied());
+                constructions
+                    .iter()
+                    .find(|through| {
+                        self.member_type(operator, through) == target
+                            && taken
+                                .is_some_and(|taken| self.member_type(taken, through) == value.ty)
+                    })
+                    .or(constructions.first())
+                    .cloned()
+                    .map(|through| (*parameter, through))
+            }
             _ => None,
         };
+        let mut constrained = None;
         let through = if container.is_some() && container == target_named.symbol() {
             target_named
         } else if container.is_some() && container == value_named.symbol() {
             value_named
-        } else if let Some(constraint) = constraint(&value.ty).or_else(|| constraint(&target)) {
-            constraint
+        } else if let Some((parameter, through)) =
+            constraint(&value.ty).or_else(|| constraint(&target))
+        {
+            constrained = Some(parameter);
+            through
         } else if let Some(base) =
             container.and_then(|container| self.binder.constructed_from(&value_named, container))
         {
@@ -1124,7 +1141,7 @@ impl BodyBinder<'_> {
             .filter(|_| through != Type::Void && through.symbol().is_some())
             .map(|container| {
                 Box::new(BoundExpression::new(
-                    BoundExpressionKind::TypeExpression(container),
+                    BoundExpressionKind::TypeExpression(constrained.unwrap_or(container)),
                     through.clone(),
                     span,
                 ))

@@ -1026,7 +1026,8 @@ impl Binder<'_> {
     /// the first: `interface IBoth : IOne<int>, IOne<string>` is two of
     /// `IOne<T>`. Two that differ only in tuple names or in `dynamic` are
     /// one.
-    pub(crate) fn constructions_of(&self, ty: &Type, definition: SymbolId) -> Vec<Type> {
+    #[must_use]
+    pub fn constructions_of(&self, ty: &Type, definition: SymbolId) -> Vec<Type> {
         let mut found = Vec::new();
         self.collect_constructions(ty, definition, 0, &mut Vec::new(), &mut found);
         found

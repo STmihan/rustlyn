@@ -3389,3 +3389,47 @@ class P {
         "{found:#?}"
     );
 }
+
+#[test]
+fn a_member_two_interfaces_have_is_ambiguous() {
+    let found = diagnose(
+        "interface I<K> { int this[K k] { get; } int P { get; } int M(); int N(K k); }
+interface IB : I<int>, I<string> { }
+interface IP1 { int Q { get; } } interface IP2 { int Q { get; } } interface IP3 : IP1, IP2 { }
+interface IP4 : IP1, IP2 { new int Q { get; } }
+class P {
+    static int A(IB b) => b.P;
+    static int B(IB b) => b.M();
+    static int C<T>(T t) where T : I<int>, I<string> => t.P;
+    static int D(IP3 p) => p.Q;
+    static int E(IP4 p) => p.Q;
+    static int F(IB b) => b[1] + b[null] + b.N(1) + b.N(null);
+}",
+    );
+    let expected = [
+        "CS0229 'P': Ambiguity between 'I<int>.P' and 'I<string>.P'",
+        "CS0121 'M'",
+        "CS0229 'P'",
+        "CS0229 'Q': Ambiguity between 'IP1.Q' and 'IP2.Q'",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, expected) in found.iter().zip(expected) {
+        assert!(found.starts_with(expected), "{found}\n{expected}");
+    }
+}
+
+#[test]
+fn an_index_no_indexer_takes_is_an_error() {
+    let found = diagnose(
+        "class C { public int this[int i] => i; public int this[string s] => 1; public int this[int i, int j] => i; }
+interface I<K> { int this[K k] { get; } } interface IB : I<int>, I<string> { }
+class P {
+    static int A(C c) => c[1.5];
+    static int B(C c) => c[1, 2, 3];
+    static int D(IB b) => b[1.5];
+    static int E(C c) => c[1] + c[\"a\"] + c[1, 2] + c['a'];
+}",
+    );
+    let codes: Vec<&str> = found.iter().filter_map(|line| line.get(..6)).collect();
+    assert_eq!(codes, ["CS1503", "CS1501", "CS1503"], "{found:#?}");
+}

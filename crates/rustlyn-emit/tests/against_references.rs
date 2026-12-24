@@ -32135,3 +32135,120 @@ class Program
          Exception not found\n",
     );
 }
+
+/// `t[1]` and `t["a"]` on a `T : I<int, string>, I<string, string>` are two
+/// indexers of one declaration, in `async` code, iterators, lambdas and by
+/// reference as well. The output is `csc`'s.
+#[test]
+fn an_indexer_is_read_and_written_through_the_construction_its_index_takes() {
+    check(
+        "IndexersOfConstructions",
+        r#"
+using System; using System.Threading.Tasks; using System.Collections.Generic;
+interface I<K, V> { V this[K k] { get; set; } } interface IR<K> { ref int this[K k] { get; } } interface IP<T> { T P { get; set; } }
+class C : I<int, string>, I<string, string>, I<long, int>, IR<int>, IR<string> { Dictionary<object, object> d = new(); int[] a = new int[4]; string I<int, string>.this[int k] { get => "i" + d.GetValueOrDefault(k); set => d[k] = value; } string I<string, string>.this[string k] { get => "s" + d.GetValueOrDefault(k); set => d[k] = value; } int I<long, int>.this[long k] { get => (int)(d.GetValueOrDefault(k) ?? 0); set => d[k] = value; } ref int IR<int>.this[int k] => ref a[k]; ref int IR<string>.this[string k] => ref a[k.Length]; }
+interface IAll : I<int, string>, I<string, string>, I<long, int> { }
+class A : IAll { C c = new(); string I<int, string>.this[int k] { get => ((I<int, string>)c)[k]; set => ((I<int, string>)c)[k] = value; } string I<string, string>.this[string k] { get => ((I<string, string>)c)[k]; set => ((I<string, string>)c)[k] = value; } int I<long, int>.this[long k] { get => ((I<long, int>)c)[k]; set => ((I<long, int>)c)[k] = value; } }
+class P {
+ static async Task<T> D<T>(T t) { await Task.Yield(); return t; }
+
+ static async Task<string> As<T>(T t) where T : I<int, string>, I<string, string>, I<long, int> { t[await D(1)] = await D("one"); t["k"] += await D("v"); t[5L] += await D(4); t[await D(6L)]++; return t[await D(1)] + t["k"] + t[5L] + t[6L]; }
+
+ static async Task<string> AsI(IAll t) { t[await D(1)] = await D("one"); t["k"] += await D("v"); t[5L] += await D(4); return t[await D(1)] + t["k"] + t[5L]; }
+
+ static void Out(ref int x) => x += 10;
+ static string Rf<T>(T t) where T : IR<int>, IR<string> { Out(ref t[1]); Out(ref t["ab"]); t["ab"] *= 2; ref int r = ref t[1]; r++; return t[1] + " " + t["ab"]; }
+
+ static string Null(IAll t) => t?["a"] + t?[1] + t?[3L];
+ static IEnumerable<string> It<T>(T t) where T : I<int, string>, I<string, string> { yield return t[1]; t["z"] = "zz"; yield return t["z"]; }
+
+ static string Lam<T>(T t) where T : I<int, string>, I<string, string> { Action<string> s = v => t["q"] = v; s("Q"); Func<int, string> g = i => t[i]; return g(1) + t["q"]; }
+
+ static void Main() { Console.WriteLine(As(new C()).Result + " " + AsI(new A()).Result + " " + Rf(new C()) + " " + Null(new A()) + " " + string.Join("|", It(new C())) + " " + Lam(new C())); } }
+"#,
+        "ionessv41 ionessv4 11 20 si0 i|szz isQ\n",
+    );
+}
+
+/// `T : IZ<T>` and `U : IZ<U>` name one interface: each member goes to its
+/// own type, methods, properties, events, operators, conversions and method
+/// groups alike. The output is `csc`'s.
+#[test]
+fn a_static_abstract_member_is_called_on_the_type_parameter_it_is_named_on() {
+    check(
+        "StaticsOfTwoTypeParameters",
+        r#"
+using System; using System.Numerics;
+interface IZ<T> where T : IZ<T> { static abstract string Tag { get; set; } static abstract string M(int x);
+  static virtual string V() => "v";
+  static abstract T operator +(T a, T b);
+  static abstract T operator -(T a);
+  static abstract event Action E;
+  static abstract implicit operator string(T t);
+  static abstract bool operator ==(T a, T b);
+  static abstract bool operator !=(T a, T b);
+  static abstract T operator ++(T a); }
+struct A : IZ<A> {
+  public static string Tag { get; set; } = "At";
+  public static string M(int x) => "A" + x;
+  public static A operator +(A a, A b) { Console.Write("A+ "); return a; }
+  public static A operator -(A a) { Console.Write("A- "); return a; }
+  public static A operator ++(A a) { Console.Write("A++ "); return a; }
+  public static event Action E { add { Console.Write("Ae "); } remove { } }
+  public static implicit operator string(A a) => "As";
+  public static bool operator ==(A a, A b) => true;
+  public static bool operator !=(A a, A b) => false; }
+struct B : IZ<B> {
+  public static string Tag { get; set; } = "Bt";
+  public static string M(int x) => "B" + x;
+  static string IZ<B>.V() => "bv";
+  public static B operator +(B a, B b) { Console.Write("B+ "); return a; }
+  public static B operator -(B a) { Console.Write("B- "); return a; }
+  public static B operator ++(B a) { Console.Write("B++ "); return a; }
+  public static event Action E { add { Console.Write("Be "); } remove { } }
+  public static implicit operator string(B a) => "Bs";
+  public static bool operator ==(B a, B b) => false;
+  public static bool operator !=(B a, B b) => true; }
+class G<T> where T : IZ<T> {
+  public static string N<U>(T t, U u) where U : IZ<U> { T.Tag += "!"; U.Tag += "?"; T.E += null; U.E += null; var a = t + t; var b = u + u; a = -a; b = -b; a++; b++; Func<string> f = () => T.M(1) + U.M(2) + T.V() + U.V(); string s = t, w = u; Func<int, string> g = U.M, h = T.M; return T.Tag + U.Tag + f() + s + w + (t == t) + (u == u) + g(3) + h(4); } }
+class P { static string N<T, U>() where T : INumber<T> where U : INumber<U> => $"{T.One / (T.One + T.One)} {U.One / (U.One + U.One)} {T.Parse("5", null)} {U.CreateChecked(3)}";
+ static R Conv<T, R>(T t) where T : INumber<T> where R : INumber<R> => R.CreateTruncating(t) / R.CreateTruncating(2);
+ static void Main() { Console.WriteLine(N<int, double>() + " " + N<double, int>() + " " + Conv<int, double>(5) + " " + Conv<double, int>(5.5)); Console.WriteLine(G<A>.N(new A(), new B())); } }
+"#,
+        "0 0.5 5 3 0.5 0 5 3 2.5 2\n\
+         Ae Be A+ B+ A- B- A++ B++ At!Bt?A1B2vbvAsBsTrueFalseB3A4\n",
+    );
+}
+
+/// `T.Add(t, 5)` and `T.Add(t, "2")` on a `T : AR<T, int>, AR<T, string>`,
+/// with operators and conversions. The output is `csc`'s.
+#[test]
+fn a_static_abstract_member_is_called_through_the_construction_its_arguments_take() {
+    check(
+        "StaticsOfConstructions",
+        r#"
+using System;
+interface AR<S, O> where S : AR<S, O> { static abstract S Add(S l, O r);
+  static abstract S operator +(S l, O r);
+  static virtual string Name(O o) => typeof(O).Name;
+  static abstract O Z { get; } static abstract explicit operator O(S s);
+  static abstract bool operator true(S s);
+  static abstract bool operator false(S s); }
+struct M : AR<M, int>, AR<M, string> { public int C; public M(int c) { C = c; }
+  public static M Add(M l, int r) => new(l.C + r);
+  public static M Add(M l, string r) => new(l.C + 100 * int.Parse(r));
+  public static M operator +(M l, int r) => Add(l, r);
+  public static M operator +(M l, string r) => Add(l, r);
+  static string AR<M, string>.Name(string o) => "text";
+  static int AR<M, int>.Z => 5;
+  static string AR<M, string>.Z => "z";
+  public static explicit operator int(M m) => m.C;
+  public static explicit operator string(M m) => "m" + m.C;
+  public static bool operator true(M m) => m.C > 0;
+  public static bool operator false(M m) => m.C <= 0; }
+class P { static string F<T>(T t) where T : AR<T, int>, AR<T, string> { var a = T.Add(t, 5); a = T.Add(a, "2"); var b = a + 1; b += "1"; return (int)b + (string)a + T.Name(1) + T.Name("a"); }
+ static void Main() { Console.WriteLine(F(new M(10))); } }
+"#,
+        "316m215Int32text\n",
+    );
+}

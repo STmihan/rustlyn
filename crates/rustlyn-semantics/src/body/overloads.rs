@@ -587,9 +587,7 @@ impl BodyBinder<'_> {
         let counts: Vec<(SymbolId, usize, Option<usize>)> = candidates
             .iter()
             .filter_map(|candidate| {
-                let detail = symbols.get(*candidate).as_method()?;
-                let parameters: Vec<_> = detail
-                    .parameters
+                let parameters: Vec<_> = super::member_parameters(symbols, *candidate)?
                     .iter()
                     .filter_map(|parameter| symbols.get(*parameter).as_parameter())
                     .collect();
@@ -640,12 +638,10 @@ impl BodyBinder<'_> {
         // One candidate, called with too few: which parameter has nothing.
         if let [(candidate, required, _)] = counts.as_slice()
             && arguments.len() < *required
-            && let Some(parameter) = symbols
-                .get(*candidate)
-                .as_method()
-                .and_then(|detail| detail.parameters.get(arguments.len()))
+            && let Some(parameter) = super::member_parameters(symbols, *candidate)
+                .and_then(|parameters| parameters.get(arguments.len()).copied())
         {
-            let parameter_name = symbols.get(*parameter).name.clone();
+            let parameter_name = symbols.get(parameter).name.clone();
             let frame = self.substitution_for(*candidate, receiver);
             let member =
                 crate::checks::member_display(self.binder.compilation(), *candidate, &frame, None);
@@ -862,6 +858,55 @@ impl BodyBinder<'_> {
         self.report(ErrorCode::ErrAmbigCall, at, &[&first, &second]);
     }
 
+    /// The rival of a call without arguments: the same `M()` of another
+    /// construction of its interface, or one of another interface, neither of
+    /// which hides the other (§12.5).
+    fn rival_taking_nothing(
+        &self,
+        chosen: &Seen,
+        candidates: &[SymbolId],
+        receiver: &Type,
+    ) -> Option<Seen> {
+        let symbols = self.binder.compilation().symbols();
+        let takes_nothing = |method: SymbolId| {
+            symbols.get(method).as_method().is_some_and(|detail| {
+                detail.parameters.is_empty()
+                    && detail.type_parameters.is_empty()
+                    && !detail.is_extension
+            })
+        };
+        if !takes_nothing(chosen.0) {
+            return None;
+        }
+        self.seen_through(candidates, receiver)
+            .into_iter()
+            .filter(|seen| takes_nothing(seen.0))
+            .find(|seen| {
+                if seen.0 == chosen.0 {
+                    seen.1 != chosen.1
+                } else {
+                    self.of_unrelated_interfaces(seen.0, chosen.0)
+                }
+            })
+    }
+
+    /// Whether two members are of two interfaces neither of which derives
+    /// from the other, so that neither member hides the other.
+    pub(super) fn of_unrelated_interfaces(&self, one: SymbolId, other: SymbolId) -> bool {
+        let symbols = self.binder.compilation().symbols();
+        let interface = |member: SymbolId| {
+            symbols.get(member).container.filter(|container| {
+                symbols.get(*container).type_kind() == Some(TypeKind::Interface)
+            })
+        };
+        let (Some(one), Some(other)) = (interface(one), interface(other)) else {
+            return false;
+        };
+        one != other
+            && !self.base_interfaces(one).contains(&other)
+            && !self.base_interfaces(other).contains(&one)
+    }
+
     /// The other method a call is certainly ambiguous with (CS0121), where
     /// `chosen` is the one overload resolution settled on.
     ///
@@ -888,8 +933,11 @@ impl BodyBinder<'_> {
         explicit: &[Type],
         extension: bool,
     ) -> Option<Seen> {
-        if !explicit.is_empty() || arguments.is_empty() {
+        if !explicit.is_empty() {
             return None;
+        }
+        if arguments.is_empty() {
+            return self.rival_taking_nothing(chosen, candidates, receiver);
         }
         let candidates = self.seen_through(candidates, receiver);
         if candidates.len() < 2 {
@@ -1804,8 +1852,8 @@ impl BodyBinder<'_> {
     }
 
     /// Each candidate, once for every construction the receiver reaches it
-    /// through. Only an instance method of a generic interface may have more
-    /// than one: `ILinear : ILinear<double>, ILinear<float>` has a
+    /// through. Only a method or an indexer of a generic interface may have
+    /// more than one: `ILinear : ILinear<double>, ILinear<float>` has a
     /// `Dot(double[])` and a `Dot(float[])`, which are one declaration and
     /// two members of the overload set (§12.5).
     pub(super) fn seen_through(&self, candidates: &[SymbolId], receiver: &Type) -> Vec<Seen> {
@@ -1816,9 +1864,12 @@ impl BodyBinder<'_> {
         for candidate in candidates {
             seen.push((*candidate, None));
             let symbol = symbols.get(*candidate);
+            // A static member of an interface is reached only through a type
+            // parameter (C# 11), and through each of its constraints.
+            let static_reach = matches!(receiver, Type::TypeParameter(_));
             let Some(container) = symbol.container.filter(|container| {
-                symbol.kind == SymbolKind::Method
-                    && !symbol.modifiers.contains(Modifiers::STATIC)
+                matches!(symbol.kind, SymbolKind::Method | SymbolKind::Property)
+                    && (static_reach || !symbol.modifiers.contains(Modifiers::STATIC))
                     && receiver.symbol() != Some(*container)
                     && symbols
                         .get(*container)
@@ -1852,6 +1903,11 @@ impl BodyBinder<'_> {
         let Some(through) = through else {
             return receiver;
         };
+        // `T.Add(1)`: the type the static member is reached on stays named,
+        // with the construction for its type.
+        if matches!(receiver.kind, BoundExpressionKind::TypeExpression(_)) {
+            return BoundExpression::new(receiver.kind, through, receiver.span);
+        }
         let conversion = if matches!(receiver.ty, Type::TypeParameter(_)) {
             ConversionKind::Boxing
         } else {
@@ -1867,6 +1923,40 @@ impl BodyBinder<'_> {
             through,
             span,
         )
+    }
+
+    /// What a static operator is called on: the type that declares it, or the
+    /// type parameter whose constraint does (C# 11), with the construction it
+    /// was found in for its type. `seen_on` is the operand's type.
+    pub(super) fn operator_receiver(
+        &self,
+        method: SymbolId,
+        seen_on: &Type,
+        through: Option<&Type>,
+        span: TextSpan,
+    ) -> Option<Box<BoundExpression>> {
+        let symbols = self.binder.compilation().symbols();
+        let container = symbols.get(method).container?;
+        let (symbol, ty) = match seen_on {
+            Type::TypeParameter(parameter)
+                if symbols.get(container).type_kind() == Some(TypeKind::Interface) =>
+            {
+                (
+                    *parameter,
+                    through
+                        .cloned()
+                        .or_else(|| self.binder.constructed_from(seen_on, container))
+                        .unwrap_or_else(|| seen_on.clone()),
+                )
+            }
+            _ if seen_on.symbol() == Some(container) => (container, seen_on.clone()),
+            _ => return None,
+        };
+        Some(Box::new(BoundExpression::new(
+            BoundExpressionKind::TypeExpression(symbol),
+            ty,
+            span,
+        )))
     }
 
     /// Whether an argument rules a generic candidate out whatever its type

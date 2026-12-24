@@ -1012,6 +1012,11 @@ impl BodyBinder<'_> {
                 {
                     self.report_object_required(method, name_node.span());
                 }
+                // `T.Add(1)` names the type parameter the static abstract
+                // method is reached on.
+                let on_parameter = (names_a_type == Some(true))
+                    .then(|| receiver_type.clone())
+                    .filter(|ty| matches!(ty, Type::TypeParameter(_)));
                 // From here on the receiver is the construction the method
                 // was found in, where it has several.
                 let receiver_type = through.clone().unwrap_or(receiver_type);
@@ -1070,6 +1075,13 @@ impl BodyBinder<'_> {
                 // member of `MetadataDecoder<PEModuleSymbol, ...>`, and the
                 // name is the only thing that says which construction.
                 let receiver = receiver.or_else(|| {
+                    if let Some(ty @ Type::TypeParameter(parameter)) = &on_parameter {
+                        return Some(Box::new(BoundExpression::new(
+                            BoundExpressionKind::TypeExpression(*parameter),
+                            ty.clone(),
+                            callee.children().next().map_or(span, |left| left.span()),
+                        )));
+                    }
                     let symbol = receiver_type.symbol()?;
                     (callee.kind() == SyntaxKind::SimpleMemberAccessExpression
                         && names_a_type == Some(true)

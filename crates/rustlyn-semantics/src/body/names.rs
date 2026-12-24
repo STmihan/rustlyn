@@ -688,6 +688,67 @@ impl BodyBinder<'_> {
         )))
     }
 
+    /// Reports a property or an event that an interface or a type parameter
+    /// has twice (CS0229): of two constructions of one interface, or of two
+    /// interfaces neither of which hides the other's.
+    fn report_ambiguous_member(
+        &mut self,
+        found: SymbolId,
+        name: &str,
+        receiver: &Type,
+        at: TextSpan,
+    ) -> bool {
+        let is_value = |kind: SymbolKind| matches!(kind, SymbolKind::Property | SymbolKind::Event);
+        let symbols = self.binder.compilation().symbols();
+        let interface =
+            |symbol: SymbolId| symbols.get(symbol).type_kind() == Some(TypeKind::Interface);
+        let Some(container) = symbols
+            .get(found)
+            .container
+            .filter(|container| interface(*container))
+        else {
+            return false;
+        };
+        if !is_value(self.kind_of(found)) {
+            return false;
+        }
+        let constructions = self.binder.constructions_of(receiver, container);
+        let rival = match constructions.get(1) {
+            Some(second) => Some((found, second.clone())),
+            // The lookup stops at the first of them.
+            None => receiver
+                .symbol()
+                .map(|symbol| self.base_interfaces(symbol))
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|base| symbols.lookup(base, name).iter().copied())
+                .find(|other| {
+                    *other != found
+                        && is_value(self.kind_of(*other))
+                        && self.of_unrelated_interfaces(found, *other)
+                })
+                .and_then(|other| {
+                    let container = symbols.get(other).container?;
+                    Some((other, self.binder.constructed_from(receiver, container)?))
+                }),
+        };
+        let Some((other, second)) = rival else {
+            return false;
+        };
+        let first = constructions.first().cloned().unwrap_or(Type::Error);
+        let display = |member: SymbolId, through: &Type| {
+            crate::checks::member_display(
+                self.binder.compilation(),
+                member,
+                &self.substitution_for(member, through),
+                None,
+            )
+        };
+        let (first, second) = (display(found, &first), display(other, &second));
+        self.report(ErrorCode::ErrAmbigMember, at, &[&first, &second]);
+        true
+    }
+
     /// The receiver of a static member, as the type it names.
     ///
     /// A static member is reached through a type and never through a value:
@@ -1742,6 +1803,9 @@ impl BodyBinder<'_> {
             .insert(right.span(), BoundSymbol::Declared(found));
         self.check_static_access(found, &receiver, right);
         self.check_accessible(found, name, right.span());
+        if self.report_ambiguous_member(found, name, &receiver.ty, right.span()) {
+            return BoundExpression::error(span);
+        }
         let ty = if self.kind_of(found) == SymbolKind::NamedType {
             self.nested_construction(found, &receiver.ty, right)
         } else {

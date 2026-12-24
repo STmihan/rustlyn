@@ -1318,14 +1318,16 @@ impl BodyBinder<'_> {
                         // An operator an extension block (C# 14) gave the
                         // type is called, as `x = op(x)`, with whatever its
                         // type arguments and its receiver need.
+                        // So is a static abstract one, on the type parameter.
                         if let Some(method) = method
-                            && self
-                                .binder
-                                .compilation()
-                                .symbols()
-                                .get(method)
-                                .as_method()
-                                .is_some_and(|detail| detail.extended.is_some())
+                            && (matches!(operand.ty, Type::TypeParameter(_))
+                                || self
+                                    .binder
+                                    .compilation()
+                                    .symbols()
+                                    .get(method)
+                                    .as_method()
+                                    .is_some_and(|detail| detail.extended.is_some()))
                             && let Some(lowered) =
                                 self.extension_static_increment(name, &target, prefix, span)
                         {
