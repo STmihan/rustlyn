@@ -1,83 +1,134 @@
 //! The syntax trees of a compilation, parsed when first asked for.
 //!
-//! A compilation built from source has every tree in hand: declaring the
-//! program meant parsing all of it. A compilation read back from disk does
-//! not, and should not have to — the declarations are already in its symbol
-//! table, and a tree is needed only when something asks about the syntax of
-//! one file: a body to bind, a type written in a signature to resolve. Most
-//! files of a large project are never asked about in a session, so a tree is
-//! kept as its text until it is, and parsed on the spot the first time.
+//! A small compilation built from source keeps every tree pinned in memory.
+//! A large compilation (or one read back from disk) does not — the declarations
+//! are already in its symbol table, and a tree is needed only when something
+//! asks about the syntax of one file: a body to bind, a type written in a
+//! signature to resolve, or a project-wide reference scan. Most files of a
+//! large project are never asked about in a session, and even when a bulk scan
+//! touches thousands of files, parsed trees live in a bounded sharded LRU cache
+//! so memory stays capped instead of growing to gigabytes.
 //!
-//! Parsing is deterministic, so the tree made later is the tree the
-//! declarations were made from: the same text under the same options gives
-//! the same spans.
+//! Parsing is deterministic, so a tree re-parsed after eviction is identical
+//! to the tree the declarations were made from: the same text under the same
+//! options gives the same spans.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
-use rustlyn_syntax::{ParseOptions, SyntaxTree, parse_with};
+use rustlyn_syntax::{LanguageVersion, ParseOptions, SyntaxTree, parse_with};
 use rustlyn_text::SourceText;
 
-/// One file: its tree, or what it takes to make one.
+/// Independent LRU shards in [`Trees`], keeping parallel scans (`references`,
+/// `code_lens`, `obsolete`) free of global lock contention.
+const CACHE_SHARDS: usize = 16;
+
+/// Maximum lazy syntax trees retained per shard (`16 × 16 = 256` trees total,
+/// ~15–25 MiB cap even after scanning tens of thousands of files).
+const TREES_PER_SHARD: usize = 16;
+
+/// One file: its pinned tree (for small/edited compilations), or what it takes
+/// to parse it on demand.
 #[derive(Debug)]
 struct Slot {
-    tree: OnceLock<SyntaxTree>,
+    pinned: Option<SyntaxTree>,
     source: SourceText,
     options: Arc<ParseOptions>,
 }
 
-/// The trees of a compilation, in the order the compilation numbers them.
+/// One shard of the bounded LRU cache for lazy syntax trees.
+///
+/// Entries are kept in LRU-at-front / MRU-at-back order. With
+/// [`TREES_PER_SHARD`] = 16, a linear scan fits in a couple of cache lines and
+/// avoids per-entry hash/node allocations.
 #[derive(Debug, Default)]
+struct Shard {
+    entries: Vec<(usize, SyntaxTree)>,
+}
+
+/// The trees of a compilation, in the order the compilation numbers them.
+#[derive(Debug)]
 pub struct Trees {
     slots: Vec<Slot>,
+    cache: Box<[Mutex<Shard>]>,
+}
+
+impl Default for Trees {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            cache: empty_cache(),
+        }
+    }
+}
+
+fn empty_cache() -> Box<[Mutex<Shard>]> {
+    (0..CACHE_SHARDS)
+        .map(|_| Mutex::new(Shard::default()))
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
 }
 
 impl Trees {
-    /// Trees parsed already.
+    /// Trees parsed already, pinned in memory (used for small compilations).
     #[must_use]
     pub fn parsed(trees: Vec<SyntaxTree>) -> Self {
-        let mut option_sets: HashMap<Vec<String>, Arc<ParseOptions>> = HashMap::new();
+        let mut option_sets: HashMap<(Vec<String>, LanguageVersion), Arc<ParseOptions>> =
+            HashMap::new();
         let slots = trees
             .into_iter()
             .map(|tree| {
                 let source = tree.source().clone();
-                let options = intern_options(&mut option_sets, tree.defined());
+                let options =
+                    intern_options(&mut option_sets, tree.defined(), tree.language_version());
                 Slot {
+                    pinned: Some(tree),
                     source,
                     options,
-                    tree: OnceLock::from(tree),
                 }
             })
             .collect();
-        Self { slots }
+        Self {
+            slots,
+            cache: empty_cache(),
+        }
     }
 
     /// Releases parsed syntax trees while keeping each file's source text and
-    /// parse options so any tree can be re-parsed lazily on demand.
+    /// parse options so any tree can be re-parsed lazily into the bounded
+    /// cache on demand.
     #[must_use]
     pub fn unparsed_from(trees: Vec<SyntaxTree>) -> Self {
-        let mut option_sets: HashMap<&[String], Arc<ParseOptions>> = HashMap::new();
+        let mut option_sets: HashMap<(&[String], LanguageVersion), Arc<ParseOptions>> =
+            HashMap::new();
         let slots = trees
             .iter()
             .map(|tree| {
                 let source = tree.source().clone();
                 let defined = tree.defined();
+                let version = tree.language_version();
                 let options = option_sets
-                    .entry(defined)
+                    .entry((defined, version))
                     .or_insert_with(|| {
-                        Arc::new(ParseOptions::with_symbols(defined.iter().cloned()))
+                        Arc::new(
+                            ParseOptions::with_symbols(defined.iter().cloned())
+                                .with_language_version(version),
+                        )
                     })
                     .clone();
                 Slot {
+                    pinned: None,
                     source,
                     options,
-                    tree: OnceLock::new(),
                 }
             })
             .collect();
         drop(option_sets);
         drop_trees_parallel(trees);
-        Self { slots }
+        Self {
+            slots,
+            cache: empty_cache(),
+        }
     }
 
     /// The preprocessor symbols file `index` is parsed under.
@@ -88,6 +139,14 @@ impl Trees {
             .map_or(&[], |slot| slot.options.preprocessor_symbols.as_slice())
     }
 
+    /// The C# language version file `index` is parsed under, without parsing.
+    #[must_use]
+    pub fn language_version(&self, index: usize) -> Option<LanguageVersion> {
+        self.slots
+            .get(index)
+            .map(|slot| slot.options.language_version)
+    }
+
     /// Files not parsed yet, each with the options it is to be parsed under.
     #[must_use]
     pub fn unparsed(sources: Vec<(SourceText, Arc<ParseOptions>)>) -> Self {
@@ -95,11 +154,12 @@ impl Trees {
             slots: sources
                 .into_iter()
                 .map(|(source, options)| Slot {
-                    tree: OnceLock::new(),
+                    pinned: None,
                     source,
                     options,
                 })
                 .collect(),
+            cache: empty_cache(),
         }
     }
 
@@ -113,14 +173,72 @@ impl Trees {
         self.slots.is_empty()
     }
 
-    /// Tree `index`, parsed now if it has not been.
+    /// Tree `index`, parsed into the bounded LRU cache if not already present.
     #[must_use]
-    pub fn get(&self, index: usize) -> Option<&SyntaxTree> {
+    pub fn get(&self, index: usize) -> Option<SyntaxTree> {
         let slot = self.slots.get(index)?;
-        Some(
-            slot.tree
-                .get_or_init(|| parse_with(slot.source.clone(), &slot.options)),
-        )
+        if let Some(tree) = &slot.pinned {
+            return Some(tree.clone());
+        }
+        let shard_lock = &self.cache[index % CACHE_SHARDS];
+        {
+            let mut shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = shard.entries.iter().position(|(key, _)| *key == index) {
+                let entry = shard.entries.remove(pos);
+                let tree = entry.1.clone();
+                shard.entries.push(entry);
+                return Some(tree);
+            }
+        }
+        // Parse outside the shard lock so parallel threads never serialize on
+        // lexing/parsing.
+        let parsed = parse_with(slot.source.clone(), &slot.options);
+        let evicted;
+        let result = {
+            let mut shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = shard.entries.iter().position(|(key, _)| *key == index) {
+                let entry = shard.entries.remove(pos);
+                let existing = entry.1.clone();
+                shard.entries.push(entry);
+                evicted = Some(parsed);
+                existing
+            } else {
+                evicted = if shard.entries.len() >= TREES_PER_SHARD {
+                    Some(shard.entries.remove(0).1)
+                } else {
+                    None
+                };
+                shard.entries.push((index, parsed.clone()));
+                parsed
+            }
+        };
+        // Drop any evicted (or racing duplicate) tree outside the lock.
+        drop(evicted);
+        Some(result)
+    }
+
+    /// Tree `index`, reusing a pinned or cached tree if present, or parsing an
+    /// uncached ephemeral tree without mutating the LRU cache.
+    #[must_use]
+    pub fn get_ephemeral(&self, index: usize) -> Option<SyntaxTree> {
+        let slot = self.slots.get(index)?;
+        if let Some(tree) = &slot.pinned {
+            return Some(tree.clone());
+        }
+        let shard_lock = &self.cache[index % CACHE_SHARDS];
+        {
+            let shard = shard_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, tree)) = shard.entries.iter().find(|(key, _)| *key == index) {
+                return Some(tree.clone());
+            }
+        }
+        Some(parse_with(slot.source.clone(), &slot.options))
     }
 
     /// The text of file `index`, without parsing it.
@@ -129,26 +247,53 @@ impl Trees {
         self.slots.get(index).map(|slot| &slot.source)
     }
 
-    /// Whether tree `index` has been parsed.
+    /// Whether tree `index` is currently parsed (pinned or in the LRU cache).
     #[must_use]
     pub fn is_parsed(&self, index: usize) -> bool {
-        self.slots
-            .get(index)
-            .is_some_and(|slot| slot.tree.get().is_some())
+        let Some(slot) = self.slots.get(index) else {
+            return false;
+        };
+        if slot.pinned.is_some() {
+            return true;
+        }
+        let shard = self.cache[index % CACHE_SHARDS]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        shard.entries.iter().any(|(key, _)| *key == index)
+    }
+
+    /// Number of lazy trees currently resident in the bounded LRU cache.
+    #[must_use]
+    pub fn cached_count(&self) -> usize {
+        self.cache
+            .iter()
+            .map(|shard| {
+                shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries
+                    .len()
+            })
+            .sum()
     }
 }
 
 /// Shares one `Arc<ParseOptions>` across all files compiled with the same
-/// preprocessor symbols instead of allocating a copy per file.
+/// preprocessor symbols and language version instead of allocating a copy per
+/// file.
 fn intern_options(
-    sets: &mut HashMap<Vec<String>, Arc<ParseOptions>>,
+    sets: &mut HashMap<(Vec<String>, LanguageVersion), Arc<ParseOptions>>,
     defined: &[String],
+    version: LanguageVersion,
 ) -> Arc<ParseOptions> {
-    if let Some(existing) = sets.get(defined) {
+    let key = (defined.to_vec(), version);
+    if let Some(existing) = sets.get(&key) {
         return existing.clone();
     }
-    let options = Arc::new(ParseOptions::with_symbols(defined.iter().cloned()));
-    sets.insert(defined.to_vec(), options.clone());
+    let options = Arc::new(
+        ParseOptions::with_symbols(defined.iter().cloned()).with_language_version(version),
+    );
+    sets.insert(key, options.clone());
     options
 }
 
@@ -174,7 +319,7 @@ fn drop_trees_parallel(mut trees: Vec<SyntaxTree>) {
 
 impl Trees {
     /// The same trees with file `index` given by `tree`: the others are
-    /// shared, parsed or not as they were.
+    /// shared, pinned or cached as they were.
     #[must_use]
     pub fn with_replaced(&self, index: usize, tree: SyntaxTree) -> Self {
         let slots = self
@@ -184,39 +329,44 @@ impl Trees {
             .map(|(at, slot)| {
                 if at == index {
                     Slot {
+                        pinned: Some(tree.clone()),
                         source: tree.source().clone(),
-                        options: Arc::new(ParseOptions::with_symbols(
-                            tree.defined().iter().cloned(),
-                        )),
-                        tree: OnceLock::from(tree.clone()),
+                        options: Arc::new(
+                            ParseOptions::with_symbols(tree.defined().iter().cloned())
+                                .with_language_version(tree.language_version()),
+                        ),
                     }
                 } else {
-                    let kept = OnceLock::new();
-                    if let Some(parsed) = slot.tree.get() {
-                        let _ = kept.set(parsed.clone());
-                    }
                     Slot {
-                        tree: kept,
+                        pinned: slot.pinned.clone(),
                         source: slot.source.clone(),
                         options: slot.options.clone(),
                     }
                 }
             })
             .collect();
-        Self { slots }
+        let cache = self
+            .cache
+            .iter()
+            .map(|shard| {
+                let entries: Vec<(usize, SyntaxTree)> = shard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entries
+                    .iter()
+                    .filter(|(key, _)| *key != index)
+                    .cloned()
+                    .collect();
+                Mutex::new(Shard { entries })
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { slots, cache }
     }
 
-    /// Every tree, parsing each that has not been.
-    pub fn iter(&self) -> impl Iterator<Item = &SyntaxTree> {
+    /// Every tree, parsing each that is not pinned or cached.
+    pub fn iter(&self) -> impl Iterator<Item = SyntaxTree> + '_ {
         (0..self.len()).filter_map(|index| self.get(index))
-    }
-}
-
-impl std::ops::Index<usize> for Trees {
-    type Output = SyntaxTree;
-
-    fn index(&self, index: usize) -> &SyntaxTree {
-        self.get(index).expect("a tree of this compilation")
     }
 }
 
@@ -232,10 +382,50 @@ mod tests {
         assert!(!trees.is_parsed(0));
         assert_eq!(trees.source(0).map(SourceText::text), Some(text));
         assert!(!trees.is_parsed(0), "reading the text parses nothing");
-        let tree = &trees[0];
+        let tree = trees.get(0).expect("tree 0");
         assert!(trees.is_parsed(0));
         let direct = parse_with(SourceText::new("A.cs", text), &options);
         assert_eq!(tree.root().debug_tree(), direct.root().debug_tree());
-        assert!(std::ptr::eq(tree, &trees[0]), "and parsed once");
+        let again = trees.get(0).expect("tree 0 again");
+        assert!(tree.same_green(&again), "and parsed once");
+    }
+
+    #[test]
+    fn lazy_cache_evicts_least_recently_used_trees_and_stays_bounded() {
+        let options = Arc::new(ParseOptions::default());
+        let total = CACHE_SHARDS * TREES_PER_SHARD * 2;
+        let sources: Vec<_> = (0..total)
+            .map(|index| {
+                (
+                    SourceText::new(format!("F{index}.cs"), format!("class C{index} {{ }}")),
+                    options.clone(),
+                )
+            })
+            .collect();
+        let trees = Trees::unparsed(sources);
+
+        for index in 0..total {
+            let parsed = trees.get(index).expect("tree");
+            assert!(parsed.source().text().contains(&format!("C{index}")));
+        }
+
+        assert_eq!(
+            trees.cached_count(),
+            CACHE_SHARDS * TREES_PER_SHARD,
+            "lazy cache never exceeds shard capacity"
+        );
+        assert!(
+            !trees.is_parsed(0),
+            "earliest tree was evicted from its shard"
+        );
+        assert!(
+            trees.is_parsed(total - 1),
+            "most recently used tree remains cached"
+        );
+
+        // Ephemeral lookup must not disturb or insert into the cache.
+        let ephemeral = trees.get_ephemeral(0).expect("ephemeral tree 0");
+        assert!(ephemeral.source().text().contains("C0"));
+        assert!(!trees.is_parsed(0), "ephemeral read does not cache");
     }
 }

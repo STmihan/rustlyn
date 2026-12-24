@@ -212,10 +212,7 @@ impl Compilation {
     #[must_use]
     pub fn language_version(&self) -> LanguageVersion {
         self.trees
-            .iter()
-            .skip(self.corlib_trees)
-            .map(SyntaxTree::language_version)
-            .next()
+            .language_version(self.corlib_trees)
             .unwrap_or_default()
     }
 
@@ -231,7 +228,7 @@ impl Compilation {
         let Some(tree) = self.symbols.file_of(id) else {
             return name;
         };
-        let path = self.trees.get(tree).map_or("", |tree| tree.source().name());
+        let path = self.trees.source(tree).map_or("", SourceText::name);
         let file = path.rsplit(['/', '\\']).next().unwrap_or_default();
         let stem = file.rfind('.').map_or(file, |dot| &file[..dot]);
         let mut prefix = String::from("<");
@@ -631,7 +628,7 @@ impl Compilation {
 
     /// The trees the caller handed over, without the core library.
     #[must_use]
-    pub fn source_trees(&self) -> Vec<&SyntaxTree> {
+    pub fn source_trees(&self) -> Vec<SyntaxTree> {
         (self.corlib_trees..self.trees.len())
             .filter_map(|index| self.trees.get(index))
             .collect()
@@ -679,7 +676,11 @@ impl Compilation {
     pub fn render(&self, entry: &CompilationDiagnostic) -> String {
         entry
             .diagnostic
-            .display_with(self.trees[entry.tree].source())
+            .display_with(
+                self.trees
+                    .source(entry.tree)
+                    .expect("a tree of this compilation"),
+            )
             .to_string()
     }
 

@@ -547,9 +547,8 @@ fn classify(
 ) -> Result<PathBuf, String> {
     let listed = std::fs::read_to_string(manifest).map_err(|error| error.to_string())?;
     let trees = current.trees();
-    let mut before: Vec<Option<SyntaxTree>> = (0..trees.len())
-        .map(|index| trees.get(index).cloned())
-        .collect();
+    let mut before: Vec<Option<SyntaxTree>> =
+        (0..trees.len()).map(|index| trees.get(index)).collect();
     let mut paths = Vec::new();
     for line in listed.lines().filter(|line| !line.trim().is_empty()) {
         let (path, was) = line

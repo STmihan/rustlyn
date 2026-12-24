@@ -138,8 +138,9 @@ pub struct Semantic {
 }
 
 /// How many bound bodies are kept before the cache starts over. A body is
-/// kilobytes to tens of kilobytes.
-const KEPT_BODIES: usize = 4096;
+/// kilobytes to tens of kilobytes; bulk project scans bypass this cache so it
+/// only retains active open-file bodies.
+const KEPT_BODIES: usize = 1024;
 
 impl Drop for Semantic {
     fn drop(&mut self) {
@@ -480,7 +481,7 @@ impl Semantic {
                 && previous.project.symbols == project.symbols
                 && previous.project.assembly_symbols == project.assembly_symbols
                 && previous.project.language_versions == project.language_versions;
-            same.then(|| trees.get(index).cloned()).flatten()
+            same.then(|| trees.get(index)).flatten()
         };
 
         let mut trees: Vec<Option<SyntaxTree>> = vec![None; sources.len()];
@@ -985,9 +986,21 @@ impl Semantic {
         self.paths.get(&tree).map(PathBuf::as_path)
     }
 
-    /// A view of one of the compiled files.
+    /// A view of one of the compiled files, caching bound bodies in
+    /// `self.bodies` for repeated single-file editor queries.
     #[must_use]
     pub fn view(&self, tree: usize) -> Option<View<'_>> {
+        self.view_inner(tree, true)
+    }
+
+    /// A view for project-wide scans (`references`, `code_lens`, `implicit`,
+    /// `incoming_calls`): keeps bound bodies only for the lifetime of this
+    /// view so parallel scans neither contend on nor evict `self.bodies`.
+    pub(super) fn scan_view(&self, tree: usize) -> Option<View<'_>> {
+        self.view_inner(tree, false)
+    }
+
+    fn view_inner(&self, tree: usize, cache_bodies: bool) -> Option<View<'_>> {
         let root = self.compilation.trees().get(tree)?.root();
         Some(View {
             semantic: self,
@@ -998,6 +1011,7 @@ impl Semantic {
             above: HashMap::new(),
             contexts: HashMap::new(),
             speculation: None,
+            cache_bodies,
         })
     }
 
@@ -1028,6 +1042,7 @@ impl Semantic {
             above: HashMap::new(),
             contexts: HashMap::new(),
             speculation: Some(speculation),
+            cache_bodies: false,
         })
     }
 
@@ -1198,7 +1213,7 @@ impl Semantic {
             {
                 return Vec::new();
             }
-            let Some(mut view) = self.view(tree) else {
+            let Some(mut view) = self.scan_view(tree) else {
                 return Vec::new();
             };
             let path = self.paths[&tree].clone();
@@ -1273,6 +1288,10 @@ pub struct View<'a> {
     contexts: HashMap<NodeKey, Arc<rustlyn_semantics::Context>>,
     /// Set when this is the editor's text rather than the compiled one.
     speculation: Option<Speculation>,
+    /// Whether bound bodies should also be shared through `Semantic::bodies`.
+    /// False during project-wide scans to avoid mutex contention and cache
+    /// churn.
+    cache_bodies: bool,
 }
 
 /// Which node of the tree: where it starts and the green node it is. The
@@ -1565,9 +1584,9 @@ impl<'a> View<'a> {
         if let Some(body) = self.bodies.get(&owner.span()) {
             return Some(body.clone());
         }
-        if self.speculation.is_some() {
-            // Bound against the editor's text: nobody else will ask about
-            // this version of it.
+        if self.speculation.is_some() || !self.cache_bodies {
+            // Bound against the editor's unsaved text or a one-shot project
+            // scan: keep only inside this view without touching `Semantic::bodies`.
             let body = Arc::new(self.model.bind_body_for_editor(&owner));
             self.bodies.insert(owner.span(), body.clone());
             return Some(body);

@@ -405,7 +405,7 @@ impl Semantic {
         if !text_may_hold(text, mask) {
             return Vec::new();
         }
-        let Some(mut view) = self.view(tree) else {
+        let Some(mut view) = self.scan_view(tree) else {
             return Vec::new();
         };
         let mut found = Vec::new();

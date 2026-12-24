@@ -100,7 +100,7 @@ impl Semantic {
     pub fn links(&self, path: &Path) -> Option<FileLinks> {
         let tree = self.tree_index(path)?;
         let syntax = self.compilation.trees().get(tree)?;
-        let outline = FileOutline::of_tree(syntax);
+        let outline = FileOutline::of_tree(&syntax);
         let lines = self.compilation.trees().source(tree)?.lines();
         let mut view = self.view(tree)?;
 

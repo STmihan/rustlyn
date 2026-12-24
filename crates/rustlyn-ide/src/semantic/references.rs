@@ -123,7 +123,7 @@ impl Semantic {
                 if !mentions(text, &name, creations) {
                     return Vec::new();
                 }
-                let Some(mut view) = self.view(tree) else {
+                let Some(mut view) = self.scan_view(tree) else {
                     return Vec::new();
                 };
                 let path = self.paths[&tree].clone();
@@ -176,7 +176,7 @@ impl Semantic {
                 let (Some(path), Some(source), Some(view)) = (
                     self.paths.get(&used.tree),
                     self.compilation.trees().source(used.tree),
-                    self.view(used.tree),
+                    self.scan_view(used.tree),
                 ) else {
                     continue;
                 };

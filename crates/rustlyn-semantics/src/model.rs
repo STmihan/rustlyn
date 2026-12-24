@@ -278,7 +278,12 @@ impl<'a> SemanticModel<'a> {
     }
 
     fn body_diagnostics_here(&self) -> Diagnostics {
-        let root = self.compilation().trees()[self.tree].root();
+        let root = self
+            .compilation()
+            .trees()
+            .get(self.tree)
+            .expect("a tree of this compilation")
+            .root();
         let mut diagnostics = Diagnostics::new();
         for node in root.descendants() {
             if node.kind() == SyntaxKind::FieldDeclaration

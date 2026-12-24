@@ -233,8 +233,8 @@ impl Compilation {
             if *index < self.corlib_trees || moves.contains_key(index) {
                 return None;
             }
-            let moved = Moves::between(old, tree)?;
-            if !declares_the_same(old, tree, &moved) {
+            let moved = Moves::between(&old, tree)?;
+            if !declares_the_same(&old, tree, &moved) {
                 return None;
             }
             moves.insert(*index, moved);

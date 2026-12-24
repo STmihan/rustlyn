@@ -1015,7 +1015,7 @@ impl Semantic {
             if !mentions {
                 return Vec::new();
             }
-            let Some(mut view) = self.view(tree) else {
+            let Some(mut view) = self.scan_view(tree) else {
                 return Vec::new();
             };
             let mut calls: Vec<(SymbolId, bool, TextSpan, UseKind)> = Vec::new();
