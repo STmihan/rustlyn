@@ -31905,3 +31905,34 @@ class Program
          struct struct\n",
     );
 }
+
+/// A `T : struct` boxes to `ValueType` (§15.2.5), and so meets the
+/// constraint a `struct` one has in metadata. The output is `csc`'s.
+#[test]
+fn a_type_parameter_constrained_to_a_struct_converts_to_value_type() {
+    check(
+        "StructParameterIsAValueType",
+        r#"
+using System;
+using System.Runtime.InteropServices;
+
+class Program
+{
+    delegate bool Parser<T>(string s, out T value);
+    static ValueType Boxed<T>(T t) where T : struct => t;
+    static Enum AsEnum<T>(T t) where T : struct, Enum => t;
+    static bool Parse<T>(string s, out T value) where T : struct => Enum.TryParse(s, out value);
+    static Parser<T> Group<T>() where T : struct => Enum.TryParse;
+    static int Bytes<T>(T[] a) where T : unmanaged { Span<T> s = a; return MemoryMarshal.AsBytes(s).Length; }
+
+    static void Main()
+    {
+        Console.WriteLine($"{Boxed(1)} {AsEnum(DayOfWeek.Monday)} {Parse<DayOfWeek>("Friday", out var day)} {day}");
+        Console.WriteLine($"{Group<DayOfWeek>()("Monday", out var other)} {other} {Bytes(new int[3])}");
+    }
+}
+"#,
+        "1 Monday True Friday\n\
+         True Monday 12\n",
+    );
+}

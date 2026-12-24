@@ -369,6 +369,15 @@ impl Binder<'_> {
             return true;
         }
 
+        // A `T : struct` has `ValueType` for its base (§15.2.5), and boxes
+        // to it as any struct does.
+        if let Type::TypeParameter(symbol) = from
+            && self.is_struct_parameter(*symbol)
+            && self.named("System.ValueType").as_ref() == Some(to)
+        {
+            return true;
+        }
+
         // An `S?` boxes to whatever reference type `S` boxes to, null to a
         // null (§10.2.9): an `AssemblyOptions?` is an `Enum`.
         if let Some(inner) = self.nullable_underlying(from)
@@ -455,6 +464,19 @@ impl Binder<'_> {
                 )
             })
         })
+    }
+
+    /// Whether a type parameter is constrained to be a struct, by the
+    /// `where` it wrote or the one it inherits.
+    fn is_struct_parameter(&self, mut parameter: SymbolId) -> bool {
+        while let Some(overridden) = self.overridden_type_parameter(parameter) {
+            parameter = overridden;
+        }
+        self.compilation()
+            .symbols()
+            .get(parameter)
+            .as_type_parameter()
+            .is_some_and(|detail| detail.value_type || detail.unmanaged)
     }
 
     fn variance_allows(&self, definition: SymbolId, mine: &[Type], wanted: &[Type]) -> bool {
