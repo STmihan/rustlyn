@@ -2066,19 +2066,33 @@ impl<'s> Engine<'s> {
                 let atom = field_atom(*property, receiver.as_deref());
                 self.read((frame, atom, version(at, &atom)), assignment)
             }
-            // What `Empty<T>()` gives has no element.
-            E::Call { method, .. } => {
+            // What `Empty<T>()` gives has no element, and converting an array
+            // or span to a span keeps its length.
+            E::Call {
+                method, arguments, ..
+            } => {
                 let symbols = self.semantic.compilation.symbols();
                 let method = symbols.get(*method);
+                let container = method.container.map(|c| symbols.qualified_name(c));
                 let empty = method.name == "Empty"
-                    && method.container.is_some_and(|c| {
-                        matches!(
-                            symbols.qualified_name(c).as_str(),
-                            "System.Linq.Enumerable" | "System.Array"
-                        )
-                    });
+                    && matches!(
+                        container.as_deref(),
+                        Some("System.Linq.Enumerable" | "System.Array")
+                    );
                 if empty {
                     Abs::one(Val::Array(0))
+                } else if method.name == "op_Implicit"
+                    && arguments.len() == 1
+                    && container.as_deref().is_some_and(|c| {
+                        let base = c.split(['`', '<']).next().unwrap_or(c);
+                        matches!(base, "System.ReadOnlySpan" | "System.Span")
+                    })
+                {
+                    self.eval(frame, &arguments[0], assignment, at)
+                        .map(&|v| match v {
+                            Val::Array(length) => Some(Val::Array(*length)),
+                            _ => None,
+                        })
                 } else {
                     Abs::Top
                 }
@@ -4399,7 +4413,13 @@ impl Walker<'_, '_> {
             );
             return true;
         }
-        if container == "System.Linq.Enumerable" {
+        // .NET 11 adds `MemoryExtensions.Max`/`Min` on `ReadOnlySpan<T>`, which
+        // C# 14 first-class span conversions prefer over `Enumerable.Max`/`Min`
+        // for arrays, with the same `InvalidOperationException` on empty spans
+        // of non-nullable value types.
+        if container == "System.Linq.Enumerable"
+            || (container == "System.MemoryExtensions" && matches!(name.as_str(), "Max" | "Min"))
+        {
             let (exception, words) = match name.as_str() {
                 "First" | "Last" | "Max" | "Min" | "Average" | "Aggregate" => {
                     ("InvalidOperationException", "is empty")
@@ -4428,7 +4448,8 @@ impl Walker<'_, '_> {
             let throws_when_empty = match name.as_str() {
                 "First" | "Last" | "Single" | "ElementAt" => true,
                 "Max" | "Min" | "Average" => {
-                    arguments.len() == 1 && self.of_plain_numbers(&strip(sequence).ty)
+                    (arguments.len() == 1 || container == "System.MemoryExtensions")
+                        && self.of_plain_numbers(&strip(sequence).ty)
                 }
                 _ => false,
             };
