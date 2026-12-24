@@ -921,3 +921,27 @@ fn a_local_function_may_be_named_async() {
     );
     assert!(!found.contains(&"CS1004".to_string()), "{found:?}");
 }
+
+// MARK: - a method group named on a type parameter
+
+#[test]
+fn a_method_group_named_on_a_type_parameter_infers_through_its_constraint() {
+    clean(
+        "using System;
+         interface K<in F, A> { }
+         interface INum<A> { static abstract A Neg(A x); static abstract A Add(A x, A y); }
+         interface IMove<S, T> { static abstract K<S, A> Move<A>(K<T, A> x); }
+         interface IPure<F> where F : IPure<F> { static abstract K<F, A> Pure<A>(A a); }
+         static class E {
+             public static K<F, B> Map<F, A, B>(this K<F, A> a, Func<A, B> f) => null;
+             public static K<F, B> Bind<F, A, B>(this K<F, A> a, Func<A, K<F, B>> f) => null;
+             public static K<F, C> Apply<F, A, B, C>(this (K<F, A>, K<F, B>) a, Func<A, B, C> f) => null;
+         }
+         class C {
+             K<F, A> M1<N, F, A>(K<F, A> a) where N : INum<A> => a.Map(N.Neg);
+             K<F, A> M2<N, F, A>(K<F, A> a) where N : INum<A> => (a, a).Apply(N.Add);
+             K<F, K<S, B>> M3<F, S, U, B>(K<F, K<U, B>> a) where S : IMove<S, U> => a.Map(S.Move);
+             K<F, int> M4<F>(K<F, int> a) where F : IPure<F> => a.Bind(F.Pure);
+         }",
+    );
+}

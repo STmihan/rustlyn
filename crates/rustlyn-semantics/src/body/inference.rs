@@ -492,17 +492,10 @@ impl Inferrer<'_, '_> {
             } => {
                 if let Some(returns) =
                     self.binder
-                        .group_member_return(methods, receiver.is_some(), &taken, explicit)
+                        .group_member_return(methods, receiver.as_ref(), &taken, explicit)
+                    && Self::really_a_type(&returns)
                 {
-                    let returns = match receiver {
-                        Some(receiver) => {
-                            returns.substitute(&self.binder.binder.type_substitution(receiver))
-                        }
-                        None => returns,
-                    };
-                    if Self::really_a_type(&returns) {
-                        self.lower_bound(&returns, &gives, false);
-                    }
+                    self.lower_bound(&returns, &gives, false);
                 }
             }
             _ => {}

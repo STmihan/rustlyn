@@ -1342,6 +1342,19 @@ impl BodyBinder<'_> {
         Some((taken, self.member_type(invoke, target)))
     }
 
+    /// What the receiver a group was named on says the type parameters of
+    /// the type declaring `method` are: `N.Add` on an `N : INum<A>` is
+    /// `INum<A>`'s, which the constraint names and `N` does not.
+    fn group_substitution(
+        &self,
+        method: SymbolId,
+        receiver: Option<&Type>,
+    ) -> HashMap<SymbolId, Type> {
+        receiver.map_or_else(HashMap::new, |receiver| {
+            self.substitution_for(method, receiver)
+        })
+    }
+
     /// The method of a group that a delegate taking `taken` would call: the
     /// one whose parameters those are, or — while what it takes is not known
     /// yet — the one with as many. A group none of whose methods takes what
@@ -1351,7 +1364,7 @@ impl BodyBinder<'_> {
     fn group_member_shaped(
         &self,
         group: &[SymbolId],
-        closed: bool,
+        receiver: Option<&Type>,
         taken: &[Type],
     ) -> Option<SymbolId> {
         let symbols = self.binder.compilation().symbols();
@@ -1362,14 +1375,17 @@ impl BodyBinder<'_> {
                 if !detail.type_parameters.is_empty() {
                     return None;
                 }
-                let skip = usize::from(closed && detail.is_extension);
+                let skip = usize::from(receiver.is_some() && detail.is_extension);
+                let substitution = self.group_substitution(*method, receiver);
                 let parameters = detail
                     .parameters
                     .iter()
                     .skip(skip)
                     .map(|parameter| {
                         let mut sink = Diagnostics::new();
-                        self.binder.type_of(*parameter, &mut sink)
+                        self.binder
+                            .type_of(*parameter, &mut sink)
+                            .substitute(&substitution)
                     })
                     .collect::<Vec<Type>>();
                 (parameters.len() == taken.len()).then_some((*method, parameters))
@@ -1403,16 +1419,21 @@ impl BodyBinder<'_> {
     pub(super) fn group_member_return(
         &self,
         group: &[SymbolId],
-        closed: bool,
+        receiver: Option<&Type>,
         taken: &[Type],
         explicit: &[Type],
     ) -> Option<Type> {
         if !explicit.is_empty() {
-            return self.explicit_group_member_return(group, closed, taken, explicit);
+            return self.explicit_group_member_return(group, receiver, taken, explicit);
         }
-        if let Some(method) = self.group_member_shaped(group, closed, taken) {
+        if let Some(method) = self.group_member_shaped(group, receiver, taken) {
             let mut sink = Diagnostics::new();
-            return Some(self.binder.type_of(method, &mut sink).value().clone());
+            return Some(
+                self.binder
+                    .type_of(method, &mut sink)
+                    .value()
+                    .substitute(&self.group_substitution(method, receiver)),
+            );
         }
         let symbols = self.binder.compilation().symbols();
         for method in group {
@@ -1422,14 +1443,18 @@ impl BodyBinder<'_> {
             if detail.type_parameters.is_empty() {
                 continue;
             }
-            let skip = usize::from(closed && detail.is_extension);
+            let skip = usize::from(receiver.is_some() && detail.is_extension);
+            let substitution = self.group_substitution(*method, receiver);
             let parameters: Vec<Type> = detail
                 .parameters
                 .iter()
                 .skip(skip)
                 .map(|parameter| {
                     let mut sink = Diagnostics::new();
-                    self.binder.type_of(*parameter, &mut sink).value().clone()
+                    self.binder
+                        .type_of(*parameter, &mut sink)
+                        .value()
+                        .substitute(&substitution)
                 })
                 .collect();
             if parameters.len() != taken.len() {
@@ -1451,6 +1476,7 @@ impl BodyBinder<'_> {
                 self.binder
                     .type_of(*method, &mut sink)
                     .value()
+                    .substitute(&substitution)
                     .substitute(&inferred),
             );
         }
@@ -1464,14 +1490,14 @@ impl BodyBinder<'_> {
     fn explicit_group_member_return(
         &self,
         group: &[SymbolId],
-        closed: bool,
+        receiver: Option<&Type>,
         taken: &[Type],
         explicit: &[Type],
     ) -> Option<Type> {
         let symbols = self.binder.compilation().symbols();
         let mut fitting = group.iter().filter_map(|method| {
             let detail = symbols.get(*method).as_method()?;
-            let skip = usize::from(closed && detail.is_extension);
+            let skip = usize::from(receiver.is_some() && detail.is_extension);
             (detail.type_parameters.len() == explicit.len()
                 && detail.parameters.len().saturating_sub(skip) == taken.len())
             .then_some((*method, detail))
@@ -1491,6 +1517,7 @@ impl BodyBinder<'_> {
             self.binder
                 .type_of(method, &mut sink)
                 .value()
+                .substitute(&self.group_substitution(method, receiver))
                 .substitute(&substitution),
         )
     }
