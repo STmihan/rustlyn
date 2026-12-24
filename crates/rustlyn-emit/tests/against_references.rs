@@ -9646,6 +9646,48 @@ namespace System
 }
 
 #[test]
+fn a_collection_with_two_type_parameters_is_built_of_what_it_enumerates() {
+    check(
+        "collection_built_of_pairs",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+[CollectionBuilder(typeof(Map), nameof(Map.Create))]
+readonly struct Map<K, V> : IEnumerable<KeyValuePair<K, V>>, IEnumerable<(K Key, V Value)>
+{
+    readonly List<(K Key, V Value)> all;
+    public Map(IEnumerable<(K, V)> pairs) { all = new List<(K Key, V Value)>(); foreach (var pair in pairs) all.Add(pair); }
+    public List<(K Key, V Value)>.Enumerator GetEnumerator() => all.GetEnumerator();
+    IEnumerator<(K Key, V Value)> IEnumerable<(K Key, V Value)>.GetEnumerator() => all.GetEnumerator();
+    IEnumerator<KeyValuePair<K, V>> IEnumerable<KeyValuePair<K, V>>.GetEnumerator() => throw null;
+    IEnumerator IEnumerable.GetEnumerator() => all.GetEnumerator();
+}
+static class Map
+{
+    public static Map<K, V> Create<K, V>(IEnumerable<(K, V)> pairs) { Console.Write("sequence "); return new(pairs); }
+    public static Map<K, V> Create<K, V>(ReadOnlySpan<(K, V)> pairs) { Console.Write("span "); return new(pairs.ToArray()); }
+}
+class P
+{
+    static Map<K, V> One<K, V>(K key, V value) => [(key, value)];
+    static void Main()
+    {
+        Map<int, string> none = [], two = [(1, "a"), (2, "b")], more = [.. two, (3, "c")];
+        foreach (var map in new[] { none, two, more, One(7, "x") })
+        {
+            foreach (var (key, value) in map) Console.Write(key + value);
+            Console.WriteLine();
+        }
+    }
+}
+"#,
+        "span span span span \n1a2b\n1a2b3c\n7x\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",

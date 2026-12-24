@@ -1287,7 +1287,7 @@ impl BodyBinder<'_> {
 
     /// What one of a sequence holds, where it is one: what `foreach` would
     /// walk it as.
-    fn enumerated_element(&mut self, sequence: &Type) -> Type {
+    pub(super) fn enumerated_element(&mut self, sequence: &Type) -> Type {
         self.enumeration_of(sequence, (TextSpan::new(0, 0), TextSpan::new(0, 0)))
             .map_or(Type::Error, |(_, element)| element)
     }
