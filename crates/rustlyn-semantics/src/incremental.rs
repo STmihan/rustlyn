@@ -324,12 +324,12 @@ impl Compilation {
         global_using_trees.sort_unstable();
 
         let mut trees = None::<crate::trees::Trees>;
-        for (index, tree) in replaced {
+        for (index, tree) in &replaced {
             trees = Some(
                 trees
                     .as_ref()
                     .unwrap_or(&self.trees)
-                    .with_replaced(index, tree),
+                    .with_replaced(*index, tree.clone()),
             );
         }
 
@@ -373,6 +373,91 @@ impl Compilation {
             tree_assemblies_also: self.tree_assemblies_also.clone(),
             tree_assemblies: self.tree_assemblies.clone(),
         };
+
+        // Incrementally carry over source `[Obsolete]` and
+        // `[OverloadResolutionPriority]` tables when already computed, so a
+        // 1-file save never forces a full-project rescan on the next query.
+        if let Some(previous) = self.obsolete.get() {
+            let mut updated = previous.clone();
+            let mut rescan_trees = std::collections::HashSet::new();
+            updated.retain(|&symbol, _| {
+                let locations = &compilation.symbols.get(symbol).locations;
+                let touches_edited = locations.iter().any(|loc| moves.contains_key(&loc.tree));
+                if !touches_edited {
+                    return true;
+                }
+                for loc in locations {
+                    if !moves.contains_key(&loc.tree)
+                        && crate::obsolete::says(&compilation, loc.tree, "Obsolete")
+                    {
+                        rescan_trees.insert(loc.tree);
+                    }
+                }
+                false
+            });
+            for tree in rescan_trees {
+                if let Some(syntax) = compilation.trees.get_ephemeral(tree) {
+                    for (symbol, obsolete) in
+                        crate::obsolete::declared_obsolete_in_tree(&compilation, tree, &syntax)
+                    {
+                        updated.insert(symbol, obsolete);
+                    }
+                }
+            }
+            for (index, tree) in &replaced {
+                if tree.source().text().contains("Obsolete") {
+                    for (symbol, obsolete) in
+                        crate::obsolete::declared_obsolete_in_tree(&compilation, *index, tree)
+                    {
+                        updated.insert(symbol, obsolete);
+                    }
+                }
+            }
+            let _ = compilation.obsolete.set(updated);
+        }
+        if let Some(previous) = self.priorities.get() {
+            let mut updated = previous.clone();
+            let mut rescan_trees = std::collections::HashSet::new();
+            updated.retain(|&symbol, _| {
+                let locations = &compilation.symbols.get(symbol).locations;
+                let touches_edited = locations.iter().any(|loc| moves.contains_key(&loc.tree));
+                if !touches_edited {
+                    return true;
+                }
+                for loc in locations {
+                    if !moves.contains_key(&loc.tree)
+                        && crate::obsolete::says(
+                            &compilation,
+                            loc.tree,
+                            "OverloadResolutionPriority",
+                        )
+                    {
+                        rescan_trees.insert(loc.tree);
+                    }
+                }
+                false
+            });
+            for tree in rescan_trees {
+                if let Some(syntax) = compilation.trees.get_ephemeral(tree) {
+                    for (symbol, priority) in
+                        crate::priority::declared_priorities_in_tree(&compilation, tree, &syntax)
+                    {
+                        updated.insert(symbol, priority);
+                    }
+                }
+            }
+            for (index, tree) in &replaced {
+                if tree.source().text().contains("OverloadResolutionPriority") {
+                    for (symbol, priority) in
+                        crate::priority::declared_priorities_in_tree(&compilation, *index, tree)
+                    {
+                        updated.insert(symbol, priority);
+                    }
+                }
+            }
+            let _ = compilation.priorities.set(updated);
+        }
+
         drop(timing);
         Some(compilation)
     }
@@ -493,5 +578,45 @@ mod tests {
             Some("class A { public int F() => 42; }")
         );
         assert!(updated.semantic_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn with_tree_replaced_preserves_obsolete_and_priorities_without_rescanning() {
+        let old = parse(SourceText::new(
+            "Old.cs",
+            "public class Old { [System.Obsolete(\"gone\")] public void M() { } [OverloadResolutionPriority(3)] public void P() { } }",
+        ));
+        let edited = parse(SourceText::new(
+            "Work.cs",
+            "public class Work { public int F() => 1; }",
+        ));
+        let built = Compilation::create(vec![old, edited]);
+        let reloaded =
+            Compilation::read_snapshot(&built.write_snapshot()).expect("snapshot reads back");
+
+        let old_index = reloaded.trees().len() - 2;
+        let work_index = reloaded.trees().len() - 1;
+        assert!(!reloaded.trees().is_parsed(old_index));
+
+        let next_work = parse(SourceText::new(
+            "Work.cs",
+            "public class Work { public int F() => 99; }",
+        ));
+        let updated = reloaded
+            .with_tree_replaced(work_index, next_work)
+            .expect("body edit succeeds");
+
+        let old_type = updated.type_by_metadata_name("Old").expect("Old");
+        let m = updated.symbols().lookup(old_type, "M")[0];
+        let p = updated.symbols().lookup(old_type, "P")[0];
+        assert_eq!(
+            updated.obsolete_of(m),
+            Some((Some("gone".to_string()), false))
+        );
+        assert_eq!(crate::priority::priority(&updated, p), 3);
+        assert!(
+            !updated.trees().is_parsed(old_index),
+            "untouched Old.cs must remain unparsed after incremental save"
+        );
     }
 }
