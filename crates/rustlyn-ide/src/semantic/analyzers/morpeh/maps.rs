@@ -36,18 +36,19 @@ pub(super) fn run(checker: &mut Checker<'_, '_, '_>, root: &SyntaxNode) {
 /// RLN2024.
 fn by_index(checker: &mut Checker<'_, '_, '_>, statement: &SyntaxNode) {
     // `int i = 0` (or `var`).
-    let Some(declarator) = statement
-        .child_of_kind(K::VariableDeclaration)
-        .and_then(|declaration| {
-            let declarators: Vec<SyntaxNode> = declaration
-                .children()
-                .filter(|child| child.kind() == K::VariableDeclarator)
-                .collect();
-            match declarators.as_slice() {
-                [only] => Some(only.clone()),
-                _ => None,
-            }
-        })
+    let Some(declarator) =
+        statement
+            .child_of_kind(K::VariableDeclaration)
+            .and_then(|declaration| {
+                let declarators: Vec<SyntaxNode> = declaration
+                    .children()
+                    .filter(|child| child.kind() == K::VariableDeclarator)
+                    .collect();
+                match declarators.as_slice() {
+                    [only] => Some(only.clone()),
+                    _ => None,
+                }
+            })
     else {
         return;
     };
@@ -57,16 +58,16 @@ fn by_index(checker: &mut Checker<'_, '_, '_>, statement: &SyntaxNode) {
     else {
         return;
     };
-    if !initializer(&declarator)
-        .is_some_and(|value| unparenthesized(&value).text() == "0")
-    {
+    if !initializer(&declarator).is_some_and(|value| unparenthesized(&value).text() == "0") {
         return;
     }
     // `i < map.length`.
-    let Some(condition) = statement
-        .children()
-        .find(|child| matches!(child.kind(), K::LessThanExpression | K::LessThanOrEqualExpression))
-    else {
+    let Some(condition) = statement.children().find(|child| {
+        matches!(
+            child.kind(),
+            K::LessThanExpression | K::LessThanOrEqualExpression
+        )
+    }) else {
         return;
     };
     let parts: Vec<SyntaxNode> = condition.children().collect();
@@ -146,7 +147,10 @@ fn negative_key(checker: &mut Checker<'_, '_, '_>, call: &SyntaxNode) {
     ) {
         return;
     }
-    let Some(key) = arguments.first().and_then(|argument| argument.children().last()) else {
+    let Some(key) = arguments
+        .first()
+        .and_then(|argument| argument.children().last())
+    else {
         return;
     };
     let key = unparenthesized(&key);

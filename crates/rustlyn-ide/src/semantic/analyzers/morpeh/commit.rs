@@ -614,13 +614,13 @@ mod tests {
             format!(
                 "{FILTER}  void OnUpdate() {{ foreach (var e in _filter) {{ Kill(e); }} }}\n  private void Kill(Entity e) {{ _armor.Remove(e); }}"
             ),
-            format!("{FILTER}  void OnUpdate() {{ Hook(); }}\n  protected virtual void Hook() {{ }}"),
+            format!(
+                "{FILTER}  void OnUpdate() {{ Hook(); }}\n  protected virtual void Hook() {{ }}"
+            ),
             format!(
                 "{FILTER}  public delegate void Hook();\n  public Hook Done;\n  void OnUpdate() {{ Done(); }}"
             ),
-            format!(
-                "{FILTER}  void OnUpdate() {{ System.Action a = () => {{ }}; }}"
-            ),
+            format!("{FILTER}  void OnUpdate() {{ System.Action a = () => {{ }}; }}"),
         ];
         for body in &bodies {
             assert!(system("RLN2026", "[EcsSystem]", body).is_empty(), "{body}");

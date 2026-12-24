@@ -212,7 +212,11 @@ fn touch(name_use: &SyntaxNode) -> Touch {
     };
     let kind = parent.kind();
     if is_assignment(kind) && parent.children().next().as_ref() == Some(&node) {
-        return if whole { Touch::Other } else { Touch::FieldWrite };
+        return if whole {
+            Touch::Other
+        } else {
+            Touch::FieldWrite
+        };
     }
     match kind {
         K::PreIncrementExpression
@@ -233,9 +237,7 @@ fn touch(name_use: &SyntaxNode) -> Touch {
         {
             Touch::Other
         }
-        K::InvocationExpression if parent.children().next().as_ref() == Some(&node) => {
-            Touch::Other
-        }
+        K::InvocationExpression if parent.children().next().as_ref() == Some(&node) => Touch::Other,
         _ => Touch::Read,
     }
 }
@@ -244,9 +246,11 @@ fn touch(name_use: &SyntaxNode) -> Touch {
 fn copies(checker: &mut Checker<'_, '_, '_>, copy: &Copy) {
     let uses = uses(copy);
     if uses.is_empty()
-        || uses
-            .iter()
-            .any(|it| it.ancestors().take_while(|node| node != &copy.owner).any(|node| is_deferred(node.kind())))
+        || uses.iter().any(|it| {
+            it.ancestors()
+                .take_while(|node| node != &copy.owner)
+                .any(|node| is_deferred(node.kind()))
+        })
     {
         return;
     }
@@ -351,7 +355,8 @@ fn lost_writes(checker: &mut Checker<'_, '_, '_>, copy: &Copy, uses: &[SyntaxNod
     if !paths::walk(&mut rule, &body, Facts::new()) || !rule.lost {
         return;
     }
-    let (name, stash, entity, label) = (&copy.name, &copy.stash, &copy.entity, &copy.component.label);
+    let (name, stash, entity, label) =
+        (&copy.name, &copy.stash, &copy.entity, &copy.component.label);
     checker.found.push(AnalyzerDiagnostic::new(
         "RLN2013",
         Severity::Info,
@@ -634,10 +639,10 @@ impl Rule for SetGet<'_, '_, '_, '_> {
             }
             ("Get", 1, Some(entity)) => {
                 if facts.contains(&format!("{stash}|{entity}")) {
-                    let label = self
-                        .checker
-                        .stash_component(&target)
-                        .map_or_else(|| "the component".to_string(), |it| format!("'{}'", it.label));
+                    let label = self.checker.stash_component(&target).map_or_else(
+                        || "the component".to_string(),
+                        |it| format!("'{}'", it.label),
+                    );
                     self.found.push((
                         node.span(),
                         format!(
@@ -676,7 +681,10 @@ fn sets(checker: &mut Checker<'_, '_, '_>, call: &SyntaxNode) {
     let [first, second] = arguments.as_slice() else {
         return;
     };
-    let Some(entity) = first.children().last().filter(|value| value.kind() == K::IdentifierName)
+    let Some(entity) = first
+        .children()
+        .last()
+        .filter(|value| value.kind() == K::IdentifierName)
     else {
         return;
     };
@@ -690,7 +698,11 @@ fn sets(checker: &mut Checker<'_, '_, '_>, call: &SyntaxNode) {
     let Some(component) = checker.stash_component(&target) else {
         return;
     };
-    let Some(value) = second.children().last().map(|value| unparenthesized(&value)) else {
+    let Some(value) = second
+        .children()
+        .last()
+        .map(|value| unparenthesized(&value))
+    else {
         return;
     };
     let label = component.label.clone();
@@ -724,7 +736,16 @@ fn sets(checker: &mut Checker<'_, '_, '_>, call: &SyntaxNode) {
                 return;
             }
             rebuilt(checker, &value, &entries, &stash, &entity, &label);
-            missing_fields(checker, &value, &entries, symbol, &declarations, &stash, &entity, &label);
+            missing_fields(
+                checker,
+                &value,
+                &entries,
+                symbol,
+                &declarations,
+                &stash,
+                &entity,
+                &label,
+            );
         }
         _ => {}
     }
@@ -775,14 +796,14 @@ fn declarations_of(checker: &mut Checker<'_, '_, '_>, symbol: SymbolId) -> Optio
         let declaration = std::iter::once(token.parent().clone())
             .chain(token.parent().ancestors())
             .find(|node| {
-            matches!(
-                node.kind(),
-                K::StructDeclaration
-                    | K::ClassDeclaration
-                    | K::RecordDeclaration
-                    | K::RecordStructDeclaration
-            )
-        })?;
+                matches!(
+                    node.kind(),
+                    K::StructDeclaration
+                        | K::ClassDeclaration
+                        | K::RecordDeclaration
+                        | K::RecordStructDeclaration
+                )
+            })?;
         found.push(declaration.clone());
     }
     (!found.is_empty()).then_some(found)
@@ -798,11 +819,12 @@ fn is_plain_default(declarations: &[SyntaxNode]) -> bool {
                     .child_of_kind(K::ParameterList)
                     .is_some_and(|list| list.children().next().is_none()),
                 K::FieldDeclaration | K::PropertyDeclaration => {
-                    !member.child_tokens().any(|token| {
-                        matches!(token.kind(), K::StaticKeyword | K::ConstKeyword)
-                    }) && member
-                        .descendants()
-                        .any(|node| node.kind() == K::EqualsValueClause)
+                    !member
+                        .child_tokens()
+                        .any(|token| matches!(token.kind(), K::StaticKeyword | K::ConstKeyword))
+                        && member
+                            .descendants()
+                            .any(|node| node.kind() == K::EqualsValueClause)
                 }
                 _ => false,
             })
@@ -886,7 +908,10 @@ fn rebuilt(
     let reads_back = |node: &SyntaxNode| -> bool {
         let node = unparenthesized(node);
         let node = if node.kind() == K::RefExpression {
-            node.children().next().map(|inner| unparenthesized(&inner)).unwrap_or(node)
+            node.children()
+                .next()
+                .map(|inner| unparenthesized(&inner))
+                .unwrap_or(node)
         } else {
             node
         };
@@ -1095,7 +1120,9 @@ mod tests {
             format!(
                 "{fields}  void Run(Entity e, Entity o) {{ _pair.Set(e, new Pair {{ A = _pair.Get(o).A, B = 2 }}); }}"
             ),
-            format!("{fields}  void Run(Entity e, int a) {{ _pair.Set(e, new Pair {{ A = a, B = 2 }}); }}"),
+            format!(
+                "{fields}  void Run(Entity e, int a) {{ _pair.Set(e, new Pair {{ A = a, B = 2 }}); }}"
+            ),
         ];
         for body in &kept {
             assert!(values("RLN2017", body).is_empty(), "{body}");
@@ -1106,8 +1133,14 @@ mod tests {
     fn set_of_a_default_value() {
         let bodies = [
             ("  void Run(Entity e) { _dead.Set(e, default); }", "default"),
-            ("  void Run(Entity e) { _dead.Set(e, new Dead()); }", "new Dead()"),
-            ("  void Run(Entity e) { _dead.Set(e, new Dead { }); }", "new Dead { }"),
+            (
+                "  void Run(Entity e) { _dead.Set(e, new Dead()); }",
+                "new Dead()",
+            ),
+            (
+                "  void Run(Entity e) { _dead.Set(e, new Dead { }); }",
+                "new Dead { }",
+            ),
             ("  void Run(Entity e) { _armor.Set(e, new()); }", "new()"),
         ];
         for (body, expected) in bodies {
@@ -1120,7 +1153,10 @@ mod tests {
         ];
         for body in kept {
             let found = values("RLN2018", body);
-            assert!(found.iter().all(|it| it == "new Armor()"), "{body}: {found:?}");
+            assert!(
+                found.iter().all(|it| it == "new Armor()"),
+                "{body}: {found:?}"
+            );
         }
     }
 }
