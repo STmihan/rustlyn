@@ -314,6 +314,7 @@ impl BodyBinder<'_> {
         span: TextSpan,
     ) -> Option<BoundExpression> {
         if is_value_conditional(&value) {
+            self.type_by_value(targets, &value.ty);
             return self.take_apart_branches(syntax, targets, value, span);
         }
         // `(x, y) = (1, 2)`: a tuple literal on the right is converted
@@ -322,6 +323,30 @@ impl BodyBinder<'_> {
         // evaluating it. Anything else converts only once taken apart.
         let value = self.fix_tuple_literal(targets, value);
         self.take_apart_in_phases(syntax, targets, value, span)
+    }
+
+    /// Gives each `var` the type the whole conditional has for it: neither
+    /// branch says on its own what `y` is in `var (x, y) = flag ? (1, null) :
+    /// Pair()`.
+    fn type_by_value(&self, targets: &mut [Target], ty: &Type) {
+        let Some(types) = self
+            .binder
+            .tuple_elements(ty)
+            .filter(|types| types.len() == targets.len())
+        else {
+            return;
+        };
+        for (target, ty) in targets.iter_mut().zip(types) {
+            match target {
+                Target::Nested { targets, .. } => self.type_by_value(targets, &ty),
+                Target::Declare { written, .. } | Target::Discard { written }
+                    if written.is_none() && !ty.is_error() && !matches!(ty, Type::Null) =>
+                {
+                    *written = Some(ty);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `(x, y) = flag ? (1, 2) : default` takes each branch apart on its own

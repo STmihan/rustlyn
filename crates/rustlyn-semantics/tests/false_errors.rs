@@ -984,3 +984,20 @@ fn a_tuple_element_that_cannot_be_called_hides_no_extension_method() {
          }",
     );
 }
+
+// MARK: - a conditional taken apart whose first branch has a null
+
+#[test]
+fn a_deconstructed_conditional_gives_its_variables_its_own_types() {
+    let source = |ty: &str| {
+        format!(
+            "class C {{
+                 (int, string) Pair() => (1, null);
+                 {ty} M(bool flag) {{ var (n, s) = flag ? (2, null) : Pair(); return s; }}
+                 {ty} N(bool flag) {{ var (n, s) = flag ? Pair() : (2, null); return s; }}
+             }}"
+        )
+    };
+    clean(&source("string"));
+    assert_eq!(errors(&source("int")), ["CS0029", "CS0029"]);
+}
