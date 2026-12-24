@@ -846,32 +846,94 @@ fn mentions(files: &mut Files<'_>, impact: &mut Impact, index: usize, limits: Li
 /// The project's C# sources, relative to `root`, outside the folders builds
 /// and Unity write.
 pub fn sources(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    use std::sync::Condvar;
+
+    if !dir.is_dir() {
         return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            if name.starts_with('.')
-                || matches!(
-                    name.as_str(),
-                    "Library" | "Temp" | "obj" | "bin" | "Logs" | "node_modules" | "PackageCache"
-                )
-            {
-                continue;
-            }
-            sources(root, &path, out);
-        } else if name.ends_with(".cs") {
-            out.push(relative_to(
-                &root.to_string_lossy(),
-                &path.to_string_lossy(),
-            ));
-        }
     }
+
+    let root_str = root.to_string_lossy().into_owned();
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(32);
+
+    // Work-stealing directory queue: `(pending_dirs, active_workers)`.
+    let state = Mutex::new((vec![dir.to_path_buf()], 0usize));
+    let ready = Condvar::new();
+    let collected: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let current = {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(next) = guard.0.pop() {
+                                guard.1 += 1;
+                                break Some(next);
+                            }
+                            if guard.1 == 0 {
+                                break None;
+                            }
+                            guard = ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(current) = current else { break };
+
+                    let mut subdirs = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir(&current) {
+                        for entry in entries.flatten() {
+                            let Ok(kind) = entry.file_type() else {
+                                continue;
+                            };
+                            let file_name = entry.file_name();
+                            let name = file_name.to_string_lossy();
+                            if kind.is_dir() {
+                                if name.starts_with('.')
+                                    || matches!(
+                                        name.as_ref(),
+                                        "Library"
+                                            | "Temp"
+                                            | "obj"
+                                            | "bin"
+                                            | "Logs"
+                                            | "node_modules"
+                                            | "PackageCache"
+                                    )
+                                {
+                                    continue;
+                                }
+                                subdirs.push(entry.path());
+                            } else if name.ends_with(".cs") {
+                                local.push(relative_to(&root_str, &entry.path().to_string_lossy()));
+                            }
+                        }
+                    }
+
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.1 -= 1;
+                    if !subdirs.is_empty() {
+                        guard.0.extend(subdirs);
+                        ready.notify_all();
+                    } else if guard.0.is_empty() && guard.1 == 0 {
+                        ready.notify_all();
+                    }
+                }
+                if !local.is_empty() {
+                    collected
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .extend(local);
+                }
+            });
+        }
+    });
+
+    let mut found = collected.into_inner().unwrap_or_else(|e| e.into_inner());
+    found.sort();
+    out.extend(found);
 }
 
 fn utf16_offset_of_line(text: &str, line: usize) -> usize {
