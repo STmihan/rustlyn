@@ -9744,6 +9744,32 @@ class P
 }
 
 #[test]
+fn a_static_member_with_tuples_of_the_type_s_parameter_answers_its_interface() {
+    check(
+        "static_abstract_tuples",
+        r#"
+using System;
+struct Maybe<A> { }
+interface IConflict<V>
+{
+    static abstract (long At, Maybe<V> Value) Resolve((long At, Maybe<V> Value) current, (long At, Maybe<V> Value) proposed);
+}
+struct Last<V> : IConflict<V>
+{
+    public static (long At, Maybe<V> Value) Resolve((long At, Maybe<V> Value) current, (long At, Maybe<V> Value) proposed) =>
+        proposed.At >= current.At ? proposed : current;
+}
+class P
+{
+    static long Resolve<C, V>() where C : IConflict<V> => C.Resolve((1, default), (2, default)).At;
+    static void Main() => Console.WriteLine(Resolve<Last<int>, int>());
+}
+"#,
+        "2\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",

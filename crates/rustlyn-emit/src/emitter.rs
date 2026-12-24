@@ -13901,6 +13901,14 @@ fn same_shape(left: &Type, right: &Type) -> bool {
         (Type::Dynamic, Type::Named { type_arguments, .. })
         | (Type::Named { type_arguments, .. }, Type::Dynamic) => type_arguments.is_empty(),
         (Type::Named { symbol: left, .. }, Type::Named { symbol: right, .. }) => left == right,
+        // The `V` of a `(long, Option<V>)` is each side's own.
+        (Type::Tuple(left), Type::Tuple(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_shape(&left.ty, &right.ty))
+        }
         (
             Type::Array {
                 element: left,
