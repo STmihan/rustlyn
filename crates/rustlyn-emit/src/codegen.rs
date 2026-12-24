@@ -932,8 +932,8 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 }
             }
             MethodSource::StaticConstructor => this.emit_static_initializers(plan)?,
-            // `this` and every argument, as they came, to the member that
-            // answers for this one.
+            // `this`, where there is one, and every argument, as they came, to
+            // the member that answers for this one.
             MethodSource::Forwarding {
                 target,
                 implementation,
@@ -947,13 +947,13 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     None => *target,
                 };
                 let target = this.forwarded_instantiation(target, method)?;
-                let arguments = method.parameters.len();
-                for position in 0..=arguments {
+                let arguments = method.parameters.len() + usize::from(method.instance);
+                for position in 0..arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
                 }
                 let pushes = usize::from(!matches!(method.return_type, Type::Void));
                 this.stream
-                    .call_effect(Instruction::Call(target), arguments + 1, pushes);
+                    .call_effect(Instruction::Call(target), arguments, pushes);
             }
             // The same, to a base class's member: through its slot where it
             // has one, so that what overrides it further down answers.

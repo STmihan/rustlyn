@@ -7347,38 +7347,23 @@ impl Emitter<'_> {
         let Some(class) = self.types.get(&container).copied() else {
             return;
         };
-        let interfaces = self.answering.get(&container).cloned().unwrap_or_default();
-        let own: Vec<Type> = symbols
-            .get(method)
-            .as_method()
-            .map(|detail| {
-                detail
-                    .parameters
-                    .iter()
-                    .map(|parameter| self.type_of(*parameter))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for interface in interfaces {
+        // Only what the type lists itself: the runtime takes a `MethodImpl`
+        // for an interface the type implements, and a class deriving from
+        // this one writes a method of its own that calls this one (see
+        // [`Self::plan_inherited_forwarders`]).
+        for interface in self.implemented_interfaces(container) {
             let Some(declared) = self.interface_member(method, &interface) else {
                 continue;
             };
             // `LocalDate` implements `IAdditionOperators<LocalDate, Period,
             // LocalDate>` and `IAdditionOperators<LocalDate, LocalTime,
             // LocalDateTime>` both: the operator whose parameters are the
-            // construction's is the one that answers for it.
-            let declared_parameters: Vec<Type> = symbols
-                .get(declared)
-                .as_method()
-                .map(|detail| {
-                    detail
-                        .parameters
-                        .iter()
-                        .map(|parameter| self.member_type(*parameter, &interface))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if declared_parameters != own {
+            // construction's is the one that answers for it. One whose
+            // signature differs in an `in`'s modifier is answered through a
+            // forwarding method (see [`Self::plan_forwarders`]).
+            if !self.answers_exactly(method, declared, &interface)
+                || self.signature_modifiers_differ(declared, method)
+            {
                 continue;
             }
             let modifiers = symbols.get(declared).modifiers;
@@ -12905,7 +12890,14 @@ impl Emitter<'_> {
             let prefix = symbols.get(declared).name.clone();
             for member in symbols.get(declared).members.clone() {
                 let symbol = symbols.get(member);
-                if symbol.modifiers.contains(Modifiers::STATIC) {
+                let instance = !symbol.modifiers.contains(Modifiers::STATIC);
+                // Of the static members only an `abstract` or a `virtual`
+                // method can be answered: an indexer is never static.
+                if !instance
+                    && !(symbol.kind == SymbolKind::Method
+                        && (symbol.modifiers.contains(Modifiers::ABSTRACT)
+                            || symbol.modifiers.contains(Modifiers::VIRTUAL)))
+                {
                     continue;
                 }
                 let Some(implementation) = self.implicit_implementation(class, member, &interface)
@@ -12949,12 +12941,18 @@ impl Emitter<'_> {
                             },
                             token,
                             name: format!("{prefix}.{}", symbol.name),
+                            // A static one has no slot: the `MethodImpl` row
+                            // is all there is.
                             flags: method_attributes::PRIVATE
-                                | method_attributes::FINAL
-                                | method_attributes::VIRTUAL
-                                | method_attributes::NEW_SLOT
-                                | method_attributes::HIDE_BY_SIG,
-                            instance: true,
+                                | method_attributes::HIDE_BY_SIG
+                                | if instance {
+                                    method_attributes::FINAL
+                                        | method_attributes::VIRTUAL
+                                        | method_attributes::NEW_SLOT
+                                } else {
+                                    method_attributes::STATIC
+                                },
+                            instance,
                             return_type: self.type_of(implementation),
                             parameters,
                             // A generic method's forwarder is as generic, in

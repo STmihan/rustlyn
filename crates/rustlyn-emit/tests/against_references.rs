@@ -17008,6 +17008,51 @@ static class Program
 }
 
 #[test]
+fn a_static_abstract_member_with_an_in_parameter_is_answered_through_a_forwarder() {
+    // The interface's `in` is under `modreq(InAttribute)` for a static member
+    // too, and a static method's is not: a private static method with the
+    // interface's signature is what the `MethodImpl` row names. A generic
+    // method is paired by its type parameters whatever they are called.
+    check(
+        "StaticInForwarder",
+        r#"
+using System;
+public interface IAdd<TSelf, TOther, TResult> where TSelf : IAdd<TSelf, TOther, TResult>
+{
+    static abstract TResult operator +(in TSelf a, in TOther b);
+    static virtual int Kind(in TSelf a) => 1;
+    static abstract int Count<U>(in TSelf a, U u);
+    static abstract int Plain<U>(U u);
+}
+public struct V<T> : IAdd<V<T>, int, long>, IAdd<V<T>, string, string>
+{
+    public int X;
+    public static long operator +(in V<T> a, in int b) => a.X + b;
+    public static string operator +(in V<T> a, in string b) => a.X + b;
+    public static int Kind(in V<T> a) => 2;
+    public static int Count<TItem>(in V<T> a, TItem u) => 3;
+    public static int Plain<TItem>(TItem u) => 4;
+}
+static class Program
+{
+    static R Add<S, O, R>(S s, O o) where S : IAdd<S, O, R>
+    {
+        Console.Write(S.Kind(s) + " " + S.Count(s, 'c') + " " + S.Plain(1.5) + " ");
+        return s + o;
+    }
+    static void Main()
+    {
+        var v = new V<byte> { X = 1 };
+        Console.WriteLine(Add<V<byte>, int, long>(v, 2));
+        Console.WriteLine(Add<V<byte>, string, string>(v, "s"));
+    }
+}
+"#,
+        "2 3 4 3\n2 3 4 1s\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.
