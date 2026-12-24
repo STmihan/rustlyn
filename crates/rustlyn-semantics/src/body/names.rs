@@ -1078,6 +1078,9 @@ impl BodyBinder<'_> {
                     .or_else(|| members.first().copied())
             }
             && self.kind_of(found) != SymbolKind::NamedType
+            // Nor is anything but a method written with type arguments:
+            // `Change<V>.None` beside an event `Change` is the type's.
+            && (!generic || self.kind_of(found) == SymbolKind::Method)
         {
             self.body
                 .references
@@ -1106,7 +1109,14 @@ impl BodyBinder<'_> {
         }
 
         // `using static Math;` makes `Abs` a name in its own right.
-        if let Some(found) = self.binder.static_import(&self.context, &name) {
+        let imported = if self.invoked {
+            self.binder.static_import(&self.context, &name)
+        } else {
+            let arity = crate::binder::type_argument_count(node);
+            self.binder
+                .nearest_static_import(&self.context, &name, arity)
+        };
+        if let Some(found) = imported {
             self.body
                 .references
                 .insert(span, BoundSymbol::Declared(found));
@@ -2113,7 +2123,17 @@ impl BodyBinder<'_> {
         generics: &[SymbolId],
     ) -> bool {
         let mut extended = self.resolve_extended(extended);
-        if !generics.is_empty() && !matches!(extended, Type::TypeParameter(_)) {
+        // Inference puts nothing else in the place of either of these.
+        if matches!(extended, Type::TypeParameter(_)) {
+            return true;
+        }
+        if extended.symbol() == receiver.symbol() && receiver.symbol().is_some() {
+            return true;
+        }
+        if extended.is_error() || self.never_implements(receiver, &extended) {
+            return false;
+        }
+        if !generics.is_empty() {
             let mut inferred = HashMap::new();
             self.infer_into(&extended, receiver, generics, &mut inferred);
             // Where the receiver does not say what they all are, the block
@@ -2126,17 +2146,8 @@ impl BodyBinder<'_> {
                 extended = extended.substitute(&inferred);
             }
         }
-        if extended.symbol() == receiver.symbol() && receiver.symbol().is_some() {
-            return true;
-        }
-        match extended {
-            Type::TypeParameter(_) => true,
-            Type::Error => false,
-            extended => {
-                self.binder.converts_implicitly(receiver, &extended)
-                    && self.receiver_converts(receiver, &extended)
-            }
-        }
+        self.binder.converts_implicitly(receiver, &extended)
+            && self.receiver_converts(receiver, &extended)
     }
 
     /// Of a method's type parameters, those its extension block (C# 14)
@@ -2156,8 +2167,14 @@ impl BodyBinder<'_> {
     }
 
     pub(super) fn resolve_extended(&self, extended: crate::symbol::TypeSyntaxRef) -> Type {
+        let compilation = self.binder.compilation();
+        if let Some(known) = compilation.cached_extended_type(extended.0) {
+            return known;
+        }
         let mut sink = Diagnostics::new();
-        self.binder.resolve_type_ref(extended, &mut sink)
+        let ty = self.binder.resolve_type_ref(extended, &mut sink);
+        compilation.cache_extended_type(extended.0, ty.clone());
+        ty
     }
 
     /// `x[i]` reaching an indexer an extension block (C# 14) declared for

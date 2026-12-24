@@ -471,7 +471,10 @@ impl Checker<'_> {
             let mut seen: Vec<String> = Vec::new();
             for token in declaration.child_tokens() {
                 let text = token.text().to_string();
-                if !MODIFIERS.contains(&text.as_str()) {
+                // `async Task async()` names the function so.
+                if token.kind() == SyntaxKind::IdentifierToken
+                    || !MODIFIERS.contains(&text.as_str())
+                {
                     continue;
                 }
                 if seen.contains(&text) {

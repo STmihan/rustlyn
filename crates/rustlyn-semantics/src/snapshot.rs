@@ -302,6 +302,8 @@ impl Compilation {
             tree_assemblies,
             metadata_names: RwLock::new(HashMap::new()),
             inheritance: RwLock::new(HashMap::new()),
+            all_bases: RwLock::new(HashMap::new()),
+            extended_types: RwLock::new(HashMap::new()),
             implicit_conversions: RwLock::new(HashMap::new()),
             symbol_types: crate::compilation::SymbolCache::new(metadata_floor),
         };

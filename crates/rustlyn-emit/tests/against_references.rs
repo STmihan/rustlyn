@@ -9646,6 +9646,232 @@ namespace System
 }
 
 #[test]
+fn a_collection_with_two_type_parameters_is_built_of_what_it_enumerates() {
+    check(
+        "collection_built_of_pairs",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+[CollectionBuilder(typeof(Map), nameof(Map.Create))]
+readonly struct Map<K, V> : IEnumerable<KeyValuePair<K, V>>, IEnumerable<(K Key, V Value)>
+{
+    readonly List<(K Key, V Value)> all;
+    public Map(IEnumerable<(K, V)> pairs) { all = new List<(K Key, V Value)>(); foreach (var pair in pairs) all.Add(pair); }
+    public List<(K Key, V Value)>.Enumerator GetEnumerator() => all.GetEnumerator();
+    IEnumerator<(K Key, V Value)> IEnumerable<(K Key, V Value)>.GetEnumerator() => all.GetEnumerator();
+    IEnumerator<KeyValuePair<K, V>> IEnumerable<KeyValuePair<K, V>>.GetEnumerator() => throw null;
+    IEnumerator IEnumerable.GetEnumerator() => all.GetEnumerator();
+}
+static class Map
+{
+    public static Map<K, V> Create<K, V>(IEnumerable<(K, V)> pairs) { Console.Write("sequence "); return new(pairs); }
+    public static Map<K, V> Create<K, V>(ReadOnlySpan<(K, V)> pairs) { Console.Write("span "); return new(pairs.ToArray()); }
+}
+class P
+{
+    static Map<K, V> One<K, V>(K key, V value) => [(key, value)];
+    static void Main()
+    {
+        Map<int, string> none = [], two = [(1, "a"), (2, "b")], more = [.. two, (3, "c")];
+        foreach (var map in new[] { none, two, more, One(7, "x") })
+        {
+            foreach (var (key, value) in map) Console.Write(key + value);
+            Console.WriteLine();
+        }
+    }
+}
+"#,
+        "span span span span \n1a2b\n1a2b3c\n7x\n",
+    );
+}
+
+#[test]
+fn a_record_derives_from_the_record_of_its_base_s_arity() {
+    check(
+        "record_base_arity",
+        r#"
+using System;
+class Val { }
+abstract partial record Val<F, A> { public abstract bool Is { get; } }
+abstract partial record Val<F, A>
+{
+    public sealed record Success(A Value) : Val<F, A> { public override bool Is => true; }
+    public sealed record Fail(F Value) : Val<F, A> { public override bool Is => false; }
+}
+class Outer<T> { public abstract record Part(T Of); }
+sealed record Whole(int N) : Outer<string>.Part("p");
+class P
+{
+    static void Main()
+    {
+        Val<int, string> made = new Val<int, string>.Success("a");
+        Console.WriteLine(made);
+        Console.WriteLine(made == new Val<int, string>.Success("a"));
+        Console.WriteLine(new Whole(3));
+    }
+}
+"#,
+        "Success { Is = True, Value = a }\nTrue\nWhole { Of = p, N = 3 }\n",
+    );
+}
+
+#[test]
+fn a_generic_method_fills_no_slot_of_one_that_is_not() {
+    check(
+        "generic_equals_slot",
+        r#"
+using System;
+struct Maybe<A> : IEquatable<Maybe<A>>
+{
+    public bool Equals(Maybe<A> other) => true;
+    public bool Equals<By>(Maybe<A> other) => false;
+}
+class P
+{
+    static void Main()
+    {
+        IEquatable<Maybe<int>> one = new Maybe<int>();
+        Console.WriteLine(one.Equals(default));
+        foreach (var method in typeof(Maybe<int>).GetMethods())
+            if (method.Name == "Equals" && method.IsGenericMethod) Console.WriteLine(method.IsVirtual);
+    }
+}
+"#,
+        "True\nFalse\n",
+    );
+}
+
+#[test]
+fn a_static_member_with_tuples_of_the_type_s_parameter_answers_its_interface() {
+    check(
+        "static_abstract_tuples",
+        r#"
+using System;
+struct Maybe<A> { }
+interface IConflict<V>
+{
+    static abstract (long At, Maybe<V> Value) Resolve((long At, Maybe<V> Value) current, (long At, Maybe<V> Value) proposed);
+}
+struct Last<V> : IConflict<V>
+{
+    public static (long At, Maybe<V> Value) Resolve((long At, Maybe<V> Value) current, (long At, Maybe<V> Value) proposed) =>
+        proposed.At >= current.At ? proposed : current;
+}
+class P
+{
+    static long Resolve<C, V>() where C : IConflict<V> => C.Resolve((1, default), (2, default)).At;
+    static void Main() => Console.WriteLine(Resolve<Last<int>, int>());
+}
+"#,
+        "2\n",
+    );
+}
+
+#[test]
+fn a_static_explicit_implementation_answers_for_the_interface_it_names() {
+    check(
+        "static_explicit_implementations",
+        r#"
+using System;
+interface IOne<F> where F : IOne<F>
+{
+    static abstract string Empty<A>();
+    static abstract string Name { get; }
+    static abstract F operator +(F a, F b);
+}
+interface ITwo<F> where F : ITwo<F>
+{
+    static abstract string Empty<A>();
+    static abstract string Name { get; }
+    static abstract F operator +(F a, F b);
+}
+interface IBase { static abstract string Of(); }
+interface IDerived : IBase { static string IBase.Of() => "derived"; }
+class Through : IDerived { }
+class Both : IOne<Both>, ITwo<Both>
+{
+    static string IOne<Both>.Empty<A>() => "one";
+    static string ITwo<Both>.Empty<A>() => "two";
+    static string IOne<Both>.Name => "One";
+    static string ITwo<Both>.Name => "Two";
+    static Both IOne<Both>.operator +(Both a, Both b) => null;
+    static Both ITwo<Both>.operator +(Both a, Both b) => a;
+}
+class Mixed : IOne<Mixed>, ITwo<Mixed>
+{
+    public static string Empty<A>() => "public";
+    static string ITwo<Mixed>.Empty<A>() => "two";
+    public static string Name => "Public";
+    static string IOne<Mixed>.Name => "One";
+    public static Mixed operator +(Mixed a, Mixed b) => a;
+    static Mixed IOne<Mixed>.operator +(Mixed a, Mixed b) => null;
+}
+class P
+{
+    static void One<F>(F f) where F : IOne<F> => Console.WriteLine(F.Empty<int>() + F.Name + (f + f == null));
+    static void Two<F>(F f) where F : ITwo<F> => Console.WriteLine(F.Empty<int>() + F.Name + (f + f == null));
+    static string Of<T>() where T : IBase => T.Of();
+    static void Main()
+    {
+        One(new Both());
+        Two(new Both());
+        One(new Mixed());
+        Two(new Mixed());
+        Console.WriteLine(Of<Through>());
+    }
+}
+"#,
+        "oneOneTrue\ntwoTwoFalse\npublicOneTrue\ntwoPublicFalse\nderived\n",
+    );
+}
+
+#[test]
+fn a_capturing_local_function_of_a_struct_may_iterate_or_await() {
+    check(
+        "struct_closure_machines",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+struct S
+{
+    public int N;
+    public IEnumerable<int> Walk(int a) { return Each(); IEnumerable<int> Each() { yield return a; } }
+    public Task<int> Wait(int a) { return Later(); async Task<int> Later() { await Task.Yield(); return a + 1; } }
+    public Func<Task<int>> Made(int a) => async () => { await Task.Yield(); return a + 3; };
+    public async IAsyncEnumerable<int> Both(int a)
+    {
+        await foreach (var x in Each()) yield return x;
+        async IAsyncEnumerable<int> Each() { await Task.Yield(); yield return a + 2; }
+    }
+    public IEnumerable<int> Nested(int a)
+    {
+        Func<int, IEnumerable<int>> f = b => { return Each(); IEnumerable<int> Each() { yield return a + b; } };
+        return f(5);
+    }
+    public IEnumerable<int> Own() { yield return N; }
+}
+class P
+{
+    static async Task Main()
+    {
+        var s = new S { N = 9 };
+        foreach (var x in s.Walk(1)) Console.WriteLine(x);
+        Console.WriteLine(await s.Wait(1));
+        await foreach (var x in s.Both(1)) Console.WriteLine(x);
+        Console.WriteLine(await s.Made(1)());
+        foreach (var x in s.Nested(1)) Console.WriteLine(x);
+        foreach (var x in s.Own()) Console.WriteLine(x);
+    }
+}
+"#,
+        "1\n2\n3\n4\n6\n9\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",

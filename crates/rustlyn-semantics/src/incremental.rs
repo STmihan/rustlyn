@@ -367,6 +367,8 @@ impl Compilation {
             obsolete: std::sync::OnceLock::new(),
             metadata_names: RwLock::new(HashMap::new()),
             inheritance: RwLock::new(HashMap::new()),
+            all_bases: RwLock::new(HashMap::new()),
+            extended_types: RwLock::new(HashMap::new()),
             implicit_conversions: RwLock::new(HashMap::new()),
             symbol_types: SymbolCache::new(self.metadata_floor),
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),

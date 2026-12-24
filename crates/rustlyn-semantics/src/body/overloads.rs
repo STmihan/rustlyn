@@ -1816,6 +1816,200 @@ impl BodyBinder<'_> {
         )
     }
 
+    /// Whether an argument rules a generic candidate out whatever its type
+    /// parameters are inferred to be: a `K<Try, A>` is no `K<Option, T>` for
+    /// any `T`.
+    ///
+    /// Asked before the type arguments are inferred, which costs far more
+    /// and asks the lambdas among the arguments what they return. A library
+    /// that gives each of its types the same operators through extension
+    /// blocks (C# 14) has a thousand candidates for every `*` and none but a
+    /// few that the operands could go to; with a lambda for the other
+    /// operand, its body was bound once for each of the thousand, and every
+    /// operator in it had the thousand to choose from again.
+    ///
+    /// Only an interface is told apart so: nothing but the type itself and
+    /// what it implements converts to one, no operator of its own.
+    fn never_takes(
+        &self,
+        candidate: SymbolId,
+        evidence: &Evidence,
+        inference: &[InferenceArgument],
+    ) -> bool {
+        let symbols = self.binder.compilation().symbols();
+        let Some(detail) = symbols.get(candidate).as_method() else {
+            return false;
+        };
+        if detail.type_parameters.is_empty()
+            || inference.len() > detail.parameters.len()
+            || self.parameter_order(candidate, inference.len()).is_some()
+            || detail.parameters.last().is_some_and(|last| {
+                symbols
+                    .get(*last)
+                    .as_parameter()
+                    .is_some_and(|parameter| parameter.is_params)
+            })
+        {
+            return false;
+        }
+        inference.iter().zip(&detail.parameters).enumerate().any(
+            |(index, (argument, parameter))| {
+                let InferenceArgument::Typed(argument) = argument else {
+                    return false;
+                };
+                // What reaches a parameter by more than its type.
+                if evidence.tuples.get(index).is_some_and(Option::is_some)
+                    || evidence.arms.get(index).is_some_and(Option::is_some)
+                    || evidence
+                        .interpolated
+                        .get(index)
+                        .is_some_and(Option::is_some)
+                    || argument.symbol().is_none()
+                    || self.binder.nullable_underlying(argument).is_some()
+                {
+                    return false;
+                }
+                let mut sink = Diagnostics::new();
+                let wanted = self.binder.type_of(*parameter, &mut sink);
+                self.never_implements(argument, &wanted)
+            },
+        )
+    }
+
+    /// Whether `wanted` is a construction of a generic interface that `ty`
+    /// neither is nor implements, whatever the type parameters in it stand
+    /// for. A type parameter in `ty` is one of the caller's, and a type like
+    /// any other, unless it is still being inferred itself.
+    pub(super) fn never_implements(&self, ty: &Type, wanted: &Type) -> bool {
+        let symbols = self.binder.compilation().symbols();
+        matches!(wanted, Type::Named { symbol, type_arguments }
+            if !type_arguments.is_empty()
+                && symbols.get(*symbol).type_kind() == Some(TypeKind::Interface))
+            && !self.may_reach(ty, wanted, true)
+    }
+
+    /// Whether a conversion by identity or reference could lead from `given`
+    /// to `wanted` — or, where `upward` is false, the other way — for some
+    /// choice of the type parameters in `wanted`. A `true` promises nothing.
+    fn may_reach(&self, given: &Type, wanted: &Type, upward: bool) -> bool {
+        if let Some(settled) = self.settled_match(given, wanted) {
+            let (from, to) = if upward {
+                (given, wanted)
+            } else {
+                (wanted, given)
+            };
+            return settled || self.binder.converts_implicitly(from, to);
+        }
+        let (Some(mine), Type::Named { symbol: theirs, .. }) = (given.symbol(), wanted) else {
+            return true;
+        };
+        let theirs = *theirs;
+        if self.still_inferred(given) {
+            return true;
+        }
+        if mine == theirs {
+            return self.arguments_may_reach(given, wanted, upward);
+        }
+        let (from, source, target) = if upward {
+            (given, mine, theirs)
+        } else {
+            (wanted, theirs, mine)
+        };
+        let substitution = self.binder.type_substitution(from);
+        self.binder
+            .all_bases_of(source)
+            .iter()
+            .filter(|base| base.symbol() == Some(target))
+            .any(|base| {
+                let base = base.substitute(&substitution);
+                if upward {
+                    self.arguments_may_reach(&base, wanted, upward)
+                } else {
+                    self.arguments_may_reach(given, &base, upward)
+                }
+            })
+    }
+
+    /// [`Self::may_reach`] for two constructions of one type, argument by
+    /// argument, as the variance of each parameter allows.
+    fn arguments_may_reach(&self, given: &Type, wanted: &Type, upward: bool) -> bool {
+        let (
+            Type::Named {
+                symbol,
+                type_arguments: given,
+            },
+            Type::Named {
+                type_arguments: wanted,
+                ..
+            },
+        ) = (given, wanted)
+        else {
+            return true;
+        };
+        let symbols = self.binder.compilation().symbols();
+        let Some(detail) = symbols.get(*symbol).as_named_type() else {
+            return true;
+        };
+        given.len() != wanted.len()
+            || given.iter().zip(wanted).zip(&detail.type_parameters).all(
+                |((given, wanted), parameter)| {
+                    let variance = symbols
+                        .get(*parameter)
+                        .as_type_parameter()
+                        .map_or(Variance::None, |detail| detail.variance);
+                    match variance {
+                        Variance::Out => self.may_reach(given, wanted, upward),
+                        Variance::In => self.may_reach(given, wanted, !upward),
+                        Variance::None => self.may_equal(given, wanted),
+                    }
+                },
+            )
+    }
+
+    /// Whether the two could be one type for some choice of the type
+    /// parameters in `wanted`.
+    fn may_equal(&self, given: &Type, wanted: &Type) -> bool {
+        if let Some(settled) = self.settled_match(given, wanted) {
+            return settled;
+        }
+        match (given, wanted) {
+            (
+                Type::Named {
+                    symbol: mine,
+                    type_arguments: given,
+                },
+                Type::Named {
+                    symbol: theirs,
+                    type_arguments: wanted,
+                },
+            ) => {
+                mine == theirs
+                    && given.len() == wanted.len()
+                    && given
+                        .iter()
+                        .zip(wanted)
+                        .all(|(given, wanted)| self.may_equal(given, wanted))
+            }
+            (Type::TypeParameter(_), Type::Named { .. }) => self.still_inferred(given),
+            // A tuple may be written as a `ValueTuple`, and the like.
+            _ => true,
+        }
+    }
+
+    /// Whether a type is itself a type parameter a call around this one is
+    /// still inferring.
+    fn still_inferred(&self, ty: &Type) -> bool {
+        matches!(ty, Type::TypeParameter(_)) && self.mentions_foreign_type_parameter(ty)
+    }
+
+    /// Whether two types are the same, where nothing in either is still to
+    /// be inferred.
+    fn settled_match(&self, given: &Type, wanted: &Type) -> Option<bool> {
+        (!mentions_a_type_parameter(wanted)
+            && !(mentions_a_type_parameter(given) && self.mentions_foreign_type_parameter(given)))
+        .then(|| self.identical(given, wanted))
+    }
+
     pub(super) fn resolve_call(
         &self,
         candidates: &[SymbolId],
@@ -1930,6 +2124,9 @@ impl BodyBinder<'_> {
             }
             let (candidate, through) = seen;
             let receiver = through.as_ref().unwrap_or(receiver);
+            if self.never_takes(*candidate, evidence, &inference) {
+                continue;
+            }
             let Some(shape) =
                 self.candidate_shape(*candidate, &inferring, receiver, explicit, &inference)
             else {

@@ -1364,9 +1364,14 @@ impl<'a> Declarer<'a> {
             .as_named_type()
             .and_then(|detail| detail.base_types.first().copied())?;
         let written = self.syntax_text(first.0)?;
-        let written: String = written.chars().filter(|c| !c.is_whitespace()).collect();
-        let bare = written.split('<').next().unwrap_or(&written);
-        let simple = bare.rsplit(['.', ':']).next().unwrap_or(bare);
+        let (simple, arity) = last_name(&written);
+        let simple = simple.as_str();
+        let named = |id: SymbolId| {
+            self.symbols
+                .get(id)
+                .as_named_type()
+                .is_some_and(|detail| detail.arity == arity)
+        };
         // The type of that name nearest the record: its own container's
         // members first, then outward, then anywhere.
         let mut container = self.symbols.get(owner).container;
@@ -1376,7 +1381,7 @@ impl<'a> Declarer<'a> {
                 .lookup(current, simple)
                 .iter()
                 .copied()
-                .find(|id| *id != owner && self.symbols.get(*id).kind == SymbolKind::NamedType);
+                .find(|id| *id != owner && named(*id));
             if let Some(found) = found {
                 return (self.symbols.get(found).type_kind() == Some(TypeKind::Record))
                     .then_some(found);
@@ -1387,9 +1392,9 @@ impl<'a> Declarer<'a> {
             .iter()
             .find(|symbol| {
                 symbol.id != owner
-                    && symbol.kind == SymbolKind::NamedType
                     && symbol.name == simple
                     && symbol.type_kind() == Some(TypeKind::Record)
+                    && named(symbol.id)
             })
             .map(|symbol| symbol.id)
     }
@@ -4084,4 +4089,31 @@ fn inherited_from_reference(
             .and_then(crate::types::Type::symbol);
     }
     None
+}
+
+/// The last name of a type as written, and how many type arguments are
+/// written after it: `N.Outer<int>.Result<A, (B, C)>` is `Result`, with two.
+fn last_name(written: &str) -> (String, usize) {
+    let mut name = String::new();
+    let mut arity = 0;
+    let mut depth = 0_usize;
+    for c in written.chars().filter(|c| !c.is_whitespace()) {
+        match c {
+            '<' | '(' | '[' => {
+                if c == '<' && depth == 0 {
+                    arity = 1;
+                }
+                depth += 1;
+            }
+            '>' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 1 => arity += 1,
+            '.' | ':' if depth == 0 => {
+                name.clear();
+                arity = 0;
+            }
+            c if depth == 0 => name.push(c),
+            _ => {}
+        }
+    }
+    (name, arity)
 }

@@ -853,3 +853,196 @@ fn union_is_a_name_where_no_language_version_is_given() {
          class P { static union Make() { union u = new union(); return u; } static void Main() { var x = Make(); } }",
     );
 }
+
+// MARK: - a type nearer than a `using static` member of its name
+
+#[test]
+fn a_type_is_found_before_a_static_import_further_out() {
+    let source = |body: &str| {
+        format!(
+            "using static N.Prelude;
+             using Array = System.Array;
+             namespace N;
+             static class Prelude {{
+                 public static int Seq() => 0;
+                 public static int Seq<A>(A a) => 0;
+                 public static int Array() => 0;
+                 public static int Fail() => 0;
+             }}
+             interface IEmpty<A> where A : IEmpty<A> {{ static abstract A Empty {{ get; }} }}
+             static class Seq {{ public static int Of() => 1; }}
+             struct Seq<A> {{ public static int Empty => 2; }}
+             class C {{ {body} }}"
+        )
+    };
+    clean(&source(
+        "int A() => Seq.Of(); int B() => Seq<int>.Empty; int D() => Seq(3); int E() => Seq();
+         Fail F<Fail>() where Fail : IEmpty<Fail> => Fail.Empty; System.Type G() => typeof(Array);",
+    ));
+    // Each of them has a type, so each is refused as something else.
+    assert_eq!(
+        errors(&source(
+            "string A() => Seq.Of(); string B() => Seq<int>.Empty; string D() => Seq(3);
+             string F<Fail>() where Fail : IEmpty<Fail> => Fail.Empty;"
+        )),
+        ["CS0029", "CS0029", "CS0029", "CS0029"],
+    );
+}
+
+// MARK: - a type written with type arguments beside an event of its name
+
+#[test]
+fn a_name_with_type_arguments_is_no_event_or_field() {
+    clean(
+        "class Change<V> { public static Change<V> None => null; }
+         class Item<V> { public static int Size => 1; }
+         class C<V> {
+             event System.Action Change;
+             int Item;
+             Change<V> A() { if (Change != null) Change(); return Change<V>.None; }
+             int B() => Item<V>.Size + Item;
+         }",
+    );
+}
+
+// MARK: - a function named `async`
+
+#[test]
+fn a_local_function_may_be_named_async() {
+    // The core library here has no `Task`, which is not what this is about.
+    let found = errors(
+        "using System.Threading.Tasks;
+         class C {
+             async Task M() {
+                 async Task async() { await Task.Yield(); }
+                 await async();
+             }
+         }",
+    );
+    assert!(!found.contains(&"CS1004".to_string()), "{found:?}");
+}
+
+// MARK: - a method group named on a type parameter
+
+#[test]
+fn a_method_group_named_on_a_type_parameter_infers_through_its_constraint() {
+    clean(
+        "using System;
+         interface K<in F, A> { }
+         interface INum<A> { static abstract A Neg(A x); static abstract A Add(A x, A y); }
+         interface IMove<S, T> { static abstract K<S, A> Move<A>(K<T, A> x); }
+         interface IPure<F> where F : IPure<F> { static abstract K<F, A> Pure<A>(A a); }
+         static class E {
+             public static K<F, B> Map<F, A, B>(this K<F, A> a, Func<A, B> f) => null;
+             public static K<F, B> Bind<F, A, B>(this K<F, A> a, Func<A, K<F, B>> f) => null;
+             public static K<F, C> Apply<F, A, B, C>(this (K<F, A>, K<F, B>) a, Func<A, B, C> f) => null;
+         }
+         class C {
+             K<F, A> M1<N, F, A>(K<F, A> a) where N : INum<A> => a.Map(N.Neg);
+             K<F, A> M2<N, F, A>(K<F, A> a) where N : INum<A> => (a, a).Apply(N.Add);
+             K<F, K<S, B>> M3<F, S, U, B>(K<F, K<U, B>> a) where S : IMove<S, U> => a.Map(S.Move);
+             K<F, int> M4<F>(K<F, int> a) where F : IPure<F> => a.Bind(F.Pure);
+         }",
+    );
+}
+
+// MARK: - a generic method of a group that cannot take what it is handed
+
+#[test]
+fn a_generic_method_is_no_delegate_its_type_parameters_cannot_be_inferred_from() {
+    let source = |ty: &str| {
+        format!(
+            "using System;
+             class Seq<A> {{
+                 public S Fold<S>(S s, Func<A, Func<S, S>> f) => s;
+                 public S Fold<S>(S s, Func<S, A, S> f) => s;
+             }}
+             class C {{
+                 static A Combine<A>(A x, A y) => x;
+                 static A Combine<A>(Seq<A> xs, params int[] rest) => default;
+                 static A Combine<A>(Seq<A> xs) => default;
+                 {ty} M<A>(Seq<A> xs, A zero) => xs.Fold(zero, Combine);
+             }}"
+        )
+    };
+    clean(&source("A"));
+    assert_eq!(errors(&source("string")), ["CS0029"]);
+}
+
+// MARK: - an extension method with the name of a tuple element
+
+#[test]
+fn a_tuple_element_that_cannot_be_called_hides_no_extension_method() {
+    clean(
+        "using System;
+         static class E { public static R Map<A, B, R>(this (A, B) t, Func<A, B, R> f) => f(t.Item1, t.Item2); }
+         class C {
+             (int Map, string Value) Pair() => (1, null);
+             (Func<int, int> Map, int Value) Held() => (null, 1);
+             (string, int) M() => Pair().Map((x, y) => (y, x));
+             int N() => Held().Map(3);
+         }",
+    );
+}
+
+// MARK: - a conditional taken apart whose first branch has a null
+
+#[test]
+fn a_deconstructed_conditional_gives_its_variables_its_own_types() {
+    let source = |ty: &str| {
+        format!(
+            "class C {{
+                 (int, string) Pair() => (1, null);
+                 {ty} M(bool flag) {{ var (n, s) = flag ? (2, null) : Pair(); return s; }}
+                 {ty} N(bool flag) {{ var (n, s) = flag ? Pair() : (2, null); return s; }}
+             }}"
+        )
+    };
+    clean(&source("string"));
+    assert_eq!(errors(&source("int")), ["CS0029", "CS0029"]);
+}
+
+// MARK: - a query over a type that is no sequence
+
+#[test]
+fn a_query_over_no_sequence_ranges_over_what_its_methods_hand_on() {
+    clean(
+        "using System;
+         interface K<in F, A> { }
+         class Guard<E> { }
+         class Unit { }
+         static class E {
+             public static K<F, B> Select<F, A, B>(this K<F, A> m, Func<A, B> f) => null;
+             public static K<F, C> SelectMany<F, A, B, C>(this K<F, A> m, Func<A, K<F, B>> f, Func<A, B, C> p) => null;
+             public static K<F, C> SelectMany<E, F, A, C>(this K<F, A> m, Func<A, Guard<E>> f, Func<A, Unit, C> p) => null;
+         }
+         class C {
+             K<F, B> M1<F, A, B>(K<F, A> m, Func<A, K<F, B>> f) => from a in m from b in f(a) select b;
+             K<F, (A, B)> M2<F, A, B>(K<F, A> m, Func<A, K<F, B>> f) =>
+                 from a in m from b in f(a) let c = (a, b) from _ in m select c;
+             K<F, Unit> M3<F, A>(K<F, A> m, Guard<A> g) => from a in m from b in g select b;
+         }",
+    );
+}
+
+// MARK: - an extension method where no instance one suits the lambda
+
+#[test]
+fn a_lambda_that_suits_no_instance_method_goes_to_an_extension() {
+    clean(
+        "using System;
+         interface K<in F, A> { }
+         class Tag { }
+         class IO<A> : K<Tag, A> {
+             public IO<B> Bind<B>(Func<A, K<Tag, B>> f) => null;
+             public IO<B> Bind<B>(Func<A, IO<B>> f) => null;
+         }
+         static class E {
+             public static K<M, B> Bind<M, A, B>(this IO<A> io, Func<A, K<M, B>> f) => null;
+         }
+         class C {
+             K<M, B> M1<M, A, B>(IO<A> io, Func<A, K<M, B>> f) => io.Bind(x => f(x));
+             IO<B> M2<A, B>(IO<A> io, Func<A, IO<B>> f) => io.Bind(x => f(x));
+         }",
+    );
+}

@@ -532,6 +532,11 @@ struct ExplicitImpl {
     declaration: Declaration,
 }
 
+/// The bodies explicit implementations gave an interface member, each with
+/// the construction of the interface it names: by the type, the member and,
+/// of a property, whether it is the setter.
+type NamedAnswers = HashMap<(Token, SymbolId, Option<bool>), Vec<(Type, Token)>>;
+
 /// The interface member an explicit implementation answers, named the way it
 /// will have to be looked up once every type has a token.
 enum Declaration {
@@ -708,6 +713,10 @@ pub(crate) struct Emitter<'a> {
     /// complete: the interface it names may be planned after the type that
     /// implements it, so the token it needs does not exist yet.
     explicit_impls: Vec<ExplicitImpl>,
+    /// Which method a type wrote for an interface member by naming the
+    /// interface, by the type, the member and the accessor: a public member
+    /// of the same shape does not answer for it beside that one.
+    named_answers: NamedAnswers,
     /// The bodies that override with a narrower return type (C# 9), which
     /// carry `[PreserveBaseOverrides]`: an override of one of them further
     /// down then answers the base's slot too.
@@ -1370,6 +1379,7 @@ impl<'a> Emitter<'a> {
             async_pending: Vec::new(),
             async_bodies: HashMap::new(),
             explicit_impls: Vec::new(),
+            named_answers: HashMap::new(),
             covariant_bodies: std::collections::HashSet::new(),
             display_pending: Vec::new(),
             closure_hosts: HashMap::new(),
@@ -7798,9 +7808,7 @@ impl Emitter<'_> {
         // property has to be virtual too, or the interface's call reaches
         // nothing, and final so that nothing can override it out from under
         // the interface.
-        let explicit = instance
-            .then(|| self.explicit_interface(property))
-            .flatten();
+        let explicit = self.explicit_interface(property);
         // An explicit implementation's property is `N.I.P` and its accessors
         // `N.I.get_P`, the interface written as Roslyn writes it.
         let (name, accessor_prefix, accessor_base) = match &explicit {
@@ -7819,7 +7827,7 @@ impl Emitter<'_> {
         };
         let accessor_flags = if interface && instance {
             interface_accessor(None)
-        } else if explicit.is_some() {
+        } else if instance && explicit.is_some() {
             method_attributes::PRIVATE
                 | method_attributes::FINAL
                 | method_attributes::VIRTUAL
@@ -8157,13 +8165,16 @@ impl Emitter<'_> {
         // A method that implements an interface member has to sit in a slot
         // of its own and may not be overridden out of it, or the interface's
         // call would reach something else.
-        let explicit = instance.then(|| self.explicit_interface(method)).flatten();
+        // A static one answers for the interface it names and no other: that
+        // `Empty` of `IOther<C>` has the shape of `IThis<C>.Empty` says
+        // nothing, and two rows for one declaration do not load.
+        let explicit = self.explicit_interface(method);
         // A member of an interface is what C# 8 makes of what it wrote: a
         // slot of the interface's, abstract or with a body, or a method of
         // its own that nothing overrides.
         if interface && instance {
             flags = self.interface_member_flags(method, symbol.accessibility, explicit.is_some());
-        } else if explicit.is_some() {
+        } else if instance && explicit.is_some() {
             // An explicit implementation is private, sealed and in a slot of
             // its own: nothing may call it by name and nothing may override
             // it. The `MethodImpl` row is what connects it to the interface —
@@ -8172,6 +8183,12 @@ impl Emitter<'_> {
                 | method_attributes::FINAL
                 | method_attributes::VIRTUAL
                 | method_attributes::NEW_SLOT
+                | method_attributes::HIDE_BY_SIG;
+        } else if explicit.is_some() {
+            // A static one has no slot, and is private whatever it is: an
+            // operator is no public one of its type's.
+            flags = method_attributes::PRIVATE
+                | method_attributes::STATIC
                 | method_attributes::HIDE_BY_SIG;
         } else if !interface
             && instance
@@ -9806,6 +9823,7 @@ impl Emitter<'_> {
         };
         let name = symbols.get(method).name.clone();
         let arity = detail.parameters.len();
+        let generic = detail.type_parameters.len();
         self.answering
             .get(&container)
             .map(Vec::as_slice)
@@ -9815,10 +9833,10 @@ impl Emitter<'_> {
             .any(|interface| {
                 symbols.lookup(interface, &name).iter().any(|candidate| {
                     self.is_interface_slot(*candidate)
-                        && symbols
-                            .get(*candidate)
-                            .as_method()
-                            .is_some_and(|member| member.parameters.len() == arity)
+                        && symbols.get(*candidate).as_method().is_some_and(|member| {
+                            member.parameters.len() == arity
+                                && member.type_parameters.len() == generic
+                        })
                 })
             })
     }
@@ -10101,6 +10119,10 @@ impl Emitter<'_> {
         let Some(class) = self.types.get(&container).copied() else {
             return;
         };
+        self.named_answers
+            .entry((class, declared, setter))
+            .or_default()
+            .push((interface.clone(), body));
         let declaration = match setter {
             None => Declaration::Method {
                 member: declared,
@@ -10340,6 +10362,23 @@ impl Emitter<'_> {
     /// `MethodImpl` row, now that every type has its token.
     fn write_method_impls(&mut self) -> Result<(), EmitError> {
         for pending in std::mem::take(&mut self.explicit_impls) {
+            let answered = match &pending.declaration {
+                Declaration::Method { member, interface } => Some((*member, interface, None)),
+                Declaration::Accessor {
+                    property,
+                    interface,
+                    setter,
+                } => Some((*property, interface, Some(*setter))),
+                Declaration::Override { .. } => None,
+            };
+            if let Some((member, interface, setter)) = answered
+                && let Some(named) = self.named_answers.get(&(pending.class, member, setter))
+                && named
+                    .iter()
+                    .any(|(of, body)| of == interface && *body != pending.body)
+            {
+                continue;
+            }
             let declaration = match &pending.declaration {
                 Declaration::Method { member, interface } => {
                     self.declared_method_token(*member, interface)
@@ -14044,6 +14083,14 @@ fn same_shape(left: &Type, right: &Type) -> bool {
         (Type::Dynamic, Type::Named { type_arguments, .. })
         | (Type::Named { type_arguments, .. }, Type::Dynamic) => type_arguments.is_empty(),
         (Type::Named { symbol: left, .. }, Type::Named { symbol: right, .. }) => left == right,
+        // The `V` of a `(long, Option<V>)` is each side's own.
+        (Type::Tuple(left), Type::Tuple(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_shape(&left.ty, &right.ty))
+        }
         (
             Type::Array {
                 element: left,
