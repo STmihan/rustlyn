@@ -9828,6 +9828,50 @@ class P
 }
 
 #[test]
+fn a_capturing_local_function_of_a_struct_may_iterate_or_await() {
+    check(
+        "struct_closure_machines",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+struct S
+{
+    public int N;
+    public IEnumerable<int> Walk(int a) { return Each(); IEnumerable<int> Each() { yield return a; } }
+    public Task<int> Wait(int a) { return Later(); async Task<int> Later() { await Task.Yield(); return a + 1; } }
+    public Func<Task<int>> Made(int a) => async () => { await Task.Yield(); return a + 3; };
+    public async IAsyncEnumerable<int> Both(int a)
+    {
+        await foreach (var x in Each()) yield return x;
+        async IAsyncEnumerable<int> Each() { await Task.Yield(); yield return a + 2; }
+    }
+    public IEnumerable<int> Nested(int a)
+    {
+        Func<int, IEnumerable<int>> f = b => { return Each(); IEnumerable<int> Each() { yield return a + b; } };
+        return f(5);
+    }
+    public IEnumerable<int> Own() { yield return N; }
+}
+class P
+{
+    static async Task Main()
+    {
+        var s = new S { N = 9 };
+        foreach (var x in s.Walk(1)) Console.WriteLine(x);
+        Console.WriteLine(await s.Wait(1));
+        await foreach (var x in s.Both(1)) Console.WriteLine(x);
+        Console.WriteLine(await s.Made(1)());
+        foreach (var x in s.Nested(1)) Console.WriteLine(x);
+        foreach (var x in s.Own()) Console.WriteLine(x);
+    }
+}
+"#,
+        "1\n2\n3\n4\n6\n9\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",

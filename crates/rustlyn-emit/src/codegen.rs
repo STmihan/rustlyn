@@ -7699,10 +7699,13 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
     /// The width a reference to this type is read and written at.
     /// `this` as a value: the argument itself in a class, and what the
     /// argument points at in a struct, whose `this` is an address. A state
-    /// machine or display class made inside a struct keeps a copy.
+    /// machine or display class made inside a struct keeps a copy. The
+    /// method of a display class has that class for its `this`, whatever
+    /// the type around it is.
     pub(crate) fn push_this_value(&mut self) -> Result<(), EmitError> {
         self.stream.emit(Instruction::LoadArgument(0));
-        if self.instance && self.in_value_type {
+        let in_display = matches!(self.display, Some((_, DisplayAt::This)));
+        if self.instance && self.in_value_type && !in_display {
             let ty = self.self_type.clone();
             let kind = self.indirect_kind(&ty)?;
             self.stream.emit(Instruction::LoadIndirect(kind));
