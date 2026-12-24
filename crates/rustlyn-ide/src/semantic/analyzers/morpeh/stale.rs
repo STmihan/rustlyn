@@ -265,7 +265,8 @@ impl Stale<'_, '_, '_, '_> {
 }
 
 fn is_commit(call: &SyntaxNode) -> bool {
-    member_call(call).is_some_and(|(_, name, arguments)| name.text() == "Commit" && arguments.is_empty())
+    member_call(call)
+        .is_some_and(|(_, name, arguments)| name.text() == "Commit" && arguments.is_empty())
 }
 
 impl Rule for Stale<'_, '_, '_, '_> {

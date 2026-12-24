@@ -138,8 +138,7 @@ fn simple_call(call: &SyntaxNode) -> Option<(SyntaxNode, String, String)> {
     let [argument] = arguments.as_slice() else {
         return None;
     };
-    if argument.child_tokens().next().is_some() || argument.child_of_kind(K::NameColon).is_some()
-    {
+    if argument.child_tokens().next().is_some() || argument.child_of_kind(K::NameColon).is_some() {
         return None;
     }
     let value = argument.children().last()?;
@@ -153,10 +152,9 @@ fn simple_call(call: &SyntaxNode) -> Option<(SyntaxNode, String, String)> {
 fn is_plain(node: &SyntaxNode) -> bool {
     match node.kind() {
         K::IdentifierName | K::ThisExpression => true,
-        K::SimpleMemberAccessExpression => node
-            .children()
-            .next()
-            .is_some_and(|inner| is_plain(&inner)),
+        K::SimpleMemberAccessExpression => {
+            node.children().next().is_some_and(|inner| is_plain(&inner))
+        }
         K::NumericLiteralExpression | K::StringLiteralExpression => true,
         _ => false,
     }

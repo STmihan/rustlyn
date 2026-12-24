@@ -23,8 +23,8 @@ use rustlyn_semantics::SymbolKind;
 use rustlyn_syntax::{SyntaxKind as K, SyntaxNode};
 
 use super::{
-    AnalyzerDiagnostic, Checker, Component, called_on, field_name, is_plain_argument,
-    iteration, jumps, member_call, shape_of_all, statements, unparenthesized, values_of,
+    AnalyzerDiagnostic, Checker, Component, called_on, field_name, is_plain_argument, iteration,
+    jumps, member_call, shape_of_all, statements, unparenthesized, values_of,
 };
 
 pub(super) fn run(checker: &mut Checker<'_, '_, '_>, root: &SyntaxNode) {
@@ -178,7 +178,11 @@ fn only_continues(statement: &SyntaxNode) -> bool {
 
 /// The components the loop body sets, adds or removes, on any entity, there
 /// or in a method of the type it hands the entity to.
-fn changed_in(checker: &mut Checker<'_, '_, '_>, body: &SyntaxNode, entity: &str) -> Vec<Component> {
+fn changed_in(
+    checker: &mut Checker<'_, '_, '_>,
+    body: &SyntaxNode,
+    entity: &str,
+) -> Vec<Component> {
     let calls: Vec<SyntaxNode> = body
         .descendants()
         .filter(|node| node.kind() == K::InvocationExpression)
@@ -217,11 +221,7 @@ fn walk_the_stash(
                 let Some(argument) = node.parent().cloned() else {
                     return;
                 };
-                let Some(call) = argument
-                    .parent()
-                    .and_then(|list| list.parent())
-                    .cloned()
-                else {
+                let Some(call) = argument.parent().and_then(|list| list.parent()).cloned() else {
                     return;
                 };
                 if argument.kind() != K::Argument || !is_plain_argument(&argument, entity) {
@@ -299,13 +299,9 @@ pub(super) fn leaves_stashes_alone(checker: &mut Checker<'_, '_, '_>, call: &Syn
         return false;
     }
     // A static method of a type the compiler knows, given no entity.
-    let static_call = checker
-        .view
-        .model
-        .symbol_at(&target)
-        .is_some_and(|symbol| {
-            checker.view.compilation().symbols().get(symbol).kind == SymbolKind::NamedType
-        });
+    let static_call = checker.view.model.symbol_at(&target).is_some_and(|symbol| {
+        checker.view.compilation().symbols().get(symbol).kind == SymbolKind::NamedType
+    });
     let arguments: Vec<SyntaxNode> = call
         .child_of_kind(K::ArgumentList)
         .map(|list| list.children().collect())
@@ -417,7 +413,8 @@ fn emptiness_only(checker: &mut Checker<'_, '_, '_>, declaration: &SyntaxNode) {
             let Some(component) = only.filter(|_| known) else {
                 continue;
             };
-            if !only_asked_if_empty(declaration, &name) || used_elsewhere(checker, declaration, &name)
+            if !only_asked_if_empty(declaration, &name)
+                || used_elsewhere(checker, declaration, &name)
             {
                 continue;
             }
