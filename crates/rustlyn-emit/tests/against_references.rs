@@ -31808,3 +31808,50 @@ class Program
          18 shared!\n",
     );
 }
+
+/// `extension<A, B>(K<Op, A>)` gives `a >>> b` to an `Op<int>`, though the
+/// receiver says nothing of `B`; a method group of an extension block is
+/// inferred from its receiver. The output is `csc`'s.
+#[test]
+fn an_extension_operator_reaches_a_class_through_the_interface_its_block_extends() {
+    check(
+        "OperatorsThroughInterfaces",
+        r#"
+using System;
+
+public interface K<in F, A> { }
+public class Op { }
+public class Op<A> : K<Op, A>
+{
+    public A Value;
+    public static implicit operator Op<A>(A value) => new Op<A> { Value = value };
+}
+public static class Operators
+{
+    extension<A, B>(K<Op, A> self)
+    {
+        public static Op<B> operator >>> (K<Op, A> a, K<Op, B> b) => (Op<B>)b;
+        public static Op<B> operator >> (K<Op, A> a, K<Op, B> b) => (Op<B>)b;
+        public static Op<B> operator >> (K<Op, A> a, Func<A, K<Op, B>> b) => (Op<B>)b(((Op<A>)a).Value);
+    }
+    extension<F, A>(K<F, A> self)
+    {
+        public K<F, B> Map<B>(Func<A, B> f) => (K<F, B>)(object)new Op<B> { Value = f(((Op<A>)(object)self).Value) };
+    }
+}
+class Program
+{
+    static K<Op, B> Apply<A, B>(K<Op, Func<A, B>> f, K<Op, A> a) => f >> a.Map;
+
+    static void Main()
+    {
+        Op<int> a = 1; Op<string> b = "x"; Op<Func<int, string>> f = new Op<Func<int, string>> { Value = n => "f" + n };
+        Console.WriteLine($"{(a >> b).Value} {(a >>> b).Value} {(a >>> a >>> b).Value} {(a >> (x => (Op<string>)("q" + x))).Value}");
+        Console.WriteLine(((Op<string>)Apply(f, a)).Value);
+    }
+}
+"#,
+        "x x x q1\n\
+         f1\n",
+    );
+}

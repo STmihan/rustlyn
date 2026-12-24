@@ -1474,6 +1474,23 @@ impl BodyBinder<'_> {
                 continue;
             }
             let mut inferred = HashMap::new();
+            // `ma.Map` on a `K<F, A>`: the receiver an extension method is
+            // closed over says what the type parameters in its type are.
+            if let (1, Some(receiver), Some(first)) =
+                (skip, receiver, detail.parameters.first().copied())
+            {
+                let extended = self.binder.type_of(first, &mut Diagnostics::new());
+                self.infer_into(
+                    extended.value(),
+                    receiver,
+                    &detail.type_parameters,
+                    &mut inferred,
+                );
+            }
+            let parameters: Vec<Type> = parameters
+                .iter()
+                .map(|parameter| parameter.substitute(&inferred))
+                .collect();
             for (parameter, given) in parameters.iter().zip(taken) {
                 self.infer_into(parameter, given, &detail.type_parameters, &mut inferred);
             }

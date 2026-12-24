@@ -2136,13 +2136,9 @@ impl BodyBinder<'_> {
         if !generics.is_empty() {
             let mut inferred = HashMap::new();
             self.infer_into(&extended, receiver, generics, &mut inferred);
-            // Where the receiver does not say what they all are, the block
-            // is judged as written, and the call says it cannot tell.
-            if generics
-                .iter()
-                .all(|generic| inferred.contains_key(generic))
-                && self.satisfies_constraints(generics, &inferred)
-            {
+            // One the receiver does not mention, the `B` of an
+            // `extension<A, B>(K<Op, A>)`, is left for the call to say.
+            if self.satisfies_constraints(generics, &inferred) {
                 extended = extended.substitute(&inferred);
             }
         }
