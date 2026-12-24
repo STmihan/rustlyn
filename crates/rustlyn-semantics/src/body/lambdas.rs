@@ -10,6 +10,7 @@ use rustlyn_text::TextSpan;
 use super::Evidence;
 use super::inference::LambdaAnswer;
 use super::natural::invoke_parameters_ref_kinds;
+use super::overloads::mentions_any;
 use super::{
     BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, ThroughLambdas, arity_fits, generality,
 };
@@ -1561,6 +1562,7 @@ impl BodyBinder<'_> {
                         )
                     })
                     && self.group_return_fits(*method, parameter, &wanted_return)
+                    && self.generic_method_takes(detail, skip, &taken)
                     // A method takes what a delegate hands it by identity or
                     // reference conversion (§10.8), and `dynamic` has only
                     // `object` for either: `F(string)` is no `In<dynamic>`.
@@ -1576,6 +1578,45 @@ impl BodyBinder<'_> {
                             }
                         })
             })
+        })
+    }
+
+    /// Whether the type parameters of a generic method of a group can be what
+    /// a delegate handing over `taken` makes them (§12.6.3.14): `Sum<T>(List<T>)`
+    /// is no `Func<A, …>` for an `A` that is no list. A method that is not
+    /// generic, and what is still being inferred, has its say later.
+    fn generic_method_takes(
+        &self,
+        detail: &crate::symbol::Method,
+        skip: usize,
+        taken: &[Type],
+    ) -> bool {
+        if detail.type_parameters.is_empty()
+            || taken
+                .iter()
+                .any(|given| given.is_error() || self.mentions_foreign_type_parameter(given))
+        {
+            return true;
+        }
+        let parameters: Vec<Type> = detail
+            .parameters
+            .iter()
+            .skip(skip)
+            .map(|parameter| {
+                let mut sink = Diagnostics::new();
+                self.binder.type_of(*parameter, &mut sink).value().clone()
+            })
+            .collect();
+        let mut inferred = HashMap::new();
+        for (parameter, given) in parameters.iter().zip(taken) {
+            self.infer_into(parameter, given, &detail.type_parameters, &mut inferred);
+        }
+        // A method naming itself infers its own type parameters.
+        detail.type_parameters.iter().all(|own| {
+            inferred.contains_key(own)
+                || !parameters
+                    .iter()
+                    .any(|parameter| mentions_any(parameter, std::slice::from_ref(own)))
         })
     }
 

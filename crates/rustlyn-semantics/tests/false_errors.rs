@@ -945,3 +945,26 @@ fn a_method_group_named_on_a_type_parameter_infers_through_its_constraint() {
          }",
     );
 }
+
+// MARK: - a generic method of a group that cannot take what it is handed
+
+#[test]
+fn a_generic_method_is_no_delegate_its_type_parameters_cannot_be_inferred_from() {
+    let source = |ty: &str| {
+        format!(
+            "using System;
+             class Seq<A> {{
+                 public S Fold<S>(S s, Func<A, Func<S, S>> f) => s;
+                 public S Fold<S>(S s, Func<S, A, S> f) => s;
+             }}
+             class C {{
+                 static A Combine<A>(A x, A y) => x;
+                 static A Combine<A>(Seq<A> xs, params int[] rest) => default;
+                 static A Combine<A>(Seq<A> xs) => default;
+                 {ty} M<A>(Seq<A> xs, A zero) => xs.Fold(zero, Combine);
+             }}"
+        )
+    };
+    clean(&source("A"));
+    assert_eq!(errors(&source("string")), ["CS0029"]);
+}
