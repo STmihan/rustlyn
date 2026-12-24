@@ -1067,6 +1067,14 @@ impl BodyBinder<'_> {
             target_named
         } else if container.is_some() && container == value_named.symbol() {
             value_named
+        } else if let Some(inside) = [&target, &value.ty].into_iter().find_map(|ty| {
+            // `R<T>? r = list` through `R<T>.op_Implicit(List<T>)`, and an
+            // operator that takes the `R<T>?` itself.
+            self.binder
+                .nullable_underlying(ty)
+                .filter(|inside| container.is_some() && container == inside.symbol())
+        }) {
+            inside
         } else if let Some((parameter, through)) =
             constraint(&value.ty).or_else(|| constraint(&target))
         {

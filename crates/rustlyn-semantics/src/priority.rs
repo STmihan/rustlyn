@@ -1,18 +1,31 @@
 //! `[OverloadResolutionPriority(n)]` (C# 13): among the applicable members a
 //! type declares, only those of the highest priority stay candidates.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use rustlyn_syntax::{SyntaxKind, SyntaxNode, TokenValue};
 
+use crate::binder::Binder;
+use crate::bound::ConstantValue;
 use crate::compilation::Compilation;
 use crate::symbol::SymbolId;
+
+thread_local! {
+    /// Whether this thread is finding the priorities out. One written as a
+    /// constant is bound, and a call in what is bound, wrong as it is there,
+    /// would ask for the priorities again.
+    static FINDING: Cell<bool> = const { Cell::new(false) };
+}
 
 /// The priority a member's `[OverloadResolutionPriority]` gives it: 0
 /// without one.
 pub(crate) fn priority(compilation: &Compilation, member: SymbolId) -> i32 {
     if let Some(priority) = compilation.loaded.priorities.get(&member) {
         return *priority;
+    }
+    if FINDING.get() {
+        return 0;
     }
     compilation
         .priorities
@@ -27,6 +40,8 @@ pub(crate) fn priority(compilation: &Compilation, member: SymbolId) -> i32 {
 /// is asked before the tree, as in `obsolete`.
 fn declared_priorities(compilation: &Compilation) -> HashMap<SymbolId, i32> {
     let mut found = HashMap::new();
+    let binder = Binder::before_notices(compilation);
+    FINDING.set(true);
     for tree in compilation.corlib_trees..compilation.trees().len() {
         if !crate::obsolete::says(compilation, tree, "OverloadResolutionPriority") {
             continue;
@@ -42,7 +57,7 @@ fn declared_priorities(compilation: &Compilation) -> HashMap<SymbolId, i32> {
             let Some(declaration) = list.parent() else {
                 continue;
             };
-            let Some(priority) = priority_of(declaration) else {
+            let Some(priority) = priority_of(&binder, tree, declaration) else {
                 continue;
             };
             if let Some(symbol) = compilation.declared_symbol(tree, declaration.span()) {
@@ -50,10 +65,11 @@ fn declared_priorities(compilation: &Compilation) -> HashMap<SymbolId, i32> {
             }
         }
     }
+    FINDING.set(false);
     found
 }
 
-fn priority_of(node: &SyntaxNode) -> Option<i32> {
+fn priority_of(binder: &Binder<'_>, tree: usize, node: &SyntaxNode) -> Option<i32> {
     let attribute = node
         .children()
         .filter(|child| child.kind() == SyntaxKind::AttributeList)
@@ -83,7 +99,14 @@ fn priority_of(node: &SyntaxNode) -> Option<i32> {
         .find(|child| child.kind() == SyntaxKind::AttributeArgument)?
         .children()
         .last()?;
-    integer(&value)
+    // Next to every one is a number as it stands.
+    integer(&value).or_else(|| {
+        let bound = binder.bind_attribute(tree, node, &attribute)?;
+        match binder.folded(bound.arguments.first()?)? {
+            ConstantValue::Int32(priority) => Some(priority),
+            _ => None,
+        }
+    })
 }
 
 /// An `int` written as a literal, negated or parenthesized.

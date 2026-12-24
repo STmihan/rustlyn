@@ -32306,3 +32306,170 @@ public class A { public static void M() { } }";
         "{found:#?}"
     );
 }
+
+/// A `foreach` over a `T?` reads its `Value` and walks that, once, and
+/// throws where there is nothing; an extension that takes the `T?` itself
+/// is given it. The output is `csc`'s.
+#[test]
+fn a_foreach_over_a_nullable_struct_walks_what_it_holds() {
+    check(
+        "ForeachOverNullable",
+        r#"
+using System; using System.Collections.Generic; using System.Collections.Immutable; using System.Threading.Tasks; using System.Runtime.InteropServices; using System.Linq;
+struct S { public int N; public S(int n) { N = n; } public E GetEnumerator() => new E { Left = N }; public struct E { public int Left; public int Current => Left; public bool MoveNext() => Left-- > 0; } }
+struct A { public async IAsyncEnumerator<int> GetAsyncEnumerator() { yield return 1; await Task.Yield(); yield return 2; } }
+struct I : IEnumerable<string> { IEnumerator<string> IEnumerable<string>.GetEnumerator() { yield return "x"; } System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => null; }
+struct X { public int K; } static class Ext { public static IEnumerator<int> GetEnumerator(this X x) { yield return x.K; } public static IEnumerator<int> GetEnumerator(this int? x) { yield return x ?? -1; } }
+static class P {
+  static S? Make(int? n) { Console.Write("m "); return n is int k ? new S(k) : null; }
+  static async Task Main() {
+    S? s = new S(3); foreach (var i in s) Console.Write(i + " "); foreach (var i in Make(2)) Console.Write(i + " ");
+    try { foreach (var i in Make(null)) Console.Write("no"); } catch (InvalidOperationException e) { Console.Write("null "); }
+    ImmutableArray<string>? im = ImmutableArray.Create("a", "b"); foreach (var x in im) Console.Write(x); if (im != null) foreach (object x in im) Console.Write(x);
+    ArraySegment<int>? seg = new ArraySegment<int>(new[] { 5, 6 }); foreach (long x in seg) Console.Write(x);
+    I? it = new I(); foreach (var x in it) Console.Write(x); await foreach (var x in (A?)new A()) Console.Write(x);
+    X? xx = new X { K = 9 }; int? five = 5; foreach (var q in five) Console.Write(q);
+    List<int>.Enumerator? no = null; var arr = new S?[] { new S(1) }; foreach (var x in arr[0]) Console.Write(x);
+    foreach (var (a, b) in (ImmutableArray<(int, int)>?)ImmutableArray.Create((1, 2))) Console.WriteLine(a + b);
+  }
+}
+"#,
+        "2 1 0 m 1 0 m null abab56x12503\n",
+    );
+}
+
+/// `..items` of a `T?` in a collection expression walks what it holds,
+/// whatever is made of the elements. The output is `csc`'s.
+#[test]
+fn a_spread_of_a_nullable_struct_adds_what_it_holds() {
+    check(
+        "SpreadOfNullable",
+        r#"
+using System; using System.Collections.Generic; using System.Collections.Immutable; using System.Linq;
+struct S { public int N; public S(int n) { N = n; } public E GetEnumerator() => new E { Left = N }; public struct E { public int Left; public int Current => Left; public bool MoveNext() => Left-- > 0; } }
+class Bag : System.Collections.IEnumerable { public List<int> L = new(); public void Add(int x) => L.Add(x); public System.Collections.IEnumerator GetEnumerator() => L.GetEnumerator(); }
+static class P { static int x = 0; static S? Next() { x++; return new S(x); }
+  static IEnumerable<int> It() { foreach (var i in Next()) yield return i; }
+  static void Main() {
+    S? s = new S(3); int[] a = [..s, 7]; List<int> l = [..s, ..Next()]; Bag b = [..s]; Console.WriteLine(string.Join(",", a) + " " + string.Join(",", l) + " " + b.L.Count);
+    ImmutableArray<int>? im = [4, 5]; int[] c = [..im]; IEnumerable<int> d = [..im, 6]; Span<int> e = [..im]; Console.WriteLine(string.Join(",", c.Concat(d)) + e.Length);
+    Console.WriteLine(string.Join(",", It())); im = null; try { int[] z = [..im]; } catch (InvalidOperationException) { Console.WriteLine("none"); }
+  } }
+"#,
+        "2,1,0,7 2,1,0,0 3\n\
+         4,5,4,5,62\n\
+         1,0\n\
+         none\n",
+    );
+}
+
+/// A conversion a generic struct declares is that of the construction the
+/// `T?` on either side is of. The output is `csc`'s.
+#[test]
+fn an_operator_of_a_generic_struct_converts_to_its_nullable() {
+    check(
+        "ConversionsToNullable",
+        r#"
+using System; using System.Collections.Generic; using System.Threading.Tasks;
+class B<T> { public int C = 1; public static implicit operator R<T>(B<T> b) => new R<T>(b.C); }
+readonly struct R<T> { public readonly int N; public R(int n) { N = n; }
+  public static implicit operator R<T>(List<T> l) => new R<T>(l.Count + 100); public static implicit operator string(R<T>? r) => r.HasValue ? typeof(T).Name + r.Value.N : "none"; public static explicit operator R<T>(T[] a) => new R<T>(a.Length + 200); public static explicit operator long(R<T>? r) => r?.N ?? -1; }
+readonly struct Q<T> { public readonly T V; public Q(T v) { V = v; } public static implicit operator Q<T>?(List<T> l) => l == null ? null : new Q<T>(l[0]); public static implicit operator Q<T>(T v) => new Q<T>(v); public static implicit operator Q<T>(in KeyValuePair<T, T> p) => new Q<T>(p.Value); }
+static class P {
+  static string F(R<string>? r) => r?.N + "|"; static string G<T>(R<T>? r) => r?.N + "|"; static string Q(Q<string>? q) => q?.V + "|";
+  static string Gen<T>(List<T> l, T one) { R<T>? r = l; Q<T>? q = l; Q<T>? v = one; string s = r; return s + q.Value.V + v.Value.V; }
+  static async Task<R<int>?> Later(List<int> l) { await Task.Yield(); return l; }
+  static async Task Main() {
+    B<string> b = new(); List<string> l = new() { "y" };
+    Console.WriteLine(F(b) + F(l) + F(null) + G<string>(b) + G<string>(l) + Q(l) + Q((List<string>)null) + Q("z") + Q(new KeyValuePair<string, string>("k", "v")));
+    R<string>? r = b; r = l; string s = r; Console.WriteLine(r.Value.N + s + (string)(R<int>?)null + (long)r + (long)(R<int>?)null + ((R<int>?)new[] { 1, 2 }).Value.N);
+    Console.WriteLine(Gen(new List<DateTimeKind> { DateTimeKind.Utc }, DateTimeKind.Local) + (await Later(new() { 1 })).Value.N);
+    var all = new R<string>?[] { l, b, null }; R<string>? c = l.Count > 5 ? null : l; r = null; r ??= l; Console.WriteLine(all[0].Value.N + all[1].Value.N + " " + c.Value.N + r.Value.N);
+  }
+}
+"#,
+        "1|101||1|101|y||z|v|\n\
+         101String101none101-1202\n\
+         DateTimeKind101UtcLocal101\n\
+         102 101101\n",
+    );
+}
+
+/// Every part of a `[DllImport]` may be a constant declared elsewhere: a
+/// field's, another type's, a local one or an expression of them. The
+/// output is `csc`'s.
+#[test]
+fn a_dll_import_is_read_from_constants() {
+    check(
+        "DllImportConstants",
+        r#"
+using System; using System.Runtime.InteropServices; using System.Reflection; using System.Linq;
+static class Names { public const string Lib = "kern" + "el32.dll"; public const string Entry = "GetTickCount64"; public const bool Yes = true; public const CharSet Wide = CharSet.Unicode; public const CallingConvention C = CallingConvention.Cdecl; }
+static class P {
+  private const string Own = "kernel32";
+  [DllImport(Own)] static extern uint GetCurrentProcessId();
+  [DllImport(Names.Lib, EntryPoint = Names.Entry, SetLastError = Names.Yes, ExactSpelling = !false)] static extern ulong Ticks();
+  [DllImport("x" + "y", CharSet = Names.Wide, CallingConvention = Names.C, BestFitMapping = false, ThrowOnUnmappableChar = true, PreserveSig = false)] static extern void A();
+  [DllImport(dllName: Own, CharSet = (CharSet)4, CallingConvention = (CallingConvention)3)] static extern void B();
+  [DllImport(@"C:\a\b.dll", CharSet = CharSet.Ansi)] static extern void D();
+  [DllImport("""raw"lib""", EntryPoint = "Twelve", CharSet = CharSet.None)] static extern void E();
+  static void Main(string[] args) {
+    const string Local = "user32.dll";
+    [DllImport(Local, EntryPoint = nameof(IsWindow))] static extern bool IsWindow(IntPtr h);
+    [DllImport(Names.Lib)] static extern uint GetCurrentThreadId();
+    if (args.Length > 5) { IsWindow(default); GetCurrentThreadId(); }
+    foreach (var m in typeof(P).GetMethods(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).OrderBy(m => m.Name.Contains('_') ? "z" + m.Name[(m.Name.IndexOf("g__") + 3)..^4] : m.Name)) {
+      var d = m.GetCustomAttribute<DllImportAttribute>(); if (d != null) Console.WriteLine($"{d.Value} {d.EntryPoint} {d.CharSet} {d.CallingConvention} {d.SetLastError} {d.ExactSpelling} {d.BestFitMapping} {d.ThrowOnUnmappableChar} {d.PreserveSig} {m.MethodImplementationFlags}"); }
+  }
+}
+"#,
+        "xy A Unicode Cdecl False False False True False IL\n\
+         kernel32 B Auto StdCall False False False False True PreserveSig\n\
+         C:\\a\\b.dll D Ansi Winapi False False False False True PreserveSig\n\
+         raw\"lib Twelve None Winapi False False False False True PreserveSig\n\
+         kernel32 GetCurrentProcessId None Winapi False False False False True PreserveSig\n\
+         kernel32.dll GetTickCount64 None Winapi True True False False True PreserveSig\n\
+         kernel32.dll GetCurrentThreadId None Winapi False False False False True PreserveSig\n\
+         user32.dll IsWindow None Winapi False False False False True PreserveSig\n",
+    );
+}
+
+/// An attribute on a local function, on a lambda or on a parameter of one
+/// may name the `const` locals of the blocks around it. The output is
+/// `csc`'s.
+#[test]
+fn an_attribute_in_a_body_names_the_constants_around_it() {
+    check(
+        "ConstantsInAttributes",
+        r#"
+using System; using System.Reflection; using System.Linq; using System.Runtime.CompilerServices;
+[AttributeUsage(AttributeTargets.All)] class TagAttribute : Attribute { public object V; public TagAttribute(object v) { V = v; } }
+static class P { static string Show(MemberInfo m) => m.GetCustomAttribute<TagAttribute>()?.V + "";
+ static void Main() { const string L = "loc"; const int N = 3; const string M = L + "al"; if (N == 3) { const int Inner = N * 2; const MethodImplOptions Flag = MethodImplOptions.NoInlining;
+   [Tag(M)] static void F([Tag(Inner)] int a) { } [Tag(typeof(int))] void G() { } [method: Tag(N)] [MethodImpl(Flag)] static void H() { } F(1); G(); H();
+   Action<int> l = [Tag(L)] ([Tag(N + 1)] int q) => { }; l(1); Console.WriteLine(Show(l.Method) + " " + l.Method.GetParameters()[0].GetCustomAttribute<TagAttribute>().V); }
+   foreach (var m in typeof(P).GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Where(m => m.Name.Contains("g__")).OrderBy(m => m.Name.Split("__")[1])) Console.WriteLine(Show(m) + " " + string.Join(",", m.GetParameters().Select(p => p.GetCustomAttribute<TagAttribute>()?.V)) + " " + m.MethodImplementationFlags); } }
+"#,
+        "loc 4\n\
+         local 6 IL\n\
+         System.Int32  IL\n\
+         3  NoInlining\n",
+    );
+}
+
+/// The number of an `[OverloadResolutionPriority]` may be any constant
+/// expression. The output is `csc`'s.
+#[test]
+fn a_priority_given_as_a_constant_counts() {
+    check(
+        "PriorityConstants",
+        r#"
+using System; using System.Runtime.CompilerServices;
+static class Pri { public const int High = Base * 2; const int Base = 1 + 1; }
+static class P { const int Low = -1; [OverloadResolutionPriority(Low)] static string F(int a) => "int"; static string F(long a) => "long"; [OverloadResolutionPriority(1 + 1)] static string G(object o) => "object"; static string G(string s) => "string";
+ [OverloadResolutionPriority(priority: Pri.High)] static string H(object o) => "object"; [OverloadResolutionPriority((int)DayOfWeek.Wednesday)] static string H(string s) => "string"; [OverloadResolutionPriority(+1)] static string I(object o) => "object"; static string I(string s) => "string";
+ static void Main() { Console.WriteLine(F(1) + G("") + H("") + I("")); } }
+"#,
+        "longobjectobjectobject\n",
+    );
+}

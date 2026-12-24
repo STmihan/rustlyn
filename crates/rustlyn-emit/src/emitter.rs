@@ -6835,7 +6835,8 @@ impl Emitter<'_> {
     }
 
     /// What `[DllImport]` on an `extern` method says: the library, the entry
-    /// point and the mapping flags, read off the attribute as written.
+    /// point and the mapping flags. Any of them may be a constant declared
+    /// elsewhere.
     ///
     /// `EntryPoint` defaults to the method's name; the calling convention is
     /// `Winapi` unless said otherwise; `CharSet`, `SetLastError` and
@@ -6845,102 +6846,55 @@ impl Emitter<'_> {
         if !symbols.get(method).modifiers.contains(Modifiers::EXTERN) {
             return None;
         }
-        let node = self.compilation.declaration_node(method)?;
-        let attribute = node
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::AttributeList)
-            .flat_map(|list| list.children().collect::<Vec<_>>())
-            .filter(|child| child.kind() == SyntaxKind::Attribute)
-            .find(|attribute| {
-                attribute
-                    .children()
-                    .next()
-                    .and_then(|name| last_identifier(&name))
-                    .is_some_and(|name| name == "DllImport" || name == "DllImportAttribute")
-            })?;
-        let arguments = attribute.child_of_kind(SyntaxKind::AttributeArgumentList)?;
-        let mut library = None;
-        let mut entry = symbols.get(method).name.clone();
-        let mut flags: u16 = 0x0100;
-        let mut preserve_sig = true;
-        for argument in arguments
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::AttributeArgument)
-        {
-            let named = argument
-                .child_of_kind(SyntaxKind::NameEquals)
-                .and_then(|name| last_identifier(&name));
-            let Some(value) = argument
-                .children()
-                .find(|child| child.kind().is_expression())
-            else {
+        let attribute = self.bound_attribute_on(method, "DllImport")?;
+        let library = match self.binder.folded(attribute.arguments.first()?)? {
+            ConstantValue::String(library) => library,
+            _ => return None,
+        };
+        let mut import = DllImport {
+            library,
+            entry: symbols.get(method).name.clone(),
+            flags: 0x0100,
+            preserve_sig: true,
+        };
+        for (member, value) in &attribute.named {
+            let Some(value) = self.binder.folded(value) else {
                 continue;
             };
-            let text = || {
-                value
-                    .child_tokens()
-                    .next()
-                    .map(|token| token.value_text().trim_matches('"').to_string())
-            };
-            match named.as_deref() {
-                None => library = text(),
-                Some("EntryPoint") => {
-                    if let Some(name) = text() {
-                        entry = name;
-                    }
+            // Two of these say "yes" or "no" with a pair of bits, and saying
+            // nothing is neither.
+            match (symbols.get(*member).name.as_str(), value) {
+                ("EntryPoint", ConstantValue::String(entry)) => import.entry = entry,
+                ("SetLastError", ConstantValue::Boolean(true)) => import.flags |= 0x0040,
+                ("ExactSpelling", ConstantValue::Boolean(true)) => import.flags |= 0x0001,
+                ("PreserveSig", ConstantValue::Boolean(keeps)) => import.preserve_sig = keeps,
+                ("BestFitMapping", ConstantValue::Boolean(fits)) => {
+                    import.flags |= if fits { 0x0010 } else { 0x0020 };
                 }
-                Some("CharSet") => {
-                    flags |= match last_identifier(&value).as_deref() {
-                        Some("Ansi") => 0x0002,
-                        Some("Unicode") => 0x0004,
-                        Some("Auto") => 0x0006,
-                        _ => 0,
-                    }
+                ("ThrowOnUnmappableChar", ConstantValue::Boolean(throws)) => {
+                    import.flags |= if throws { 0x1000 } else { 0x2000 };
                 }
-                Some("CallingConvention") => {
-                    flags = (flags & !0x0700)
-                        | match last_identifier(&value).as_deref() {
-                            Some("Cdecl") => 0x0200,
-                            Some("StdCall") => 0x0300,
-                            Some("ThisCall") => 0x0400,
-                            Some("FastCall") => 0x0500,
-                            _ => 0x0100,
-                        };
-                }
-                Some("SetLastError") if value.kind() == SyntaxKind::TrueLiteralExpression => {
-                    flags |= 0x0040;
-                }
-                // Each of these says "yes" or "no" with a pair of bits, and
-                // saying nothing is neither.
-                Some("BestFitMapping") => {
-                    flags |= match value.kind() {
-                        SyntaxKind::TrueLiteralExpression => 0x0010,
-                        SyntaxKind::FalseLiteralExpression => 0x0020,
+                ("CharSet", value) => {
+                    import.flags |= match folded_integer(Some(value)) {
+                        Some(2) => 0x0002,
+                        Some(3) => 0x0004,
+                        Some(4) => 0x0006,
                         _ => 0,
                     };
                 }
-                Some("ThrowOnUnmappableChar") => {
-                    flags |= match value.kind() {
-                        SyntaxKind::TrueLiteralExpression => 0x1000,
-                        SyntaxKind::FalseLiteralExpression => 0x2000,
-                        _ => 0,
-                    };
-                }
-                Some("PreserveSig") if value.kind() == SyntaxKind::FalseLiteralExpression => {
-                    preserve_sig = false;
-                }
-                Some("ExactSpelling") if value.kind() == SyntaxKind::TrueLiteralExpression => {
-                    flags |= 0x0001;
+                // `Winapi`, `Cdecl`, `StdCall`, `ThisCall` and `FastCall` are
+                // 1 to 5 in the enumeration and in these bits.
+                ("CallingConvention", value) => {
+                    if let Some(convention @ 1..=5) = folded_integer(Some(value))
+                        && let Ok(convention) = u16::try_from(convention)
+                    {
+                        import.flags = (import.flags & !0x0700) | (convention << 8);
+                    }
                 }
                 _ => {}
             }
         }
-        Some(DllImport {
-            library: library?,
-            entry,
-            flags,
-            preserve_sig,
-        })
+        Some(import)
     }
 
     /// Writes the rows that give a method its unmanaged body.
