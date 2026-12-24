@@ -252,6 +252,9 @@ pub(crate) struct BodyEmitter<'a, 'b> {
     /// The slot holding the class this method makes for its own variables
     /// when it starts, where it makes one: a lambda's or local function's.
     owned_slot: Option<u16>,
+    /// What would have been a state machine, had one been made for the body
+    /// being emitted: the member itself, or a closure of it.
+    unmade_machine: Option<MachineKey>,
     /// The spans of the scopes entered and not yet left, innermost last.
     entered: Vec<TextSpan>,
     /// Whether the display classes being set up leave `this` out for now:
@@ -587,6 +590,18 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             display: None,
             captures: Vec::new(),
             owned_slot: None,
+            unmade_machine: match &method.source {
+                MethodSource::Declared(member) => Some(MachineKey::Member(*member)),
+                MethodSource::Lambda { owner, index } => Some(MachineKey::Lambda {
+                    owner: *owner,
+                    index: *index,
+                }),
+                MethodSource::LocalFunction { owner, index } => Some(MachineKey::Function {
+                    owner: *owner,
+                    index: *index,
+                }),
+                _ => None,
+            },
             entered: Vec::new(),
             capture_loads: Vec::new(),
             iterator: None,
@@ -5284,8 +5299,8 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 // The method was refused a state machine, or the `await` is
                 // somewhere the rewrite did not reach; the reason says which.
                 let refusal = self
-                    .owner
-                    .and_then(|owner| self.emitter.async_refusal(MachineKey::Member(owner)));
+                    .unmade_machine
+                    .and_then(|key| self.emitter.async_refusal(key));
                 return Err(EmitError::new(refusal.unwrap_or_else(|| {
                     format!(
                         "an `await` in a position the state machine does not reach{}",

@@ -31639,3 +31639,51 @@ class Program
          <3>\n",
     );
 }
+
+/// `for (...; await more(); i = await next(i))` and `do ... while (await
+/// more())`, with `continue`, captured variables and `finally` on the way.
+/// The output is `csc`'s.
+#[test]
+fn a_loop_may_await_in_its_condition_and_its_step() {
+    check(
+        "AwaitingLoops",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+
+class Program
+{
+    static Task<bool> More(int i) => Task.FromResult(i < 4);
+    static async Task<int> Next(int i) { await Task.Yield(); return i + 1; }
+    static bool Twice(int i, out int x) { x = i * 2; return true; }
+    static async IAsyncEnumerable<int> Walk(int s) { for (var i = s; await More(i); i = await Next(i)) { if (i == 1) continue; yield return i; } }
+
+    static async Task Main()
+    {
+        for (var i = 0; await More(i); i++) { if (i == 1) continue; Console.Write(i + " "); }
+        for (var i = 0; i < 9; i = await Next(i)) { if (i == 1) continue; if (i == 5) break; Console.Write(i + " "); }
+        await foreach (var x in Walk(0)) Console.Write(x + " ");
+        Console.WriteLine();
+        var kept = new List<Func<int>>();
+        for (int i = 0; await More(i); i = await Next(i)) { int k = i; kept.Add(() => k * 10 + i); if (k == 0) continue; kept.Add(() => k); }
+        for (int i = 0; Twice(i, out var x) && await More(i); i++, kept.Add(() => x)) { kept.Add(() => x++); if (i == 2) continue; }
+        foreach (var f in kept) Console.Write(f() + " ");
+        Console.WriteLine();
+        int n = 0;
+        do { n++; try { if (n == 2) continue; Console.Write("do" + n + " "); } finally { await Task.Yield(); Console.Write("f "); } } while (await More(n));
+        for (int i = 0; await More(i); i = await Next(i))
+            for (int j = 0; await More(j); j = await Next(j)) { if (j == 1) continue; if (j == 3) break; if (i == 2) goto done; Console.Write($"{i}{j} "); }
+        done: Console.WriteLine();
+        switch (n) { case 4: for (int i = 0; await More(i); i++) { switch (i) { case 1: continue; default: break; } Console.Write("s" + i + " "); } break; }
+        Func<Task<int>> count = async () => { int s = 0; for (; await More(s); s++) { if (s == 1) continue; } return s; };
+        Console.WriteLine(await count());
+    }
+}
+"#,
+        "0 2 3 0 2 3 4 0 2 3 \n\
+         4 14 1 24 2 34 3 0 1 2 3 4 5 6 7 \n\
+         do1 f f do3 f do4 f 00 02 10 12 \n\
+         s0 s2 s3 4\n",
+    );
+}

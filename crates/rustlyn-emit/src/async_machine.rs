@@ -2878,6 +2878,22 @@ impl Spiller<'_> {
         )
     }
 
+    /// The body of a loop whose step or condition awaits, and so runs after
+    /// it as statements: a `continue` jumps to the end of the body, where
+    /// they are.
+    fn round(&mut self, mut body: BoundStatement) -> Result<Vec<BoundStatement>, String> {
+        if !continues_to(&body, 0) {
+            return Ok(vec![self.nested(body)?]);
+        }
+        let span = body.span;
+        let label = format!("<continue>{}-{}", span.start(), span.end());
+        redirect_continues(&mut body, 0, &label);
+        Ok(vec![
+            self.nested(body)?,
+            BoundStatement::new(BoundStatementKind::Label(label), span),
+        ])
+    }
+
     /// `if (disposeMode) return;` in an `async` iterator, whose `return` is
     /// the end of the walk: a resumed body told to stop leaves through its
     /// `finally`s — an awaiting one included, which redirects the `return`
@@ -3138,18 +3154,11 @@ impl Spiller<'_> {
                 body: Box::new(self.nested(*body)?),
             },
             // `do { ... } while (await more())` runs the body, then awaits
-            // the condition at the bottom and leaves when it says so. A
-            // `continue` would have to reach that bottom, which a loop that
-            // never ends of its own cannot offer it.
+            // the condition at the bottom and leaves when it says so, which
+            // is where a `continue` goes too.
             BoundStatementKind::DoWhile { body, condition } if self.holds(&condition) => {
-                if continues_to(&body, 0) {
-                    return Err(
-                        "a `continue` in a `do` loop whose condition awaits is not rewritten yet"
-                            .to_string(),
-                    );
-                }
                 let mut condition = condition;
-                let mut steps = vec![self.nested(*body)?];
+                let mut steps = self.round(*body)?;
                 self.expression(&mut condition, &mut steps)?;
                 let cond_span = condition.span;
                 let leave = BoundStatement::new(BoundStatementKind::Break(0), cond_span);
@@ -3167,20 +3176,54 @@ impl Spiller<'_> {
                 body: Box::new(self.nested(*body)?),
                 condition,
             },
+            // `for (...; await more(); i = await next(i))` asks its condition
+            // at the top of the body and takes its step at the bottom.
+            BoundStatementKind::For {
+                initializers,
+                condition,
+                incrementors,
+                body,
+            } if condition.as_ref().is_some_and(|value| self.holds(value))
+                || incrementors.iter().any(|value| self.holds(value)) =>
+            {
+                let mut kept = Vec::new();
+                for initializer in initializers {
+                    self.statement(initializer, &mut kept)?;
+                }
+                // What is fresh each time round starts at the condition, and
+                // the body that now holds it all has to say so.
+                let start = condition
+                    .iter()
+                    .chain(&incrementors)
+                    .map(|value| value.span.start())
+                    .fold(body.span.start(), Ord::min);
+                let fresh = TextSpan::new(start, body.span.end() - start);
+                let mut steps = Vec::new();
+                if let Some(mut condition) = condition {
+                    self.expression(&mut condition, &mut steps)?;
+                    let at = condition.span;
+                    let leave = BoundStatement::new(BoundStatementKind::Break(0), at);
+                    steps.push(Self::when(self.not(condition), vec![leave], at));
+                }
+                steps.extend(self.round(*body)?);
+                for value in incrementors {
+                    let at = value.span;
+                    let step = BoundStatement::new(BoundStatementKind::Expression(value), at);
+                    self.statement(step, &mut steps)?;
+                }
+                BoundStatementKind::For {
+                    initializers: kept,
+                    condition: None,
+                    incrementors: Vec::new(),
+                    body: Box::new(BoundStatement::new(BoundStatementKind::Block(steps), fresh)),
+                }
+            }
             BoundStatementKind::For {
                 initializers,
                 condition,
                 incrementors,
                 body,
             } => {
-                if condition.as_ref().is_some_and(|value| self.holds(value))
-                    || incrementors.iter().any(|value| self.holds(value))
-                {
-                    return Err(
-                        "an `await` in the condition or the step of a `for` is not rewritten yet"
-                            .to_string(),
-                    );
-                }
                 // The initializers run once, before the loop: what they
                 // await can come out in front of it.
                 let mut kept = Vec::new();
@@ -5574,6 +5617,60 @@ fn continues_to(statement: &BoundStatement, loops: usize) -> bool {
         | S::ForEach { body, .. }
         | S::For { body, .. } => continues_to(body, loops + 1),
         _ => false,
+    }
+}
+
+/// Makes every `continue` [`continues_to`] finds a jump to `label`.
+fn redirect_continues(statement: &mut BoundStatement, loops: usize, label: &str) {
+    use BoundStatementKind as S;
+    match &mut statement.kind {
+        S::Continue(outward) if *outward == loops => {
+            statement.kind = S::Goto(label.to_string());
+        }
+        S::Block(statements) => {
+            for inner in statements {
+                redirect_continues(inner, loops, label);
+            }
+        }
+        S::If {
+            consequence,
+            alternative,
+            ..
+        } => {
+            redirect_continues(consequence, loops, label);
+            if let Some(alternative) = alternative {
+                redirect_continues(alternative, loops, label);
+            }
+        }
+        S::Switch { sections, .. } => {
+            for inner in sections
+                .iter_mut()
+                .flat_map(|section| &mut section.statements)
+            {
+                redirect_continues(inner, loops, label);
+            }
+        }
+        S::Try {
+            body,
+            catches,
+            finally,
+        } => {
+            redirect_continues(body, loops, label);
+            for catch in catches {
+                redirect_continues(&mut catch.body, loops, label);
+            }
+            if let Some(finally) = finally {
+                redirect_continues(finally, loops, label);
+            }
+        }
+        S::Using { body, .. } | S::Lock { body, .. } | S::Fixed { body, .. } => {
+            redirect_continues(body, loops, label);
+        }
+        S::While { body, .. }
+        | S::DoWhile { body, .. }
+        | S::ForEach { body, .. }
+        | S::For { body, .. } => redirect_continues(body, loops + 1, label),
+        _ => {}
     }
 }
 
