@@ -127,7 +127,7 @@ impl Binder<'_> {
             let reference = to.is_reference_type(self.compilation().symbols());
             return matches!(from, Type::Dynamic)
                 || (reference && matches!(from, Type::Null))
-                || (reference && self.inherits_from(from, to, 0))
+                || (reference && self.inherits_from(from, to))
                 || self.implicit_operator(from, to).is_some();
         }
         // Neither the type nor what it wraps is a union here, so no union
@@ -365,7 +365,7 @@ impl Binder<'_> {
             return true;
         }
 
-        if self.inherits_from(from, to, 0) {
+        if self.inherits_from(from, to) {
             return true;
         }
 
@@ -373,7 +373,7 @@ impl Binder<'_> {
         // null (§10.2.9): an `AssemblyOptions?` is an `Enum`.
         if let Some(inner) = self.nullable_underlying(from)
             && to.is_reference_type(self.compilation().symbols())
-            && self.inherits_from(&inner, to, 0)
+            && self.inherits_from(&inner, to)
         {
             return true;
         }
@@ -827,11 +827,11 @@ impl Binder<'_> {
                             && loose
                             && reference(base)
                             && reference(derived)
-                            && self.inherits_from(derived, base, 0)
+                            && self.inherits_from(derived, base)
                     };
                     let gives_to = gives == *to
                         || inner_target.as_ref() == Some(&gives)
-                        || self.inherits_from(&gives, to, 0)
+                        || self.inherits_from(&gives, to)
                         || (loose && self.standard_after(&gives, to, explicit))
                         || (loose && tuples(&gives, to))
                         || down(&gives, to);
@@ -861,7 +861,7 @@ impl Binder<'_> {
                         || widens
                         || wraps
                         || lifted_widens
-                        || self.inherits_from(from, &takes, 0)
+                        || self.inherits_from(from, &takes)
                         // Before C# 14 only: from then on an array reaches a
                         // span by the language's own span conversions, which
                         // leave the span's operators out.
@@ -927,7 +927,7 @@ impl Binder<'_> {
                 from_element == to_element
                     || (from_element.is_reference_type(symbols)
                         && to_element.is_reference_type(symbols)
-                        && (self.inherits_from(from_element, to_element, 0)
+                        && (self.inherits_from(from_element, to_element)
                             || self.array_covariant(from_element, to_element)))
             }
             _ => false,
@@ -943,35 +943,60 @@ impl Binder<'_> {
     /// definition.
     #[must_use]
     pub fn constructed_from(&self, ty: &Type, definition: SymbolId) -> Option<Type> {
-        self.constructed_from_at(ty, definition, 0)
-    }
-
-    fn constructed_from_at(&self, ty: &Type, definition: SymbolId, depth: usize) -> Option<Type> {
-        self.constructed_through(ty, definition, depth, &mut Vec::new())
-    }
-
-    /// The walk behind [`Self::constructed_from_at`], which skips a type met
-    /// again as [`Self::inherits_through`] does: the first construction
-    /// found is the one a walk without skipping would find first.
-    fn constructed_through(
-        &self,
-        ty: &Type,
-        definition: SymbolId,
-        depth: usize,
-        seen: &mut Vec<(Type, usize)>,
-    ) -> Option<Type> {
-        if depth > 16 {
-            return None;
-        }
-        if ty.symbol() == Some(definition) {
+        let Some(symbol) = ty.symbol() else {
+            // An array's interfaces depend on its element, and are no
+            // declaration's.
+            return self
+                .direct_bases(ty)
+                .iter()
+                .find_map(|base| self.constructed_from(base, definition));
+        };
+        if symbol == definition {
             return Some(ty.clone());
         }
-        if !first_visit(seen, ty, depth) {
-            return None;
-        }
-        self.direct_bases(ty)
+        self.all_bases_of(symbol)
             .iter()
-            .find_map(|base| self.constructed_through(base, definition, depth + 1, seen))
+            .find(|base| base.symbol() == Some(definition))
+            .map(|base| base.substitute(&self.type_substitution(ty)))
+    }
+
+    /// Every type the declaration of `symbol` derives from or implements,
+    /// however far up, nearest path first, in terms of its own type
+    /// parameters; for a type parameter, what its constraints say it is.
+    ///
+    /// Worked out once per declaration. The questions asked of it are about
+    /// constructions, of which overload resolution makes new ones for every
+    /// candidate: a walk for each pair of types, over the dozens of
+    /// interfaces a type may have, was most of what binding an operator with
+    /// a thousand extension candidates cost.
+    pub(crate) fn all_bases_of(&self, symbol: SymbolId) -> std::sync::Arc<[Type]> {
+        if let Some(known) = self.compilation().cached_all_bases(symbol) {
+            return known;
+        }
+        // With no type arguments, a type's bases stay as they were declared.
+        let declared = match self.compilation().symbols().get(symbol).as_type_parameter() {
+            Some(_) => Type::TypeParameter(symbol),
+            None => Type::named(symbol),
+        };
+        let mut seen = Vec::new();
+        self.collect_bases(&declared, 0, &mut seen);
+        let bases: std::sync::Arc<[Type]> = seen.into_iter().skip(1).map(|(ty, _)| ty).collect();
+        self.compilation().cache_all_bases(symbol, bases.clone());
+        bases
+    }
+
+    /// The walk behind [`Self::all_bases_of`], remembering how deep each
+    /// type was met. Interfaces make diamonds — a `List<T>` reaches
+    /// `IEnumerable<T>` along four paths — and a type met again no shallower
+    /// than before has nothing new to say: its walk from there was already
+    /// made, with at least as much depth left.
+    fn collect_bases(&self, ty: &Type, depth: usize, seen: &mut Vec<(Type, usize)>) {
+        if depth > 16 || !first_visit(seen, ty, depth) {
+            return;
+        }
+        for base in self.direct_bases(ty) {
+            self.collect_bases(&base, depth + 1, seen);
+        }
     }
 
     /// What a *type* directly derives from and implements, with its own
@@ -1307,39 +1332,31 @@ impl Binder<'_> {
         if let Some(answer) = self.compilation().cached_inheritance(&key) {
             return answer;
         }
-        let answer = self.inherits_from(from, to, 0);
+        let answer = self.inherits_from(from, to);
         self.compilation().cache_inheritance(key, answer);
         answer
     }
 
-    fn inherits_from(&self, from: &Type, to: &Type, depth: usize) -> bool {
-        self.inherits_through(from, to, depth, &mut Vec::new())
-    }
-
-    /// The walk behind [`Self::inherits_from`], remembering how deep each
-    /// type was met. Interfaces make diamonds — a `List<T>` reaches
-    /// `IEnumerable<T>` along four paths — and a type met again no shallower
-    /// than before has nothing new to say: its walk from there was already
-    /// made, with at least as much depth left, and found nothing.
-    fn inherits_through(
-        &self,
-        from: &Type,
-        to: &Type,
-        depth: usize,
-        seen: &mut Vec<(Type, usize)>,
-    ) -> bool {
-        if depth > 16 {
-            return false;
-        }
+    fn inherits_from(&self, from: &Type, to: &Type) -> bool {
         if from == to {
             return true;
         }
-        if !first_visit(seen, from, depth) {
+        let Some(symbol) = from.symbol() else {
+            return self
+                .direct_bases(from)
+                .iter()
+                .any(|base| self.inherits_from(base, to));
+        };
+        let bases = self.all_bases_of(symbol);
+        let mut constructions = bases
+            .iter()
+            .filter(|base| base.symbol() == to.symbol())
+            .peekable();
+        if constructions.peek().is_none() {
             return false;
         }
-        self.direct_bases(from)
-            .iter()
-            .any(|base| self.inherits_through(base, to, depth + 1, seen))
+        let substitution = self.type_substitution(from);
+        constructions.any(|base| base.substitute(&substitution) == *to)
     }
 
     /// The type `left op right` produces, or `None` when the operator does not

@@ -1644,6 +1644,82 @@ fn no_declared_conversion_leads_from_an_interface_or_to_one() {
     assert_eq!(codes(source), ["CS0266", "CS0266"]);
 }
 
+/// A library of higher kinds gives each of its types the same operators,
+/// through extension blocks (C# 14) of its own, so an operator has hundreds
+/// of candidates that all extend some `K<F, A>` and of which the operands
+/// reach one. Each candidate used to walk the whole hierarchy of an operand
+/// again for every conversion the operand declares, and to have its type
+/// arguments inferred, asking the lambda for the other operand what it
+/// returns, before its first parameter was looked at: the file with these
+/// operators took minutes.
+#[test]
+fn an_operator_with_hundreds_of_extension_candidates_binds_in_bounded_time() {
+    use std::fmt::Write as _;
+    const BLOCKS: usize = 150;
+    const INTERFACES: usize = 100;
+    const CONVERSIONS: usize = 8;
+    const METHODS: usize = 10;
+    let mut source = String::from(
+        "delegate R F<A, R>(A a);
+         delegate R F<A, B, C, D, R>(A a, B b, C c, D d);
+         interface K<in M, A> { }
+         interface I0<A> { }
+         interface I1<A> : I0<A> { }
+         class Tag { }
+         static class Own { extension<A, B>(K<Tag, A> self) {
+             public static Eff<B> operator >> (K<Tag, A> ma, F<A, K<Tag, B>> f) => null;
+             public static Eff<B> operator * (F<A, B> f, K<Tag, A> ma) => null; } }
+         ",
+    );
+    let mut put = |text: std::fmt::Arguments<'_>| source.write_fmt(text).expect("a string");
+    for i in 2..INTERFACES {
+        put(format_args!(
+            "interface I{i}<A> : I{}<A>, I{}<A> {{ }}\n",
+            i - 1,
+            i - 2
+        ));
+    }
+    put(format_args!(
+        "class Eff<A> : K<Tag, A>, I{}<A> {{\n",
+        INTERFACES - 1
+    ));
+    for i in 0..CONVERSIONS {
+        put(format_args!(
+            "public class From{i} {{ }}
+             public static implicit operator Eff<A>(From{i} from) => null;\n"
+        ));
+    }
+    put(format_args!("}}\n"));
+    for i in 0..BLOCKS {
+        put(format_args!(
+            "class T{i} {{ }}
+             static class E{i} {{
+                 extension<A, B>(K<T{i}, A> self) {{
+                     public static K<T{i}, B> operator >> (K<T{i}, A> ma, F<A, K<T{i}, B>> f) => null;
+                     public static K<T{i}, B> operator * (F<A, B> f, K<T{i}, A> ma) => null; }}
+                 extension<A, B, C, D, E>(K<T{i}, A> self) {{
+                     public static K<T{i}, F<B, C, D, E, E>> operator * (
+                         F<A, B, C, D, E> f, K<T{i}, A> ma) => null; }} }}\n"
+        ));
+    }
+    put(format_args!("class C {{\n"));
+    for i in 0..METHODS {
+        put(format_args!(
+            "Eff<int> M{i}(Eff<int> a, Eff<int> b, Eff<int> c, Eff<int> d) =>
+                 a >> (x => b >> (y => c >> (z => ((int _) => x) * d)));\n"
+        ));
+    }
+    put(format_args!("}}\n"));
+    let started = std::time::Instant::now();
+    let found = codes(&source);
+    assert!(found.is_empty(), "{found:?}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "binding took {:?}",
+        started.elapsed()
+    );
+}
+
 /// Generated code writes chains and ladders of thousands, which compile; the
 /// parser stops reading a tree it cannot hand on safely (CS8078, as Roslyn
 /// reports when it runs out of stack), and what was read is still bound.

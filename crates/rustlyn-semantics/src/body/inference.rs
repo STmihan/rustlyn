@@ -412,7 +412,10 @@ impl Inferrer<'_, '_> {
             }
             return;
         }
-        if self.unfixed_in_output(argument, target) && !self.unfixed_in_input(argument, target) {
+        let Some((taken, gives)) = self.function_signature(argument, target) else {
+            return;
+        };
+        if self.mentions_unfixed(std::slice::from_ref(&gives)) && !self.mentions_unfixed(&taken) {
             self.output_type_inference(argument, target);
         }
     }
@@ -432,40 +435,14 @@ impl Inferrer<'_, '_> {
         }
     }
 
-    fn input_contains(
-        &self,
-        argument: &InferenceArgument,
-        target: &Type,
-        parameter: usize,
-    ) -> bool {
-        self.function_signature(argument, target)
-            .is_some_and(|(taken, _)| {
-                taken
-                    .iter()
-                    .any(|ty| mentions(ty, self.parameters[parameter]))
+    /// Whether any of the types mentions a type parameter not fixed yet.
+    fn mentions_unfixed(&self, types: &[Type]) -> bool {
+        self.parameters
+            .iter()
+            .zip(&self.fixed)
+            .any(|(parameter, fixed)| {
+                fixed.is_none() && types.iter().any(|ty| mentions(ty, *parameter))
             })
-    }
-
-    fn output_contains(
-        &self,
-        argument: &InferenceArgument,
-        target: &Type,
-        parameter: usize,
-    ) -> bool {
-        self.function_signature(argument, target)
-            .is_some_and(|(_, gives)| mentions(&gives, self.parameters[parameter]))
-    }
-
-    fn unfixed_in_input(&self, argument: &InferenceArgument, target: &Type) -> bool {
-        (0..self.parameters.len()).any(|index| {
-            self.fixed[index].is_none() && self.input_contains(argument, target, index)
-        })
-    }
-
-    fn unfixed_in_output(&self, argument: &InferenceArgument, target: &Type) -> bool {
-        (0..self.parameters.len()).any(|index| {
-            self.fixed[index].is_none() && self.output_contains(argument, target, index)
-        })
     }
 
     fn output_type_inference(&mut self, argument: &InferenceArgument, target: &Type) {
@@ -534,21 +511,32 @@ impl Inferrer<'_, '_> {
 
     // ---- dependencies ----
 
-    fn depends_directly_on(&self, i: usize, j: usize) -> bool {
-        let count = self.arguments.len().min(self.formal.len());
-        (0..count).any(|index| {
-            let (argument, target) = (&self.arguments[index], &self.formal[index]);
-            self.input_contains(argument, target, j) && self.output_contains(argument, target, i)
-        })
-    }
-
+    /// A type parameter in what a function argument's delegate returns
+    /// depends directly on each one in what the delegate takes (§12.6.3.6).
+    ///
+    /// Each delegate's signature is worked out once: asked again for every
+    /// pair of type parameters, it was two thirds of what resolving an
+    /// operator with a thousand generic candidates cost.
     fn initialize_dependencies(&mut self) {
         let count = self.parameters.len();
         self.dependencies = vec![vec![Dependency::Unknown; count]; count];
-        for i in 0..count {
-            for j in 0..count {
-                if self.depends_directly_on(i, j) {
-                    self.dependencies[i][j] = Dependency::Direct;
+        for (argument, target) in self.arguments.iter().zip(self.formal) {
+            let Some((taken, gives)) = self.function_signature(argument, target) else {
+                continue;
+            };
+            let input: Vec<bool> = self
+                .parameters
+                .iter()
+                .map(|parameter| taken.iter().any(|ty| mentions(ty, *parameter)))
+                .collect();
+            for (parameter, row) in self.parameters.iter().zip(&mut self.dependencies) {
+                if !mentions(&gives, *parameter) {
+                    continue;
+                }
+                for (cell, taken) in row.iter_mut().zip(&input) {
+                    if *taken {
+                        *cell = Dependency::Direct;
+                    }
                 }
             }
         }
@@ -1064,6 +1052,17 @@ impl Inferrer<'_, '_> {
     /// and implements, however far up, without repeats.
     fn constructions_of(&self, ty: &Type, definition: SymbolId) -> Vec<Type> {
         let mut found: Vec<Type> = Vec::new();
+        // Most types asked about are no construction of it at all.
+        if ty.symbol().is_some_and(|symbol| {
+            !self
+                .binder
+                .binder
+                .all_bases_of(symbol)
+                .iter()
+                .any(|base| base.symbol() == Some(definition))
+        }) {
+            return found;
+        }
         let mut seen: Vec<Type> = Vec::new();
         let mut queue: Vec<Type> = self.binder.binder.direct_bases(ty);
         while let Some(next) = queue.pop() {

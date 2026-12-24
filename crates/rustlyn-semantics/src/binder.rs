@@ -1223,6 +1223,7 @@ impl<'a> Binder<'a> {
         }
         let symbols = self.compilation.symbols();
         let mut found: Vec<SymbolId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for scope in &context.scopes {
             let mut namespaces: Vec<SymbolId> = scope.namespace.into_iter().collect();
             let mut classes: Vec<SymbolId> = Vec::new();
@@ -1244,7 +1245,7 @@ impl<'a> Binder<'a> {
                         .get(container)
                         .container
                         .is_some_and(|namespace| namespaces.contains(&namespace));
-                if visible && !found.contains(method) {
+                if visible && seen.insert(*method) {
                     found.push(*method);
                 }
             }
