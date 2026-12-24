@@ -216,14 +216,13 @@ impl Compilation {
 
     /// The same for several files at once: a file and what the generators
     /// wrote for it. Each must declare what it did before.
+    ///
+    /// Works on lazy and reloaded-snapshot compilations too: only the replaced
+    /// files' previous trees are parsed to diff declarations, while untouched
+    /// files remain unparsed.
     #[must_use]
     pub fn with_trees_replaced(&self, replaced: Vec<(usize, SyntaxTree)>) -> Option<Self> {
         if replaced.is_empty() {
-            return None;
-        }
-        // A compilation read back from disk has trees not parsed yet, and
-        // what their syntax says is not to be had without parsing them all.
-        if (0..self.trees.len()).any(|at| !self.trees.is_parsed(at)) {
             return None;
         }
         let timing = crate::timing::phase("redeclare");
@@ -282,19 +281,11 @@ impl Compilation {
             .collect();
         // Syntax first, file by file, then what declaring found — as the
         // whole compilation lists them.
-        let syntax: usize = (0..self.trees.len())
-            .map(|at| {
-                self.trees
-                    .get(at)
-                    .map_or(0, |tree| tree.diagnostics().len())
-            })
-            .sum();
+        let syntax = self.syntax_diagnostic_count.min(self.diagnostics.len());
         // The old syntax diagnostics of untouched files, in their places:
         // rebuilt file by file, the edited ones from their new trees.
         let mut diagnostics = Vec::with_capacity(self.diagnostics.len());
-        let mut old_syntax = self.diagnostics[..syntax.min(self.diagnostics.len())]
-            .iter()
-            .peekable();
+        let mut old_syntax = self.diagnostics[..syntax].iter().peekable();
         for at in 0..self.trees.len() {
             let mut own = Vec::new();
             while old_syntax.peek().is_some_and(|entry| entry.tree == at) {
@@ -305,6 +296,7 @@ impl Compilation {
                 None => diagnostics.extend(own),
             }
         }
+        let syntax_diagnostic_count = diagnostics.len();
         for entry in self.diagnostics.iter().skip(syntax) {
             if moves.contains_key(&entry.tree) {
                 let span = span_in(entry.tree, entry.diagnostic.span())?;
@@ -347,6 +339,7 @@ impl Compilation {
             symbols,
             global: self.global,
             diagnostics,
+            syntax_diagnostic_count,
             special_types: self.special_types,
             well_known: self.well_known,
             declarations,
@@ -460,4 +453,45 @@ fn new_syntax(tree: &SyntaxTree, index: usize) -> impl Iterator<Item = Compilati
             tree: index,
             diagnostic: diagnostic.clone(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use rustlyn_syntax::parse;
+    use rustlyn_text::SourceText;
+
+    use crate::Compilation;
+
+    #[test]
+    fn with_tree_replaced_succeeds_on_a_reloaded_unparsed_snapshot() {
+        let a = parse(SourceText::new("A.cs", "class A { public int F() => 1; }"));
+        let b = parse(SourceText::new(
+            "B.cs",
+            "class B { int G() => new A().F(); }",
+        ));
+        let built = Compilation::create(vec![a, b]);
+        let bytes = built.write_snapshot();
+        let reloaded = Compilation::read_snapshot(&bytes).expect("snapshot reads back");
+
+        let a_index = reloaded.trees().len() - 2;
+        let b_index = reloaded.trees().len() - 1;
+        assert!(!reloaded.trees().is_parsed(a_index));
+        assert!(!reloaded.trees().is_parsed(b_index));
+
+        let edited_a = parse(SourceText::new("A.cs", "class A { public int F() => 42; }"));
+        let updated = reloaded
+            .with_tree_replaced(a_index, edited_a)
+            .expect("body edit reuses reloaded snapshot without full recompile");
+
+        assert!(updated.trees().is_parsed(a_index));
+        assert!(
+            !updated.trees().is_parsed(b_index),
+            "untouched files remain unparsed"
+        );
+        assert_eq!(
+            updated.trees().source(a_index).map(SourceText::text),
+            Some("class A { public int F() => 42; }")
+        );
+        assert!(updated.semantic_diagnostics().is_empty());
+    }
 }

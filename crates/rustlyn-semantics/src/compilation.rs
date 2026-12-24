@@ -68,6 +68,11 @@ pub struct Compilation {
     pub(crate) symbols: Symbols,
     pub(crate) global: SymbolId,
     pub(crate) diagnostics: Vec<CompilationDiagnostic>,
+    /// How many entries at the front of `diagnostics` came from syntax
+    /// (ordered by tree index), before declaration diagnostics begin. Stored
+    /// explicitly so incremental replacement does not need to parse every
+    /// untouched tree to find the boundary.
+    pub(crate) syntax_diagnostic_count: usize,
     /// Each special type, by its discriminant.
     pub(crate) special_types: [Option<SymbolId>; SpecialType::ALL.len()],
     /// What each of [`WELL_KNOWN`] names, found once when the compilation is
@@ -457,6 +462,7 @@ impl Compilation {
 
         // Syntax errors first, in file order, then what the declaration pass
         // found: the order a compiler reports them in.
+        let syntax_diagnostic_count = syntax_diagnostics.len();
         let mut diagnostics: Vec<_> = syntax_diagnostics
             .into_iter()
             .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic })
@@ -494,6 +500,7 @@ impl Compilation {
             symbols,
             global,
             diagnostics,
+            syntax_diagnostic_count,
             special_types: [None; SpecialType::ALL.len()],
             well_known: [None; WELL_KNOWN.len()],
             declarations,

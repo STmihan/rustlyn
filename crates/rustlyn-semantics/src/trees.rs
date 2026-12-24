@@ -319,9 +319,14 @@ fn drop_trees_parallel(mut trees: Vec<SyntaxTree>) {
 
 impl Trees {
     /// The same trees with file `index` given by `tree`: the others are
-    /// shared, pinned or cached as they were.
+    /// shared, pinned or cached as they were. On lazy compilations the
+    /// replaced tree goes into the bounded cache rather than pinning forever.
     #[must_use]
     pub fn with_replaced(&self, index: usize, tree: SyntaxTree) -> Self {
+        let was_pinned = self
+            .slots
+            .get(index)
+            .is_some_and(|slot| slot.pinned.is_some());
         let slots = self
             .slots
             .iter()
@@ -329,7 +334,7 @@ impl Trees {
             .map(|(at, slot)| {
                 if at == index {
                     Slot {
-                        pinned: Some(tree.clone()),
+                        pinned: was_pinned.then(|| tree.clone()),
                         source: tree.source().clone(),
                         options: Arc::new(
                             ParseOptions::with_symbols(tree.defined().iter().cloned())
@@ -345,11 +350,13 @@ impl Trees {
                 }
             })
             .collect();
+        let target_shard = index % CACHE_SHARDS;
         let cache = self
             .cache
             .iter()
-            .map(|shard| {
-                let entries: Vec<(usize, SyntaxTree)> = shard
+            .enumerate()
+            .map(|(shard_index, shard)| {
+                let mut entries: Vec<(usize, SyntaxTree)> = shard
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .entries
@@ -357,6 +364,12 @@ impl Trees {
                     .filter(|(key, _)| *key != index)
                     .cloned()
                     .collect();
+                if !was_pinned && shard_index == target_shard {
+                    if entries.len() >= TREES_PER_SHARD {
+                        entries.remove(0);
+                    }
+                    entries.push((index, tree.clone()));
+                }
                 Mutex::new(Shard { entries })
             })
             .collect::<Vec<_>>()

@@ -272,6 +272,7 @@ impl Compilation {
             symbols,
             global,
             diagnostics: Vec::new(),
+            syntax_diagnostic_count: 0,
             special_types: Default::default(),
             well_known: Default::default(),
             declarations,
