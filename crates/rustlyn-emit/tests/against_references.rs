@@ -9688,6 +9688,36 @@ class P
 }
 
 #[test]
+fn a_record_derives_from_the_record_of_its_base_s_arity() {
+    check(
+        "record_base_arity",
+        r#"
+using System;
+class Val { }
+abstract partial record Val<F, A> { public abstract bool Is { get; } }
+abstract partial record Val<F, A>
+{
+    public sealed record Success(A Value) : Val<F, A> { public override bool Is => true; }
+    public sealed record Fail(F Value) : Val<F, A> { public override bool Is => false; }
+}
+class Outer<T> { public abstract record Part(T Of); }
+sealed record Whole(int N) : Outer<string>.Part("p");
+class P
+{
+    static void Main()
+    {
+        Val<int, string> made = new Val<int, string>.Success("a");
+        Console.WriteLine(made);
+        Console.WriteLine(made == new Val<int, string>.Success("a"));
+        Console.WriteLine(new Whole(3));
+    }
+}
+"#,
+        "Success { Is = True, Value = a }\nTrue\nWhole { Of = p, N = 3 }\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",
