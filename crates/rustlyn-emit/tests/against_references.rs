@@ -6165,9 +6165,7 @@ static class Program
 
 #[test]
 fn an_extern_method_and_an_extern_local_function_call_into_an_unmanaged_library() {
-    check(
-        "pinvoke",
-        r#"
+    let source = r#"
 using System;
 using System.Runtime.InteropServices;
 static class Program
@@ -6186,9 +6184,16 @@ static class Program
         Console.WriteLine(Twice(-4));
     }
 }
-"#,
-        "True\n8\n",
-    );
+"#;
+    // The C library goes by another name on Windows, and so does its `getpid`.
+    let source = if cfg!(windows) {
+        source
+            .replace("\"libc\"", "\"msvcrt\"")
+            .replace("\"getpid\"", "\"_getpid\"")
+    } else {
+        source.to_string()
+    };
+    check("pinvoke", &source, "True\n8\n");
 }
 
 #[test]
@@ -6400,6 +6405,8 @@ static class Program
 {
     static void Main()
     {
+        // A Windows console would get the letters in its own code page.
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
         var names = typeof(Program).Assembly.GetManifestResourceNames();
         Console.WriteLine(string.Join(",", names));
         var manager = new ResourceManager("Demo.Strings", typeof(Program).Assembly);
@@ -6860,6 +6867,8 @@ static class Program
 {
     static void Main()
     {
+        // A Windows console would get the letters in its own code page.
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
         var root = new Sym { Local = 3 };
         var child = new Sym { Parent = root };
         var chars = "héllo".ToCharArray();
@@ -20724,7 +20733,7 @@ class P {
   static string J2<T>() where T : I => (default(T) != null) + "" + (default(T) is null);
   static string N<T>() where T : class? => default(T) == null ? "null" : "nonnull";
   static void Show<T>() { Console.WriteLine(typeof(T).Name + ": " + A<T>() + A2<T>() + A3<T>() + A4<T>() + A5<T>() + A6<T>() + A7<T>() + A8<T>() + A9<T>() + A10<T>() + A11<T>() + A12(default(T)) + A13(default(T))); }
-  static void Main() {
+  static void Main() { System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
     Show<int>(); Show<SV>(); Show<string>(); Show<int?>(); Show<DateTime>(); Show<C>(); Show<SI>(); Show<I>(); Show<(int, int)>(); Show<object>(); Show<int[]>();
     Console.WriteLine(K<C>() + K<string>() + K2<C>());
     Console.WriteLine(S<int>() + S<SV>());
@@ -20847,7 +20856,7 @@ ref struct RS { public int A; public int Get() => A; }
 class P {
   static void T(string name, Action a) {
     try { a(); Console.WriteLine(name + ": no throw"); }
-    catch (SwitchExpressionException ex) { Console.WriteLine(name + ": " + ex.Message.Replace("\n", "\\n") + "|" + (ex.UnmatchedValue?.ToString() ?? "<null>") + "|" + (ex.UnmatchedValue?.GetType().Name ?? "-")); }
+    catch (SwitchExpressionException ex) { Console.WriteLine(name + ": " + ex.Message.Replace(Environment.NewLine, "\\n") + "|" + (ex.UnmatchedValue?.ToString() ?? "<null>") + "|" + (ex.UnmatchedValue?.GetType().Name ?? "-")); }
   }
   static int G<TT>(TT t) => t switch { string s => 1 };
   static int Dyn(dynamic d) => d switch { 1 => 1 };
@@ -21465,7 +21474,7 @@ static class Dump {
 }
 class P {
   static void Show<T>(Expression<T> e) { Console.WriteLine(e); Console.Write(Dump.Of(e)); }
-  static void Main() {
+  static void Main() { System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
     try { Show<Func<double,double>>(n => n + Math.PI); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
     try { Show<Func<int,int>>(n => n + int.MaxValue); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
     try { Show<Func<int,int>>(n => ~n); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
@@ -23572,7 +23581,7 @@ enum Status { Off, On }
 class Dto { public int Id { get; set; } public string Name { get; set; } public List<int> Items { get; set; } = new List<int>(); }
 class P {
   static void Show<T>(Expression<T> e) { Console.WriteLine(e); Console.Write(Dump.Of(e)); }
-  static void Main() {
+  static void Main() { System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
     var q = new List<Person>().AsQueryable();
     int min = 3; string nm = "x"; var ids = new List<int> { 1, 2 }; var arr = new[] { 1, 2 }; Status st = Status.On; DateTime d0 = DateTime.Today; int? nn = 4; decimal dec = 2.5m;
     try { Show<Func<IQueryable<Person>>>(() => q.Where(p => p.Id > min && p.Name.StartsWith(nm))); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
@@ -26891,7 +26900,8 @@ class P {
   }
 }
 "##,
-        r"Pk Public, SequentialLayout, Sealed, UnicodeClass, BeforeFieldInit layout=Sequential pack=1 size=0 charset=Unicode attrs=
+        // Only Windows reads the element type of a `SAFEARRAY` back.
+        &r"Pk Public, SequentialLayout, Sealed, UnicodeClass, BeforeFieldInit layout=Sequential pack=1 size=0 charset=Unicode attrs=
   A Public off=- attrs=
   B Public off=- attrs=
   S Public, HasFieldMarshal off=- attrs=MarshalAsAttribute ma=ByValTStr/8/0/0/VT_EMPTY///0
@@ -27020,7 +27030,15 @@ SpecialName
 21 9 64 16 40 16 8 8
 1 5 1 4 8 4 8
 ArgumentException
-",
+"
+        .replace(
+            "SafeArray/0/0/0/VT_EMPTY",
+            if cfg!(windows) {
+                "SafeArray/0/0/0/VT_I4"
+            } else {
+                "SafeArray/0/0/0/VT_EMPTY"
+            },
+        ),
     );
 }
 
