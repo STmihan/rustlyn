@@ -1514,7 +1514,7 @@ impl<'a> Declarer<'a> {
 
     /// Whether a parameter's written type names the record it belongs to.
     fn names_own_type(&self, owner: SymbolId, parameter: SymbolId) -> bool {
-        let own_name = self.symbols.get(owner).name.clone();
+        let own = self.symbols.get(owner);
         let Some(written) = self
             .symbols
             .get(parameter)
@@ -1526,8 +1526,42 @@ impl<'a> Declarer<'a> {
         };
         let written: String = written.chars().filter(|c| !c.is_whitespace()).collect();
         let written = written.trim_end_matches('?');
-        let bare = written.split('<').next().unwrap_or(written);
-        bare == own_name || bare.rsplit('.').next() == Some(own_name.as_str())
+        // What follows the last `.` that is not inside type arguments.
+        let mut depth = 0usize;
+        let start = written
+            .char_indices()
+            .rev()
+            .find(|(_, c)| {
+                match c {
+                    '>' => depth += 1,
+                    '<' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                *c == '.' && depth == 0
+            })
+            .map_or(0, |(at, _)| at + 1);
+        let (name, arguments) = match written[start..].split_once('<') {
+            Some((name, arguments)) => (name, arguments.trim_end_matches('>')),
+            None => (&written[start..], ""),
+        };
+        // `R<A>` is not the `R<X, A>` it may be made from, nor an `R<int>`.
+        // A nested type holds the parameters of the types around it first.
+        let parameters_of = |ty: SymbolId| {
+            self.symbols
+                .get(ty)
+                .as_named_type()
+                .map(|detail| detail.type_parameters.as_slice())
+                .unwrap_or_default()
+        };
+        let around = own
+            .container
+            .map_or(0, |container| parameters_of(container).len());
+        let parameters: Vec<&str> = parameters_of(owner)
+            .iter()
+            .skip(around)
+            .map(|parameter| self.symbols.get(*parameter).name.as_str())
+            .collect();
+        name == own.name && arguments == parameters.join(",")
     }
 
     /// The source text at a location.

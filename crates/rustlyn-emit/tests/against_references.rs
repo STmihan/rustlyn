@@ -31727,3 +31727,39 @@ class Program
          2\n",
     );
 }
+
+/// `record R<A>(R<int, A> From)` and a constructor taking an `R<int>`
+/// declare no copy constructor, so the language still gives one. The output
+/// is `csc`'s.
+#[test]
+fn a_record_made_from_another_construction_keeps_its_copy_constructor() {
+    check(
+        "RecordOfAnotherArity",
+        r#"
+using System;
+
+public record Eff<R, A>(R Env, A Value);
+public record Eff<A>(Eff<int, A> From) { public A Value => From.Value; }
+public record Box<T>(T Item) { public Box(Box<int> other) : this(default(T)) { Tag = "from " + other.Item; } public string Tag { get; init; } }
+public record Own<T>(T Item) { protected Own(Own<T> other) { Item = other.Item; Console.Write("copied "); } }
+class Outer<T> { public record In(T Item) { public In(Outer<T>.In other) { Item = other.Item; Console.Write("in "); } } }
+class Program
+{
+    static void Main()
+    {
+        var a = new Eff<string>(new Eff<int, string>(1, "x")); var b = a with { };
+        Console.WriteLine($"{b.Value} {a == b} {ReferenceEquals(a, b)}");
+        Console.WriteLine(new Box<string>("s") with { Tag = "q" });
+        Console.WriteLine(new Box<string>(new Box<int>(4)) with { Item = "i" });
+        Console.WriteLine(new Own<int>(5) with { });
+        Console.WriteLine(new Outer<int>.In(6) with { });
+    }
+}
+"#,
+        "x True False\n\
+         Box { Item = s, Tag = q }\n\
+         Box { Item = i, Tag = from 4 }\n\
+         copied Own { Item = 5 }\n\
+         in In { Item = 6 }\n",
+    );
+}
