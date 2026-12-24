@@ -1106,7 +1106,14 @@ impl BodyBinder<'_> {
         }
 
         // `using static Math;` makes `Abs` a name in its own right.
-        if let Some(found) = self.binder.static_import(&self.context, &name) {
+        let imported = if self.invoked {
+            self.binder.static_import(&self.context, &name)
+        } else {
+            let arity = crate::binder::type_argument_count(node);
+            self.binder
+                .nearest_static_import(&self.context, &name, arity)
+        };
+        if let Some(found) = imported {
             self.body
                 .references
                 .insert(span, BoundSymbol::Declared(found));

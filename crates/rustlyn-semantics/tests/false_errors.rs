@@ -853,3 +853,38 @@ fn union_is_a_name_where_no_language_version_is_given() {
          class P { static union Make() { union u = new union(); return u; } static void Main() { var x = Make(); } }",
     );
 }
+
+// MARK: - a type nearer than a `using static` member of its name
+
+#[test]
+fn a_type_is_found_before_a_static_import_further_out() {
+    let source = |body: &str| {
+        format!(
+            "using static N.Prelude;
+             using Array = System.Array;
+             namespace N;
+             static class Prelude {{
+                 public static int Seq() => 0;
+                 public static int Seq<A>(A a) => 0;
+                 public static int Array() => 0;
+                 public static int Fail() => 0;
+             }}
+             interface IEmpty<A> where A : IEmpty<A> {{ static abstract A Empty {{ get; }} }}
+             static class Seq {{ public static int Of() => 1; }}
+             struct Seq<A> {{ public static int Empty => 2; }}
+             class C {{ {body} }}"
+        )
+    };
+    clean(&source(
+        "int A() => Seq.Of(); int B() => Seq<int>.Empty; int D() => Seq(3); int E() => Seq();
+         Fail F<Fail>() where Fail : IEmpty<Fail> => Fail.Empty; System.Type G() => typeof(Array);",
+    ));
+    // Each of them has a type, so each is refused as something else.
+    assert_eq!(
+        errors(&source(
+            "string A() => Seq.Of(); string B() => Seq<int>.Empty; string D() => Seq(3);
+             string F<Fail>() where Fail : IEmpty<Fail> => Fail.Empty;"
+        )),
+        ["CS0029", "CS0029", "CS0029", "CS0029"],
+    );
+}
