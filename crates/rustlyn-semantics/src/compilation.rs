@@ -1309,8 +1309,11 @@ impl Compilation {
     /// assembly that directly or transitively references them).
     ///
     /// Returns `None` when pruning would not be provably complete: no assembly
-    /// reference graph, any target from metadata or synthesized late, or any
-    /// target declaration with an unknown assembly (`u16::MAX`).
+    /// reference graph, any target from metadata, any namespace (which may
+    /// merge source polyfills with metadata declarations without recording
+    /// metadata locations), any target synthesized late, or any target
+    /// declaration with an unknown or out-of-range assembly (`u16::MAX` or
+    /// `>= assembly_references.len()`).
     #[must_use]
     pub fn reachable_assemblies(&self, targets: &[SymbolId]) -> Option<HashSet<u16>> {
         if self.assembly_references.is_empty()
@@ -1319,9 +1322,13 @@ impl Compilation {
         {
             return None;
         }
+        let count = self.assembly_references.len();
         let mut target_assemblies: HashSet<u16> = HashSet::new();
         for &target in targets {
-            if self.is_from_metadata(target) || target.is_late() {
+            if self.is_from_metadata(target)
+                || target.is_late()
+                || self.symbols.get(target).kind == SymbolKind::Namespace
+            {
                 return None;
             }
             // A synthesized member (such as an implicit default constructor)
@@ -1329,6 +1336,9 @@ impl Compilation {
             let mut owner = target;
             let locations = loop {
                 let info = self.symbols.get(owner);
+                if info.kind == SymbolKind::Namespace {
+                    return None;
+                }
                 if !info.locations.is_empty() {
                     break &info.locations;
                 }
@@ -1339,13 +1349,13 @@ impl Compilation {
             };
             for location in locations {
                 let primary = self.tree_assembly(location.tree);
-                if primary == u16::MAX {
+                if primary == u16::MAX || usize::from(primary) >= count {
                     return None;
                 }
                 target_assemblies.insert(primary);
                 if let Some(also) = self.tree_assemblies_also.get(&location.tree) {
                     for &extra in also {
-                        if extra == u16::MAX {
+                        if extra == u16::MAX || usize::from(extra) >= count {
                             return None;
                         }
                         target_assemblies.insert(extra);
@@ -1357,7 +1367,6 @@ impl Compilation {
             return None;
         }
 
-        let count = self.assembly_references.len();
         let mut reverse: Vec<Vec<u16>> = vec![Vec::new(); count];
         let mut sees_all: Vec<u16> = Vec::new();
         for (from, refs) in self.assembly_references.iter().enumerate() {
@@ -2161,4 +2170,78 @@ pub(crate) fn has_global_using(tree: &SyntaxTree) -> bool {
                 .child_token_of_kind(rustlyn_syntax::SyntaxKind::GlobalKeyword)
                 .is_some()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustlyn_syntax::parse;
+    use rustlyn_text::SourceText;
+
+    #[test]
+    fn reachable_assemblies_returns_none_for_namespaces_and_out_of_range_owners() {
+        let mut compilation = Compilation::create(vec![
+            parse(SourceText::new(
+                "Polyfill.cs",
+                "namespace System.Runtime.CompilerServices { internal sealed class Marker { } }\n",
+            )),
+            parse(SourceText::new(
+                "Unrelated.cs",
+                "namespace Other { public class Consumer { } }\n",
+            )),
+        ]);
+        let polyfill_tree = compilation.corlib_trees;
+        let unrelated_tree = polyfill_tree + 1;
+
+        let mut tree_assemblies = vec![u16::MAX; compilation.trees().len()];
+        tree_assemblies[polyfill_tree] = 0;
+        tree_assemblies[unrelated_tree] = 1;
+        // Assembly 0 and Assembly 1 do not reference each other.
+        compilation.assembly_references = vec![vec![], vec![]];
+        compilation.tree_assemblies = tree_assemblies;
+        compilation.set_tree_assemblies_also(HashMap::new());
+
+        let global = compilation.global_namespace();
+        let sys = compilation
+            .symbols()
+            .lookup_namespace(global, "System")
+            .expect("System");
+        let rt = compilation
+            .symbols()
+            .lookup_namespace(sys, "Runtime")
+            .expect("Runtime");
+        let ns = compilation
+            .symbols()
+            .lookup_namespace(rt, "CompilerServices")
+            .expect("CompilerServices");
+        assert_eq!(
+            compilation.reachable_assemblies(&[ns]),
+            None,
+            "namespace targets can merge source polyfills with metadata assemblies"
+        );
+
+        let marker = compilation.symbols().lookup(ns, "Marker")[0];
+        assert!(
+            compilation.reachable_assemblies(&[marker]).is_some(),
+            "regular source type in valid assembly graph can be pruned"
+        );
+
+        // Out-of-range primary assembly index must bail out to `None`.
+        let mut bad_primary = vec![u16::MAX; compilation.trees().len()];
+        bad_primary[polyfill_tree] = 5;
+        bad_primary[unrelated_tree] = 1;
+        compilation.tree_assemblies = bad_primary;
+        compilation.set_tree_assemblies_also(HashMap::new());
+        assert_eq!(compilation.reachable_assemblies(&[marker]), None);
+
+        // Out-of-range extra assembly index in `tree_assemblies_also` must bail out too.
+        let mut good_primary = vec![u16::MAX; compilation.trees().len()];
+        good_primary[polyfill_tree] = 0;
+        good_primary[unrelated_tree] = 1;
+        let mut also = HashMap::new();
+        also.insert(polyfill_tree, vec![2]);
+        compilation.tree_assemblies = good_primary;
+        compilation.set_tree_assemblies_also(also);
+        assert_eq!(compilation.reachable_assemblies(&[marker]), None);
+    }
 }

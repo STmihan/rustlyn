@@ -39,7 +39,7 @@ struct Slot {
 /// One shard of the bounded LRU cache for lazy syntax trees.
 ///
 /// Entries are kept in LRU-at-front / MRU-at-back order. With
-/// [`TREES_PER_SHARD`] = 16, a linear scan fits in a couple of cache lines and
+/// [`TREES_PER_SHARD`] = 32, a linear scan fits in a few cache lines and
 /// avoids per-entry hash/node allocations.
 #[derive(Debug, Default)]
 struct Shard {
@@ -323,10 +323,12 @@ impl Trees {
     /// replaced tree goes into the bounded cache rather than pinning forever.
     #[must_use]
     pub fn with_replaced(&self, index: usize, tree: SyntaxTree) -> Self {
-        let was_pinned = self
-            .slots
-            .get(index)
-            .is_some_and(|slot| slot.pinned.is_some());
+        assert!(
+            index < self.slots.len(),
+            "tree index {index} out of bounds for {} slots",
+            self.slots.len()
+        );
+        let was_pinned = self.slots[index].pinned.is_some();
         let slots = self
             .slots
             .iter()
@@ -440,5 +442,19 @@ mod tests {
         let ephemeral = trees.get_ephemeral(0).expect("ephemeral tree 0");
         assert!(ephemeral.source().text().contains("C0"));
         assert!(!trees.is_parsed(0), "ephemeral read does not cache");
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn with_replaced_panics_for_out_of_bounds_index() {
+        let trees = Trees::unparsed(vec![(
+            SourceText::new("A.cs", "class A { }"),
+            Arc::new(ParseOptions::default()),
+        )]);
+        let replacement = parse_with(
+            SourceText::new("B.cs", "class B { }"),
+            &ParseOptions::default(),
+        );
+        let _ = trees.with_replaced(5, replacement);
     }
 }

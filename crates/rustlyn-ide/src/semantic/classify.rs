@@ -524,70 +524,10 @@ impl Classifier<'_, '_> {
             self.obsolete.insert(symbol, false);
             return false;
         }
-        let obsolete = info.locations.iter().any(|location| {
-            if !compilation
-                .trees()
-                .source(location.tree)
-                .is_some_and(|source| source.text().contains("Obsolete"))
-            {
-                return false;
-            }
-            let Some(tree) = compilation.trees().get(location.tree) else {
-                return false;
-            };
-            let Some(token) = tree.root().find_token(location.span.start()) else {
-                return false;
-            };
-            let declaration = std::iter::once(token.parent().clone())
-                .chain(token.parent().ancestors())
-                .find(|node| is_attributable(node.kind()));
-            declaration.is_some_and(|declaration| has_obsolete_attribute(&declaration))
-        });
+        let obsolete = compilation.obsolete_of(symbol).is_some();
         self.obsolete.insert(symbol, obsolete);
         obsolete
     }
-}
-
-/// Whether a node is a declaration attributes can be written on.
-const fn is_attributable(kind: SyntaxKind) -> bool {
-    matches!(
-        kind,
-        SyntaxKind::ClassDeclaration
-            | SyntaxKind::StructDeclaration
-            | SyntaxKind::InterfaceDeclaration
-            | SyntaxKind::RecordDeclaration
-            | SyntaxKind::RecordStructDeclaration
-            | SyntaxKind::EnumDeclaration
-            | SyntaxKind::DelegateDeclaration
-            | SyntaxKind::MethodDeclaration
-            | SyntaxKind::ConstructorDeclaration
-            | SyntaxKind::DestructorDeclaration
-            | SyntaxKind::PropertyDeclaration
-            | SyntaxKind::IndexerDeclaration
-            | SyntaxKind::EventDeclaration
-            | SyntaxKind::EventFieldDeclaration
-            | SyntaxKind::FieldDeclaration
-            | SyntaxKind::EnumMemberDeclaration
-            | SyntaxKind::OperatorDeclaration
-            | SyntaxKind::ConversionOperatorDeclaration
-            | SyntaxKind::LocalFunctionStatement
-            | SyntaxKind::Parameter
-    )
-}
-
-fn has_obsolete_attribute(declaration: &SyntaxNode) -> bool {
-    declaration
-        .children()
-        .filter(|child| child.kind() == SyntaxKind::AttributeList)
-        .flat_map(|list| list.children())
-        .filter(|child| child.kind() == SyntaxKind::Attribute)
-        .any(|attribute| {
-            attribute.children().next().is_some_and(|name| {
-                let written = name.text();
-                let last = written.trim().rsplit(['.', ':']).next().unwrap_or("");
-                matches!(last.trim(), "Obsolete" | "ObsoleteAttribute")
-            })
-        })
 }
 
 #[cfg(test)]
@@ -885,6 +825,60 @@ mod tests {
         assert!(
             !reloaded.compilation().trees().is_parsed(b_tree),
             "classifying A.cs must not parse other files in the same namespace"
+        );
+    }
+
+    #[test]
+    fn obsolete_classification_uses_persisted_table_without_parsing_other_files() {
+        let a = "public class Old { [System.Obsolete(\"bye\")] public void Run() { } }\n";
+        let b = "public class Use { void M(Old o) { o.Run(); } }\n";
+        let c = "// mentions Obsolete in a comment\npublic class Cold { }\n";
+        let built =
+            compile(&[("Old.cs", a), ("Use.cs", b), ("Cold.cs", c)], false).expect("compiled");
+        let reloaded = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let old_tree = reloaded.tree_index(Path::new("/p/Old.cs")).expect("Old.cs");
+        let cold_tree = reloaded
+            .tree_index(Path::new("/p/Cold.cs"))
+            .expect("Cold.cs");
+        assert!(!reloaded.compilation().trees().is_parsed(old_tree));
+        assert!(!reloaded.compilation().trees().is_parsed(cold_tree));
+
+        let old_sym = reloaded
+            .compilation()
+            .type_by_metadata_name("Old")
+            .expect("Old");
+        let run_sym = reloaded.compilation().symbols().lookup(old_sym, "Run")[0];
+        assert!(
+            reloaded.compilation().obsolete_of(run_sym).is_some(),
+            "persisted obsolete table answers without parsing any tree"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(old_tree),
+            "obsolete_of must not parse Old.cs on a reloaded snapshot"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(cold_tree),
+            "obsolete_of must not parse Cold.cs containing Obsolete text"
+        );
+
+        let found = reloaded
+            .semantic_tokens(
+                Path::new("/p/Use.cs"),
+                TextSpan::new(0, b.len() as u32),
+                None,
+            )
+            .expect("classified");
+        let run_tok = found
+            .iter()
+            .find(|t| &b[t.span.start() as usize..t.span.end() as usize] == "Run")
+            .expect("Run token");
+        assert!(
+            run_tok.modifiers.contains(SemanticModifiers::DEPRECATED),
+            "Run should be classified DEPRECATED from persisted obsolete table"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(cold_tree),
+            "classifying Use.cs must not parse Cold.cs containing Obsolete text"
         );
     }
 }

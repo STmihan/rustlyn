@@ -200,17 +200,38 @@ impl Semantic {
 
                 // Surface fallback (`Printer`) records property/event accessors
                 // as `get_Prop`/`set_Prop`/`add_Evt`/`remove_Evt` methods.
-                if let Some(prop_name) = decl
+                if let Some((prefix, prop_name)) = decl
                     .name
                     .strip_prefix("get_")
-                    .or_else(|| decl.name.strip_prefix("set_"))
-                    && let Some(prop) = symbols
+                    .map(|name| ("get_", name))
+                    .or_else(|| decl.name.strip_prefix("set_").map(|name| ("set_", name)))
+                {
+                    let mut candidates: Vec<SymbolId> = symbols
                         .lookup(owner, prop_name)
                         .iter()
                         .copied()
-                        .find(|&id| symbols.get(id).kind == SymbolKind::Property)
-                {
-                    return Some(prop);
+                        .filter(|&id| symbols.get(id).kind == SymbolKind::Property)
+                        .collect();
+                    if candidates.is_empty() && prop_name == "Item" {
+                        candidates = symbols
+                            .lookup(owner, "this[]")
+                            .iter()
+                            .copied()
+                            .filter(|&id| symbols.get(id).kind == SymbolKind::Property)
+                            .collect();
+                    }
+                    if !candidates.is_empty() {
+                        if candidates.len() == 1 {
+                            return Some(candidates[0]);
+                        }
+                        let (_, mut parsed) = parse_method_signature(after, line);
+                        if parsed.is_empty() {
+                            parsed = parse_bracket_params(after);
+                        } else if prefix == "set_" {
+                            let _ = parsed.pop();
+                        }
+                        return self.pick_best_overload(&candidates, 0, &parsed);
+                    }
                 }
                 if let Some(event_name) = decl
                     .name
@@ -379,42 +400,71 @@ impl Semantic {
         let arity = leading_generic_arity(after);
         let symbols = self.compilation.symbols();
 
+        let is_attr = is_inside_attribute_list(&surface.text, start);
         let enclosing_type = surface
             .declarations
             .iter()
             .rev()
             .find(|decl| decl.is_type && decl.name_start < byte_offset);
+        let attributed_type = is_attr
+            .then(|| {
+                surface
+                    .declarations
+                    .iter()
+                    .find(|decl| decl.is_type && decl.name_start > byte_offset)
+            })
+            .flatten()
+            .filter(|_| is_preceding_type_declaration(&surface.text, end));
 
         // 1. Nested type inside the enclosing type.
-        if let Some(owner_decl) = enclosing_type
+        let owner_decl = attributed_type.or(enclosing_type);
+        let candidate_names: [&str; 2];
+        let attr_name_owned;
+        let names: &[&str] = if is_attr && !ident.ends_with("Attribute") {
+            attr_name_owned = format!("{ident}Attribute");
+            candidate_names = [attr_name_owned.as_str(), ident];
+            &candidate_names
+        } else {
+            candidate_names = [ident, ""];
+            &candidate_names[..1]
+        };
+
+        if let Some(owner_decl) = owner_decl
             && let Some(owner) =
                 self.lookup_metadata_type(&owner_decl.name, &surface.name, dll_path)
-            && let Some(found) = lookup_unique_type(symbols, owner, ident, arity)
         {
-            return Some((ident.to_string(), found));
+            for &name in names {
+                if let Some(found) = lookup_unique_type(symbols, owner, name, arity) {
+                    return Some((ident.to_string(), found));
+                }
+            }
         }
 
         // 2. Qualified prefix directly before `ident` (e.g. `System.IO.Stream`).
         if let Some(qualified) = qualified_prefix_before(&surface.text, start) {
-            let full = if arity > 0 {
-                format!("{qualified}.{ident}`{arity}")
-            } else {
-                format!("{qualified}.{ident}")
-            };
-            if let Some(found) = self.lookup_metadata_type(&full, &surface.name, dll_path) {
-                return Some((ident.to_string(), found));
+            for &name in names {
+                let full = if arity > 0 {
+                    format!("{qualified}.{name}`{arity}")
+                } else {
+                    format!("{qualified}.{name}")
+                };
+                if let Some(found) = self.lookup_metadata_type(&full, &surface.name, dll_path) {
+                    return Some((ident.to_string(), found));
+                }
             }
         }
 
-        // 3. Same namespace (and enclosing namespaces) as the enclosing type.
-        if let Some(owner_decl) = enclosing_type {
-            let normalized = owner_decl.name.replace('/', "+");
+        // 3. Same namespace (and enclosing namespaces) as the enclosing or attributed type.
+        for candidate_decl in [attributed_type, enclosing_type].into_iter().flatten() {
+            let normalized = candidate_decl.name.replace('/', "+");
             if let Some((mut ns, _)) = normalized.rsplit_once('.') {
                 loop {
-                    if let Some(ns_id) = self.lookup_namespace_path(ns)
-                        && let Some(found) = lookup_unique_type(symbols, ns_id, ident, arity)
-                    {
-                        return Some((ident.to_string(), found));
+                    if let Some(ns_id) = self.lookup_namespace_path(ns) {
+                        for &name in names {
+                            if let Some(found) = lookup_unique_type(symbols, ns_id, name, arity) {
+                                return Some((ident.to_string(), found));
+                            }
+                        }
                     }
                     match ns.rsplit_once('.') {
                         Some((parent, _)) => ns = parent,
@@ -425,35 +475,37 @@ impl Semantic {
         }
 
         // 4. `using Namespace;` directives at the top of the decompiled file.
-        let mut matches = Vec::new();
-        for ns in header_usings(&surface.text) {
-            if let Some(ns_id) = self.lookup_namespace_path(ns) {
-                for &id in symbols.lookup(ns_id, ident) {
-                    let info = symbols.get(id);
-                    if info.kind == SymbolKind::NamedType
-                        && info.as_named_type().is_some_and(|d| d.arity == arity)
-                        && !matches.contains(&id)
-                    {
-                        matches.push(id);
+        for &name in names {
+            let mut matches = Vec::new();
+            for ns in header_usings(&surface.text) {
+                if let Some(ns_id) = self.lookup_namespace_path(ns) {
+                    for &id in symbols.lookup(ns_id, name) {
+                        let info = symbols.get(id);
+                        if info.kind == SymbolKind::NamedType
+                            && info.as_named_type().is_some_and(|d| d.arity == arity)
+                            && !matches.contains(&id)
+                        {
+                            matches.push(id);
+                        }
                     }
                 }
             }
-        }
-        if matches.len() == 1 {
-            return Some((ident.to_string(), matches[0]));
-        }
-        // Prefer a match from the same assembly when multiple namespaces match.
-        let same_assembly: Vec<SymbolId> = matches
-            .iter()
-            .copied()
-            .filter(|&id| {
-                self.compilation
-                    .assembly_of(id)
-                    .is_some_and(|r| r.name.eq_ignore_ascii_case(&surface.name))
-            })
-            .collect();
-        if same_assembly.len() == 1 {
-            return Some((ident.to_string(), same_assembly[0]));
+            if matches.len() == 1 {
+                return Some((ident.to_string(), matches[0]));
+            }
+            // Prefer a match from the same assembly when multiple namespaces match.
+            let same_assembly: Vec<SymbolId> = matches
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    self.compilation
+                        .assembly_of(id)
+                        .is_some_and(|r| r.name.eq_ignore_ascii_case(&surface.name))
+                })
+                .collect();
+            if same_assembly.len() == 1 {
+                return Some((ident.to_string(), same_assembly[0]));
+            }
         }
         None
     }
@@ -707,6 +759,93 @@ fn split_top_level(text: &str) -> Vec<&str> {
         parts.push(&text[start..]);
     }
     parts
+}
+
+fn is_inside_attribute_list(text: &str, start: usize) -> bool {
+    let before = text.get(..start).unwrap_or("");
+    let mut paren_depth = 0usize;
+    let mut in_string = false;
+    let mut prev = '\0';
+    for ch in before.chars().rev() {
+        if in_string {
+            if ch == '"' && prev != '\\' {
+                in_string = false;
+            }
+            prev = ch;
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            ')' => paren_depth += 1,
+            '(' => {
+                if paren_depth == 0 {
+                    return false;
+                }
+                paren_depth -= 1;
+            }
+            '[' if paren_depth == 0 => return true,
+            ']' | ';' | '{' | '}' if paren_depth == 0 => return false,
+            _ => {}
+        }
+        prev = ch;
+    }
+    false
+}
+
+fn skip_bracket_list(mut s: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    let mut in_string = false;
+    let mut escape = false;
+    for (idx, ch) in s.char_indices() {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    s = &s[idx + 1..];
+                    return Some(s);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_preceding_type_declaration(text: &str, end: usize) -> bool {
+    let mut rest = skip_bracket_list(text.get(end..).unwrap_or("")).unwrap_or("");
+    loop {
+        rest = rest.trim_start();
+        if let Some(after_open) = rest.strip_prefix('[')
+            && let Some(after_close) = skip_bracket_list(after_open)
+        {
+            rest = after_close;
+            continue;
+        }
+        let word_end = rest
+            .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+            .unwrap_or(rest.len());
+        let word = &rest[..word_end];
+        match word {
+            "public" | "private" | "protected" | "internal" | "static" | "abstract" | "sealed"
+            | "partial" | "readonly" | "ref" | "unsafe" | "new" | "file" => {
+                rest = &rest[word_end..];
+            }
+            "class" | "struct" | "interface" | "enum" | "delegate" | "record" => return true,
+            _ => return false,
+        }
+    }
 }
 
 fn type_match_score(ty: &Type, symbols: &rustlyn_semantics::Symbols, parsed: &str) -> i32 {
@@ -2171,7 +2310,8 @@ mod tests {
     use rustlyn_syntax::{ParseOptions, parse_with};
     use rustlyn_text::SourceText;
 
-    use crate::decompile::AssemblySurface;
+    use super::{TABLE_METHOD_DEF, is_inside_attribute_list, is_preceding_type_declaration};
+    use crate::decompile::{AssemblySurface, Rendered};
     use crate::session::{Refusal, Session};
     use crate::utf16::Utf16Map;
 
@@ -2496,5 +2636,78 @@ namespace App
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_overloaded_indexer_accessors_and_type_level_attributes() {
+        let src = r#"namespace Demo {
+    public class TagAttribute : System.Attribute { }
+
+    public class Box {
+        public int this[int index] { get => index; set { } }
+        public string this[string key] { get => key; set { } }
+    }
+}
+"#;
+        let semantic = super::super::tests::compile(&[("Demo.cs", src)], false).expect("compiled");
+        let symbols = semantic.compilation().symbols();
+        let box_sym = semantic
+            .compilation()
+            .type_by_metadata_name("Demo.Box")
+            .expect("Box");
+        let text =
+            "public string get_Item(string key);\npublic void set_Item(int index, int value);\n";
+        let get_decl = Rendered {
+            name: "get_Item".to_string(),
+            name_start: 14,
+            name_length: 8,
+            line: 0,
+            token: (TABLE_METHOD_DEF << 24) | 1,
+            is_type: false,
+        };
+        let set_decl = Rendered {
+            name: "set_Item".to_string(),
+            name_start: 48,
+            name_length: 8,
+            line: 1,
+            token: (TABLE_METHOD_DEF << 24) | 2,
+            is_type: false,
+        };
+        let get_sym = semantic
+            .lookup_assembly_member(box_sym, "Demo.Box", &get_decl, text)
+            .expect("get_Item(string)");
+        let set_sym = semantic
+            .lookup_assembly_member(box_sym, "Demo.Box", &set_decl, text)
+            .expect("set_Item(int, int)");
+        assert_ne!(get_sym, set_sym);
+        let get_param = symbols.get(get_sym).as_property().expect("prop").parameters[0];
+        let set_param = symbols.get(set_sym).as_property().expect("prop").parameters[0];
+        assert_eq!(symbols.get(get_param).name, "key");
+        assert_eq!(symbols.get(set_param).name, "index");
+
+        // Attribute directly above a type declaration resolves `Tag` -> `Demo.TagAttribute`.
+        let surface_text = "[Tag]\npublic class Box { }\n";
+        let attr_offset = surface_text.find("Tag").expect("Tag") as u32;
+        assert!(is_inside_attribute_list(surface_text, attr_offset as usize));
+        assert!(is_preceding_type_declaration(
+            surface_text,
+            attr_offset as usize + 3
+        ));
+        let surface = AssemblySurface {
+            name: "Demo".to_string(),
+            text: surface_text.to_string(),
+            declarations: vec![Rendered {
+                name: "Demo.Box".to_string(),
+                name_start: surface_text.find("Box").expect("Box") as u32,
+                name_length: 3,
+                line: 1,
+                token: 0x0200_0001,
+                is_type: true,
+            }],
+        };
+        let (_, attr_sym) = semantic
+            .resolve_type_name_in_surface(&surface, Path::new("Demo.dll"), attr_offset)
+            .expect("Tag resolves to TagAttribute");
+        assert_eq!(symbols.get(attr_sym).name, "TagAttribute");
     }
 }

@@ -681,6 +681,12 @@ impl<'a> Binder<'a> {
         if let Some(cached) = self.compilation.cached_imports(key) {
             return cached;
         }
+        // Never populate the shared `Compilation::imports` cache from a
+        // speculative tree; its nodes and spans may diverge from the compiled
+        // syntax (for example right after loading a snapshot).
+        if speculation.is_some() {
+            return self.speculative_imports(tree, container, namespace);
+        }
         if let Some(ephemeral) = &self.ephemeral
             && ephemeral.tree == tree
         {
@@ -693,7 +699,7 @@ impl<'a> Binder<'a> {
             {
                 return cached;
             }
-            let imports = self.imports_of(tree, container, namespace, speculation, false);
+            let imports = self.imports_of(tree, container, namespace, None, false);
             ephemeral
                 .imports
                 .lock()
@@ -701,7 +707,7 @@ impl<'a> Binder<'a> {
                 .insert(key, imports.clone());
             return imports;
         }
-        let imports = self.imports_of(tree, container, namespace, speculation, false);
+        let imports = self.imports_of(tree, container, namespace, None, false);
         self.compilation.cache_imports(key, imports.clone());
         imports
     }
@@ -819,15 +825,12 @@ impl<'a> Binder<'a> {
                 .find(|token| token.kind() == SyntaxKind::IdentifierToken)?
                 .value_text()
                 .to_string();
-            let target = if speculative {
+            let target = if speculative || speculation.is_some() {
                 AliasTarget::Speculative(target)
             } else {
-                let span = speculation
-                    .and_then(|s| s.map(target.span()))
-                    .unwrap_or_else(|| target.span());
                 AliasTarget::Compiled {
                     tree,
-                    span,
+                    span: target.span(),
                     kind: target.kind(),
                 }
             };
@@ -1922,13 +1925,15 @@ impl<'a> Binder<'a> {
         kind: SyntaxKind,
     ) -> Option<SyntaxNode> {
         let node = self.node_at(tree, span)?;
+        if node.span() != span {
+            return None;
+        }
         if node.kind() == kind {
             return Some(node);
         }
         node.ancestors()
             .take_while(|ancestor| ancestor.span() == span)
             .find(|ancestor| ancestor.kind() == kind)
-            .or(Some(node))
     }
 
     /// The interface a member names in front of itself, where it names one.
@@ -3368,5 +3373,77 @@ fn function_pointer_convention(node: &SyntaxNode) -> (u8, Vec<String>) {
             _ => (9, names),
         },
         _ => (9, names),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustlyn_syntax::parse;
+    use rustlyn_text::SourceText;
+
+    #[test]
+    fn speculative_imports_do_not_poison_compilation_alias_cache() {
+        let compiled_src = "namespace Ns {\n    using MyAlias = System.Int32;\n    public class C { public MyAlias Value; }\n}\n";
+        let built = Compilation::create(vec![parse(SourceText::new("C.cs", compiled_src))]);
+        let bytes = built.write_snapshot();
+        let reloaded = Compilation::read_snapshot(&bytes).expect("reloaded snapshot");
+        let tree_idx = reloaded.corlib_trees;
+
+        // Edit inside the namespace shifting the alias target span while keeping
+        // the outer namespace node span mappable via prefix/suffix stretches.
+        let edited_src = "namespace Ns {\n    // shifted comment inside namespace\n    using MyAlias = System.String;\n    public class C { public MyAlias Value; }\n}\n";
+        let edited_tree = parse(SourceText::new("C.cs", edited_src));
+        let speculation = Speculation::new(tree_idx, compiled_src, &edited_tree);
+
+        let ns_node = edited_tree
+            .root()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::NamespaceDeclaration)
+            .expect("namespace node");
+        let mapped_ns_span = speculation
+            .map(ns_node.span())
+            .expect("namespace span stays mappable across inner edit");
+        let cache_key = (tree_idx, mapped_ns_span, SyntaxKind::NamespaceDeclaration);
+        assert!(
+            reloaded.cached_imports(cache_key).is_none(),
+            "cache must start cold after snapshot reload"
+        );
+
+        let spec_binder = Binder::speculative(&reloaded, speculation);
+        let value_id = edited_tree
+            .root()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::IdentifierName && n.text().trim() == "MyAlias")
+            .expect("MyAlias in edited tree");
+        let spec_ctx = spec_binder.context_at(tree_idx, &value_id);
+        let mut sink = Diagnostics::new();
+        let spec_ty = spec_binder.resolve_type(&value_id, &spec_ctx, &mut sink);
+        assert_eq!(spec_ty.display(reloaded.symbols()), "string");
+        assert!(
+            reloaded.cached_imports(cache_key).is_none(),
+            "speculative lookup must never populate shared Compilation::imports"
+        );
+
+        // Fresh non-speculative binder must still resolve the compiled alias to `int`.
+        let compiled_tree = reloaded.trees().get(tree_idx).expect("compiled tree");
+        let compiled_alias_ref = compiled_tree
+            .root()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::IdentifierName && n.text().trim() == "MyAlias")
+            .expect("MyAlias in compiled tree");
+        let binder = Binder::new(&reloaded);
+        let ctx = binder.context_at(tree_idx, &compiled_alias_ref);
+        let mut sink = Diagnostics::new();
+        let compiled_ty = binder.resolve_type(&compiled_alias_ref, &ctx, &mut sink);
+        assert_eq!(compiled_ty.display(reloaded.symbols()), "int");
+
+        // Mismatched span in `compiled_alias_node` must return `None` instead
+        // of returning an enclosing/random node.
+        let bad_span = TextSpan::new(compiled_alias_ref.span().start() + 1, 2);
+        assert_eq!(
+            binder.compiled_alias_node(tree_idx, bad_span, SyntaxKind::QualifiedName),
+            None
+        );
     }
 }
