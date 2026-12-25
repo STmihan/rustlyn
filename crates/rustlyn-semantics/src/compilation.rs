@@ -1501,13 +1501,30 @@ impl Compilation {
     }
 
     fn assembly_sees_symbol(&self, assembly: u16, symbol: SymbolId) -> bool {
+        let internal = |id: SymbolId| {
+            matches!(
+                self.symbols.get(id).accessibility,
+                Accessibility::Internal | Accessibility::ProtectedAndInternal
+            )
+        };
         if self.is_from_metadata(symbol) {
-            if self.loaded.trusting.is_empty()
-                || !matches!(
-                    self.symbols.get(symbol).accessibility,
-                    Accessibility::Internal | Accessibility::ProtectedAndInternal
-                )
-            {
+            if self.loaded.trusting.is_empty() {
+                return true;
+            }
+            // What is in an internal type is internal, however it is marked:
+            // a public extension method of an internal class.
+            let mut around = Some(symbol);
+            let is_internal = std::iter::from_fn(|| {
+                let id = around?;
+                around = self
+                    .symbols
+                    .get(id)
+                    .container
+                    .filter(|outer| self.symbols.get(*outer).kind == SymbolKind::NamedType);
+                Some(id)
+            })
+            .any(internal);
+            if !is_internal {
                 return true;
             }
             return self.assembly_of(symbol).is_none_or(|reference| {
@@ -1522,12 +1539,6 @@ impl Compilation {
         }
         // A member is where its outermost type is, and internal where it or
         // a type around it is.
-        let internal = |id: SymbolId| {
-            matches!(
-                self.symbols.get(id).accessibility,
-                Accessibility::Internal | Accessibility::ProtectedAndInternal
-            )
-        };
         let mut outermost = symbol;
         let mut is_internal = internal(symbol);
         while let Some(container) = self.symbols.get(outermost).container
