@@ -32495,3 +32495,78 @@ static class P { const int Low = -1; [OverloadResolutionPriority(Low)] static st
         "longobjectobjectobject\n",
     );
 }
+
+/// `Give(First<int>, list)` where `First` has several overloads with one
+/// type parameter: inference looks at the one that takes the list. The
+/// output is `csc`'s.
+#[test]
+fn a_method_group_with_type_arguments_is_the_overload_that_takes_what_is_passed() {
+    check(
+        "GroupsWithTypeArguments",
+        r#"
+using System; using System.Collections.Generic;
+static class P {
+ static R Give<T, R>(Func<T, R> f, T t) => f(t); static A First<A>(List<A> l) => l[0]; static List<A> First<A>(List<List<A>> l) => l[0]; static int Any<T>(object o) => 1; static string Any<T>(List<T> l) => "list";
+ static string One<A>(A a) => typeof(A).Name; static int Two<A>(A a) => 2; static int Two<A, B>(A a) => 3;
+ static void Main() {
+  Console.WriteLine(Give(First<int>, new List<int> { 7 })); Console.WriteLine(Give(First<int>, new List<List<int>> { new List<int> { 8 } })[0]); Console.WriteLine(Give(Any<int>, new List<int>())); Console.WriteLine(Give(Any<int>, (object)1));
+  Console.WriteLine(Give(One<string>, "a") + Give(One<object>, "b")); Console.WriteLine(Give(Two<int>, 1) + Give(Two<int, string>, 1)); Func<int, int> f = Two<int>; Console.WriteLine(f(1));
+ } }
+"#,
+        "7\n\
+         8\n\
+         list\n\
+         1\n\
+         StringObject\n\
+         5\n\
+         2\n",
+    );
+}
+
+/// Of the operators a cast may use it is the one giving the target itself,
+/// then the widest type inside the target, then the narrowest around it.
+/// The output is `csc`'s.
+#[test]
+fn a_cast_takes_the_operator_giving_the_most_specific_type() {
+    check(
+        "OperatorsOfACast",
+        r#"
+using System;
+struct S { public static implicit operator int(S n) { Console.Write("int "); return 0; } public static implicit operator int?(S n) { Console.Write("int? "); return null; } }
+struct E { public static explicit operator int(E n) { Console.Write("eint "); return 1; } public static implicit operator int?(E n) { Console.Write("iint? "); return 2; } }
+struct L { public static implicit operator int(L n) { Console.Write("iint "); return 1; } public static explicit operator long(L n) { Console.Write("elong "); return 2; } }
+struct D { public static implicit operator double(D n) { Console.Write("idouble "); return 1; } public static explicit operator int(D n) { Console.Write("eint "); return 2; } }
+class P { static void Main() { S s = default; E e = default; L l = default; D d = default;
+ Console.WriteLine(((int?)s).HasValue + " " + (int)s + " " + ((long?)s).HasValue + " " + (long)s);
+ Console.WriteLine((int?)e + " " + (int)e + " " + (long)e); Console.WriteLine((int)l + " " + (long)l + " " + (short)l + " " + (double)l); Console.WriteLine((double)d + " " + (int)d + " " + (float)d + " " + (short)d + " " + (int?)d);
+ S? sn = s; Console.WriteLine(((int?)sn).HasValue); } }
+"#,
+        "int? int int? int False 0 False 0\n\
+         iint? eint eint 2 1 1\n\
+         iint elong iint elong 1 2 1 2\n\
+         idouble eint eint eint eint 1 2 2 2 2\n\
+         int? False\n",
+    );
+}
+
+/// An operator that takes exactly what is converted goes first, and one
+/// whose result only a narrowing that is no standard conversion reaches is
+/// not used. The output is `csc`'s.
+#[test]
+fn a_cast_and_a_conversion_choose_among_operators_by_what_they_take() {
+    check(
+        "OperatorsOfACastByOperand",
+        r#"
+using System;
+struct S { public static implicit operator int(S n) { Console.Write("int "); return 0; } public static implicit operator int?(S n) { Console.Write("int? "); return null; } }
+struct A { public static implicit operator A(double d) { Console.Write("fromdouble "); return default; } public static explicit operator A(int d) { Console.Write("fromint "); return default; } public static explicit operator byte(A a) { Console.Write("byte "); return 1; } public static implicit operator float(A a) { Console.Write("float "); return 2; } }
+class B0 { public static explicit operator int(B0 b) { Console.Write("b0int "); return 1; } } class B1 : B0 { public static implicit operator long(B1 b) { Console.Write("b1long "); return 2; } }
+class P { static void Main() { S s = default; long? x = s; double? y = s; int? z = s; long w = s; Console.WriteLine(x + "|" + y + "|" + z + "|" + w); A a = (A)1; a = (A)1L; a = (A)1.5f; a = 3; Console.WriteLine((int)a + " " + (byte)a + " " + (double)a + " " + (char)a + " " + (byte?)a + " " + (float?)a);
+ B1 b = new(); Console.WriteLine((long)b + " " + (double)b); checked { Console.WriteLine((byte)a); } } }
+"#,
+        "int? int? int? int |||0\n\
+         fromint fromdouble fromdouble fromdouble byte byte float float byte float 1 1 2  1 2\n\
+         b1long b1long 2 2\n\
+         byte 1\n",
+    );
+}

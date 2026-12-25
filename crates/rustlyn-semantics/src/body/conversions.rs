@@ -1560,12 +1560,14 @@ impl BodyBinder<'_> {
                         body.binder.type_of(parameter, &mut sink) == value.ty
                     })
             };
-            // Among operators taking exactly what is cast, the one giving
-            // exactly the target is: `(long)c` reaches `explicit operator
-            // long(C)` over `implicit operator int(C)` and a widening.
+            // Of two that take exactly what is cast, the one found for a cast
+            // is the more specific by what it gives — `(double)x` reaches
+            // `explicit operator long(X)` over `implicit operator int(X)` —
+            // unless the other gives the target itself.
             let gives_exactly = |body: &Self, operator: SymbolId| {
-                let mut sink = Diagnostics::new();
-                body.binder.type_of(operator, &mut sink) == *ty
+                [ty, &value.ty]
+                    .into_iter()
+                    .any(|through| body.member_type(operator, through) == *ty)
             };
             let implicit_user = self.binder.implicit_operator(&value.ty, ty);
             // A union conversion gives way to an operator the cast names
@@ -1573,12 +1575,13 @@ impl BodyBinder<'_> {
             if !self.binder.converts_implicitly(&value.ty, ty)
                 || (implicit_user.is_none()
                     && !self.binder.converts_implicitly_but_by_union(&value.ty, ty))
-                || (implicit_user.is_some_and(|implicit| !exact(self, implicit))
-                    && exact(self, operator))
                 || (implicit_user.is_some_and(|implicit| {
-                    exact(self, implicit) && !gives_exactly(self, implicit)
-                }) && exact(self, operator)
-                    && gives_exactly(self, operator))
+                    !exact(self, implicit)
+                        // `(object)text` is what it is, for all that `string`
+                        // has an operator giving something that is an `object`.
+                        || !gives_exactly(self, implicit)
+                            && self.user_defined_conversion(&value.ty, ty).is_some()
+                }) && exact(self, operator))
             {
                 return self.operator_call(operator, value, ty.clone());
             }

@@ -647,10 +647,16 @@ impl Binder<'_> {
         names
             .iter()
             .find_map(|name| self.operator_matching(from, to, name, false))
+            // `(int?)s` is `implicit operator int?(S)` where there is one,
+            // and not an `int` that is wrapped.
+            .or_else(|| self.operator_matching(from, to, "op_Implicit", false))
             .or_else(|| {
-                names
+                let mut found: Vec<_> = names
                     .iter()
-                    .find_map(|name| self.operator_matching(from, to, name, true))
+                    .map(|name| self.operators_matching(from, to, name, true, true))
+                    .find(|found| !found.is_empty())?;
+                found.extend(self.operators_matching(from, to, "op_Implicit", true, true));
+                self.most_specific_of_a_cast(found, to)
             })
             // A cast may use an implicit operator too, with the explicit
             // conversions around it: `(S)i` reaches `implicit operator
@@ -695,7 +701,9 @@ impl Binder<'_> {
         };
         match (self.special_of(&gives), self.special_of(target)) {
             (Some(given), Some(wanted)) if given.is_numeric() && wanted.is_numeric() => {
-                explicit || implicit_numeric(given, wanted)
+                // A narrowing is a standard conversion only where the way
+                // back is a widening (§10.4.3): a `byte` is no way to a `char`.
+                implicit_numeric(given, wanted) || explicit && implicit_numeric(wanted, given)
             }
             _ => false,
         }
@@ -720,6 +728,19 @@ impl Binder<'_> {
         loose: bool,
         explicit: bool,
     ) -> Option<SymbolId> {
+        let found = self.operators_matching(from, to, name, loose, explicit);
+        self.most_specific_target(found, to)
+    }
+
+    /// Every operator of a name that applies, with what it gives.
+    fn operators_matching(
+        &self,
+        from: &Type,
+        to: &Type,
+        name: &str,
+        loose: bool,
+        explicit: bool,
+    ) -> Vec<(SymbolId, Type)> {
         let symbols = self.compilation().symbols();
         let inner_target = self.nullable_underlying(to);
         let mut found: Vec<(SymbolId, Type)> = Vec::new();
@@ -897,7 +918,47 @@ impl Binder<'_> {
                 }
             }
         }
-        self.most_specific_target(found, to)
+        found
+    }
+
+    /// Which of the operators that apply is the one for a cast, where none
+    /// gives the target itself (§10.5.5). Of results that convert to the
+    /// target implicitly it is the widest: `(double)x` takes a `long` rather
+    /// than an `int`. Where none does it is the narrowest: `(short)x` takes
+    /// the `int`. For a `T?` an operator giving a `long` counts as giving a
+    /// `long?`, as Roslyn has it, and one that does give that goes first.
+    fn most_specific_of_a_cast(&self, found: Vec<(SymbolId, Type)>, to: &Type) -> Option<SymbolId> {
+        let bare = |ty: &Type| self.nullable_underlying(ty).unwrap_or_else(|| ty.clone());
+        let lifts = self.nullable_underlying(to).is_some();
+        let reaches = |one: &Type, other: &Type| {
+            if lifts {
+                self.standard_after(&bare(one), &bare(other), false)
+            } else {
+                self.standard_after(one, other, false)
+            }
+        };
+        let inside: Vec<_> = found
+            .iter()
+            .filter(|(_, gives)| reaches(gives, to))
+            .collect();
+        let best: Vec<_> = if inside.is_empty() {
+            found
+                .iter()
+                .filter(|(_, gives)| found.iter().all(|(_, other)| reaches(gives, other)))
+                .collect()
+        } else {
+            inside
+                .iter()
+                .copied()
+                .filter(|(_, gives)| inside.iter().all(|(_, other)| reaches(other, gives)))
+                .collect()
+        };
+        best.iter()
+            .copied()
+            .find(|(_, gives)| lifts && self.nullable_underlying(gives).is_some())
+            .or(best.first().copied())
+            .or(found.first())
+            .map(|(operator, _)| *operator)
     }
 
     /// Which of the operators that apply is the one (§10.5.4): the one
@@ -909,10 +970,11 @@ impl Binder<'_> {
     /// stands out, the first one found stays.
     fn most_specific_target(&self, found: Vec<(SymbolId, Type)>, to: &Type) -> Option<SymbolId> {
         let inner = self.nullable_underlying(to);
-        if let Some((operator, _)) = found
-            .iter()
-            .find(|(_, gives)| gives == to || inner.as_ref() == Some(gives))
-        {
+        if let Some((operator, _)) = found.iter().find(|(_, gives)| gives == to).or_else(|| {
+            found
+                .iter()
+                .find(|(_, gives)| inner.as_ref() == Some(gives))
+        }) {
             return Some(*operator);
         }
         if found.len() > 1
@@ -920,6 +982,8 @@ impl Binder<'_> {
                 let bare = |ty: &Type| self.nullable_underlying(ty).unwrap_or_else(|| ty.clone());
                 found.iter().all(|(_, other)| {
                     other == gives
+                        // An `int` is an `int?` too, and not the other way.
+                        || self.nullable_underlying(gives).as_ref() == Some(other)
                         || self.standard_after(&bare(other), &bare(gives), false)
                             && !self.standard_after(&bare(gives), &bare(other), false)
                 })

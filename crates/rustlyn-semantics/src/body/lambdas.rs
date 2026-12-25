@@ -1626,10 +1626,11 @@ impl BodyBinder<'_> {
         best.map(|(_, returns)| returns)
     }
 
-    /// What the method of a group written with type arguments returns,
-    /// given what the delegate passes it: the one method with as many type
-    /// parameters as were written and as many parameters as are passed,
-    /// constructed with what was written.
+    /// What the method of a group written with type arguments returns, given
+    /// what the delegate passes it. Of those with as many type parameters as
+    /// were written and as many parameters as are passed, constructed with
+    /// what was written, it is the one that takes what is passed; and of
+    /// several that do, the one whose parameters the others take.
     fn explicit_group_member_return(
         &self,
         group: &[SymbolId],
@@ -1638,31 +1639,52 @@ impl BodyBinder<'_> {
         explicit: &[Type],
     ) -> Option<Type> {
         let symbols = self.binder.compilation().symbols();
-        let mut fitting = group.iter().filter_map(|method| {
-            let detail = symbols.get(*method).as_method()?;
+        let mut fitting: Vec<(Vec<Type>, Type)> = Vec::new();
+        for method in group {
+            let Some(detail) = symbols.get(*method).as_method() else {
+                continue;
+            };
             let skip = usize::from(receiver.is_some() && detail.is_extension);
-            (detail.type_parameters.len() == explicit.len()
-                && detail.parameters.len().saturating_sub(skip) == taken.len())
-            .then_some((*method, detail))
-        });
-        let (method, detail) = fitting.next()?;
-        if fitting.next().is_some() {
-            return None;
+            if detail.type_parameters.len() != explicit.len()
+                || detail.parameters.len().saturating_sub(skip) != taken.len()
+            {
+                continue;
+            }
+            let written: HashMap<SymbolId, Type> = detail
+                .type_parameters
+                .iter()
+                .copied()
+                .zip(explicit.iter().cloned())
+                .collect();
+            let through = self.group_substitution(*method, receiver);
+            let constructed = |symbol: SymbolId| {
+                self.binder
+                    .type_of(symbol, &mut Diagnostics::new())
+                    .value()
+                    .substitute(&through)
+                    .substitute(&written)
+            };
+            let parameters = detail
+                .parameters
+                .iter()
+                .skip(skip)
+                .map(|parameter| constructed(*parameter))
+                .collect();
+            fitting.push((parameters, constructed(*method)));
         }
-        let substitution: HashMap<SymbolId, Type> = detail
-            .type_parameters
+        let takes = |parameters: &[Type], given: &[Type]| {
+            given
+                .iter()
+                .zip(parameters)
+                .all(|(given, parameter)| self.binder.converts_implicitly(given, parameter))
+        };
+        if fitting.len() > 1 {
+            fitting.retain(|(parameters, _)| takes(parameters, taken));
+        }
+        let best = fitting
             .iter()
-            .copied()
-            .zip(explicit.iter().cloned())
-            .collect();
-        let mut sink = Diagnostics::new();
-        Some(
-            self.binder
-                .type_of(method, &mut sink)
-                .value()
-                .substitute(&self.group_substitution(method, receiver))
-                .substitute(&substitution),
-        )
+            .position(|(own, _)| fitting.iter().all(|(others, _)| takes(others, own)))?;
+        Some(fitting.swap_remove(best).1)
     }
 
     /// Whether a method group could become the delegate a parameter asks for.
