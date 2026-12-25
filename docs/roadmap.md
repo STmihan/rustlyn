@@ -20,8 +20,12 @@ to C# 11 on net8.0 (what csc itself passes there), Rustlyn passes 78.6%; see the
 README for the breakdown.
 
 **Open-source libraries.** Of the libraries in [`tools/oss`](../tools/oss/README.md),
-six build into assemblies and five of those are exercised by working programs; Humanizer and FluentValidation wait either for source
-generators or for their generated code as input.
+six build into assemblies and five of those are exercised by working programs; Humanizer
+and FluentValidation wait either for source generators or for their generated code as
+input. In addition, [`.github/workflows/corpus.yml`](../.github/workflows/corpus.yml)
+runs the pinned external corpus
+[`STmihan/csharp-compiler-corpus`](https://github.com/STmihan/csharp-compiler-corpus)
+(22 open-source libraries plus `Constructions`) against `csc` in CI.
 
 **Decompiler.** It reads everything Rustlyn and Roslyn write and folds lambdas, local
 functions, iterators and `async` back; on `System.Linq.Enumerable` it matches ILSpy
@@ -41,9 +45,11 @@ symbolic references first and assigning tokens in a second, ordered pass. Refere
 assembly symbols are loaded whole (0.16 s every run, two thirds of `hello`) rather than
 on demand.
 
-**Editor layer.** Recompiling after a save is a declaration pass over the whole project
-(3 s on Roslyn), although only one tree changed: per-file declarations followed by a
-merge would make it proportional to the edit. Tuple element names in positional
+**Editor layer.** Body-only edits already update the compilation incrementally without
+redeclaring untouched files (`Compilation::with_trees_replaced`, including on lazy and
+snapshot-reloaded compilations), while edits that change declarations still run a
+declaration pass over the project (per-file declarations followed by a merge would make
+declaration edits proportional to the edit too). Tuple element names in positional
 patterns (`(checked: true, _)`) and `nameof` inside attributes are not bound.
 
 **Analyzers.** `rustlyn-analyzer` ([analyzer.md](analyzer.md)): the value graph and
@@ -206,3 +212,5 @@ tree and byte offsets.
 | 149 | Assembly surface immediately, method IL on demand | done |
 | 150 | C ABI and a header checked by a C program | done |
 | 151 | A captured variable is fresh each time the scope that declares it is entered: a closure class per block, loop iteration, `catch`, `using`, `switch` and lambda call, nested to any depth, in iterators and `async` methods and closures too | done |
+| 152 | Large-project & Windows performance: single parallel `UnityScan`, `generated-files.bin` cache, `batch_stamps` warm validation, streaming parse & snapshots (1 MiB buffer), bounded sharded LRU (512 trees), incremental `with_trees_replaced` on lazy/reloaded snapshots, persisted `obsolete`/`priority`/`source_derivation` tables, streaming references with assembly-graph pruning & 3-wave affinity, and decompiled assembly navigation | done |
+| 153 | Cross-platform C# Language Server (`rustlyn-lsp`, LSP 3.17/3.18, 4-lane scheduler, push/pull diagnostics, virtual `rustlyn-decompiled://` & `rustlyn-generated://` docs) and out-of-process .NET 8 Roslyn source generator sidecar (`tools/genhost`) | done |

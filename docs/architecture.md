@@ -4,13 +4,18 @@ Rustlyn is an analyzer built on a compiler: what it says about a project is read
 same symbols and bound trees the code is compiled from. It follows Roslyn's layering:
 text, syntax, symbols and binding, then backends that consume the bound tree. The
 editor-facing layer reuses the same pieces, arranged so that each can answer before the
-next one starts (see [editor.md](editor.md)), and the whole-project analyses sit on top
-of it (see [analyzer.md](analyzer.md)).
+next one starts (see [editor.md](editor.md)), `rustlyn-lsp` serves it over LSP 3.17/3.18
+with an optional out-of-process Roslyn generator sidecar (`tools/genhost`, see
+[lsp.md](lsp.md)), and the whole-project analyses sit on top of it (see
+[analyzer.md](analyzer.md)).
 
 ```
 source text ─► tokens ─► green/red tree ─► declarations (symbols) ─► bound tree ─┬─► IL + metadata (.dll)
                                                                                 └─► interpreter
 .dll ─► metadata tables ─► symbols (references) / IL disassembly / decompiled C#
+rustlyn-ide ─┬─► rustlyn-lsp (+ tools/genhost .NET sidecar)
+             ├─► rustlyn-ffi (C ABI)
+             └─► rustlyn-analyzer (blast / reach / value / fail)
 ```
 
 ## Crates
@@ -26,6 +31,7 @@ source text ─► tokens ─► green/red tree ─► declarations (symbols) �
 | `rustlyn-metadata` | reading metadata and IL back: the same ECMA-335 from the other end |
 | `rustlyn-decompile` | decompiler: from metadata and IL back to readable C# |
 | `rustlyn-ide` | the same layers arranged for an editor: open, colour, outline, index, compile, decompile, with a cache at each layer |
+| `rustlyn-lsp` | LSP 3.17/3.18 language server over `rustlyn-ide` (stdio, 4-lane scheduler, virtual docs, `tools/genhost` supervision) |
 | `rustlyn-ffi` | a C ABI over `rustlyn-ide`, for editors not written in Rust |
 | `rustlyn-analyzer` | whole-project analyses over `rustlyn-ide`: blast radius, value graph, failability, Unity assets, NuGet |
 
