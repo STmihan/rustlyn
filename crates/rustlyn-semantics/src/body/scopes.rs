@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use rustlyn_diagnostics::ErrorCode;
+use rustlyn_syntax::SyntaxKind;
 use rustlyn_text::TextSpan;
 
 use super::{BodyBinder, DetachedScopes};
@@ -207,10 +208,29 @@ impl BodyBinder<'_> {
     }
 
     /// Notes that the lambdas being bound read a parameter of the member they
-    /// sit in, which is captured like any local.
-    pub(super) fn note_parameter_capture(&mut self, parameter: SymbolId) {
-        let owner = self.binder.compilation().symbols().get(parameter).container;
+    /// sit in, which is captured like any local. A `static` one may not,
+    /// which is an error at `span`.
+    pub(super) fn note_parameter_capture(&mut self, parameter: SymbolId, span: TextSpan) {
+        let symbols = self.binder.compilation().symbols();
+        let owner = symbols.get(parameter).container;
         let floor = self.capture_floor.min(self.lambdas.len());
+        if !self.in_nameof
+            && let Some(at) = self.lambdas[floor..]
+                .iter()
+                .position(|frame| frame.is_static)
+            && !self.lambdas[floor + at..]
+                .iter()
+                .any(|frame| frame.declares.is_some() && frame.declares == owner)
+            && !self.may_name_a_type(span)
+        {
+            let code = if self.lambdas[floor + at].declares.is_some() {
+                ErrorCode::ErrStaticLocalFunctionCannotCaptureVariable
+            } else {
+                ErrorCode::ErrStaticAnonymousFunctionCannotCaptureVariable
+            };
+            let name = symbols.get(parameter).name.clone();
+            self.report(code, span, &[&name]);
+        }
         // From the innermost frame outwards: the closures inside the one
         // that declares the parameter capture it; that one and everything
         // around it merely hold it.
@@ -224,13 +244,72 @@ impl BodyBinder<'_> {
         }
     }
 
+    /// Whether the name at `span` is the `Color` of a `Color.Red` that may
+    /// read the type of that name, and no value of it.
+    fn may_name_a_type(&self, span: TextSpan) -> bool {
+        self.syntax_at(span).is_some_and(|name| {
+            name.parent().is_some_and(|access| {
+                // A pattern spells it as a name.
+                matches!(
+                    access.kind(),
+                    SyntaxKind::SimpleMemberAccessExpression | SyntaxKind::QualifiedName
+                ) && access.children().next().is_some_and(|left| left == name)
+            }) && self.means_a_value_and_a_type(&name)
+        })
+    }
+
+    /// Whether this is in a local function written `static`.
+    pub(super) fn in_static_local_function(&self) -> bool {
+        let floor = self.capture_floor.min(self.lambdas.len());
+        self.lambdas[floor..]
+            .iter()
+            .any(|frame| frame.is_static && frame.declares.is_some())
+    }
+
     /// Notes that the lambdas being bound read `this`.
     ///
     /// A static member has no `this` for one to read: saying otherwise makes
     /// the lambda's method an instance method of a type nothing hands it an
     /// instance of, and the delegate is built over the first argument
     /// instead.
-    pub(super) fn note_this_capture(&mut self) {
+    ///
+    /// A `static` one may not, which is an error where `this` is read, at
+    /// `span`.
+    pub(super) fn note_this_capture(&mut self, span: TextSpan) {
+        let is_static = self.member.is_some_and(|member| self.is_static(member));
+        let floor = self.capture_floor.min(self.lambdas.len());
+        if !self.in_nameof
+            && let Some(frame) = self.lambdas[floor..].iter().find(|frame| frame.is_static)
+        {
+            let code = if frame.declares.is_some() {
+                Some(ErrorCode::ErrStaticLocalFunctionCannotCaptureThis)
+            } else {
+                (!is_static).then_some(ErrorCode::ErrStaticAnonymousFunctionCannotCaptureThis)
+            };
+            // Of a call it is the name that reads `this`.
+            let at = self
+                .syntax_at(span)
+                .filter(|node| node.kind() == SyntaxKind::InvocationExpression)
+                .and_then(|call| call.children().next())
+                .map_or(span, |callee| callee.span());
+            // A group is asked twice: as it is named, and as it is converted.
+            if let Some(code) = code
+                && !self.may_name_a_type(at)
+                && !self
+                    .body
+                    .diagnostics
+                    .iter()
+                    .any(|(_, found)| found.code() == code && found.span() == at)
+            {
+                self.report(code, at, &[]);
+            }
+        }
+        self.capture_this();
+    }
+
+    /// Marks the lambdas being bound as ones that read `this`, where there is
+    /// one to read.
+    pub(super) fn capture_this(&mut self) {
         if self.member.is_some_and(|member| self.is_static(member)) {
             return;
         }

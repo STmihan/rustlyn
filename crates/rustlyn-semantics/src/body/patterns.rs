@@ -4,6 +4,7 @@ use rustlyn_diagnostics::ErrorCode;
 use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
+use super::own_type::{HeldValue, waits_for_a_type};
 use super::{BodyBinder, identifier_text, typeless};
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -1539,15 +1540,8 @@ impl BodyBinder<'_> {
         target: Option<&Type>,
     ) -> BoundExpression {
         let span = node.span();
-        let values: Vec<SyntaxNode> = node
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::SwitchExpressionArm)
-            .filter_map(|arm| {
-                arm.children()
-                    .filter(|part| part.kind().is_expression())
-                    .last()
-            })
-            .collect();
+        let values = arm_values(node);
+        self.held_branches.remove(&span);
         // `new()` or a lambda beside an arm with a type of its own is made
         // of that type (the switch's natural type is the arms' best common
         // type, which a typeless arm has no say in): `1 => new C(), int n =>
@@ -1662,6 +1656,11 @@ impl BodyBinder<'_> {
                     ty = arm.value.ty.clone();
                 }
             }
+            for arm in &arms {
+                if arm.value.ty != ty && self.identical(&arm.value.ty, &ty) {
+                    ty = self.with_dynamic(&ty, &arm.value.ty);
+                }
+            }
             // `{ IsReturnOnly: true } => Level.ReturnOnly, _ => null` is a
             // `Level?`: a `null` arm beside a value type makes the whole
             // thing the nullable of it, the way `?:` does (§12.18).
@@ -1690,12 +1689,19 @@ impl BodyBinder<'_> {
                             || !self.binder.converts_implicitly(&ty, &arm.value.ty)))
             });
             if !agreed && !ty.is_error() {
-                self.branch_types.insert(
+                let types = arms
+                    .iter()
+                    .filter(|arm| !typeless(&arm.value) || waits_for_a_type(&arm.value))
+                    .flat_map(|arm| self.branch_types_of(&arm.value))
+                    .collect();
+                self.wait_with(
                     span,
-                    arms.iter()
-                        .filter(|arm| !typeless(&arm.value))
-                        .map(|arm| arm.value.ty.clone())
-                        .collect(),
+                    types,
+                    HeldValue::Switch {
+                        governing,
+                        arms,
+                        scopes: waiting,
+                    },
                 );
                 return BoundExpression::new(
                     BoundExpressionKind::UnboundSwitch(span),
@@ -1708,19 +1714,32 @@ impl BodyBinder<'_> {
             // No arm has a type the `new()` can be made of: the whole thing
             // waits for a target after all.
             if matches!(ty, Type::Error | Type::Null) {
+                // Arms that wait as this does say what they may be.
+                if waiting
+                    .iter()
+                    .all(|(at, _)| waits_for_a_type(&arms[*at].value))
+                {
+                    let types = arms
+                        .iter()
+                        .flat_map(|arm| self.branch_types_of(&arm.value))
+                        .collect();
+                    self.wait_with(
+                        span,
+                        types,
+                        HeldValue::Switch {
+                            governing,
+                            arms,
+                            scopes: waiting,
+                        },
+                    );
+                }
                 return BoundExpression::new(
                     BoundExpressionKind::UnboundSwitch(span),
                     Type::Error,
                     span,
                 );
             }
-            for (at, scope) in waiting {
-                let value = std::mem::replace(&mut arms[at].value, BoundExpression::error(span));
-                self.scopes.push(scope);
-                self.siblings.push(false);
-                arms[at].value = self.convert(value, &ty);
-                self.pop_scope();
-            }
+            self.type_waiting_arms(&mut arms, waiting, &ty);
         }
         // An arm that is a method group has no type of its own and no syntax
         // that says so. Where the arms cannot decide between them, they are
@@ -1738,30 +1757,59 @@ impl BodyBinder<'_> {
                 span,
             );
         }
+        // Given a type, each arm has to reach it (the switch expression
+        // conversion): `Source1 x = b switch { false => s1, true => s2 }`
+        // is an error at the `s2`, not a cast that fails when it runs.
+        let checked = if target.is_some() { &values[..] } else { &[] };
+        self.switch_as(span, governing, arms, checked, &ty)
+    }
+
+    /// Converts the arms that had no type themselves to the one they are
+    /// given, each in the scope of its pattern.
+    pub(super) fn type_waiting_arms(
+        &mut self,
+        arms: &mut [BoundSwitchArm],
+        waiting: Vec<(usize, std::collections::HashMap<String, LocalId>)>,
+        ty: &Type,
+    ) {
+        for (at, scope) in waiting {
+            let span = arms[at].value.span;
+            let value = std::mem::replace(&mut arms[at].value, BoundExpression::error(span));
+            self.scopes.push(scope);
+            self.siblings.push(false);
+            arms[at].value = self.convert(value, ty);
+            self.pop_scope();
+        }
+    }
+
+    /// A `switch` expression as a `ty`, which each arm is converted to; the
+    /// arms written as one of `checked` are told where they do not.
+    pub(super) fn switch_as(
+        &mut self,
+        span: TextSpan,
+        governing: BoundExpression,
+        arms: Vec<BoundSwitchArm>,
+        checked: &[SyntaxNode],
+        ty: &Type,
+    ) -> BoundExpression {
         let mut converted = Vec::with_capacity(arms.len());
         for arm in arms {
-            // Given a type, each arm has to reach it (the switch expression
-            // conversion): `Source1 x = b switch { false => s1, true => s2 }`
-            // is an error at the `s2`, not a cast that fails when it runs.
-            if target.is_some()
-                && let Some(written) = values.iter().find(|value| value.span() == arm.value.span)
-            {
-                self.check_assignable(written, &arm.value, &ty);
+            if let Some(written) = checked.iter().find(|value| value.span() == arm.value.span) {
+                self.check_assignable(written, &arm.value, ty);
             }
-            let value = self.convert(arm.value, &ty);
+            let value = self.convert(arm.value, ty);
             converted.push(BoundSwitchArm {
                 pattern: arm.pattern,
                 when: arm.when,
                 value,
             });
         }
-
         BoundExpression::new(
             BoundExpressionKind::Switch {
                 governing: Box::new(governing),
                 arms: converted,
             },
-            ty,
+            ty.clone(),
             span,
         )
     }
@@ -1902,5 +1950,31 @@ fn is_lambda(node: &SyntaxNode) -> bool {
             .find(|child| child.kind().is_expression())
             .is_some_and(|inner| is_lambda(&inner)),
         _ => false,
+    }
+}
+
+/// The value of each arm of a `switch` expression, as it is written.
+pub(super) fn arm_values(switch: &SyntaxNode) -> Vec<SyntaxNode> {
+    switch
+        .children()
+        .filter(|child| child.kind() == SyntaxKind::SwitchExpressionArm)
+        .filter_map(|arm| {
+            arm.children()
+                .filter(|part| part.kind().is_expression())
+                .last()
+        })
+        .collect()
+}
+
+/// The value of an arm before it was converted to the type the arms agree
+/// on: what the arm is where the whole `switch` is given another one.
+pub(super) fn unconverted(arm: &BoundSwitchArm) -> &BoundExpression {
+    match &arm.value.kind {
+        BoundExpressionKind::Conversion {
+            operand,
+            written: false,
+            ..
+        } => operand,
+        _ => &arm.value,
     }
 }

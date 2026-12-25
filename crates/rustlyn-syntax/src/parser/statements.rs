@@ -357,7 +357,7 @@ impl Parser {
         }
 
         let mut children = vec![keyword, pattern];
-        if let Some(clause) = self.parse_when_clause() {
+        if let Some(clause) = self.parse_when_clause(super::Precedence::Expression) {
             children.push(clause);
         }
         children.push(self.expect(SyntaxKind::ColonToken));

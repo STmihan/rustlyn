@@ -1464,7 +1464,10 @@ impl BodyBinder<'_> {
                     } else {
                         (l, r)
                     };
-                    self.bind_binary_on(operator, l, r, span)
+                    match self.operands_with_types(operator, l, r, span) {
+                        Some((l, r)) => self.bind_binary_on(operator, l, r, span),
+                        None => BoundExpression::error(span),
+                    }
                 }
             };
             let compared = self.convert(compared, &boolean);

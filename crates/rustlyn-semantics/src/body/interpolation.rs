@@ -97,7 +97,19 @@ impl BodyBinder<'_> {
             | BoundExpressionKind::UnboundSwitch(_)
             | BoundExpressionKind::UnboundCreation(_) => {
                 let written = value.clone();
-                let converted = self.convert(value, &object);
+                // The handler of a string appends a `string` as one, and an
+                // `object` where the value is none; without a handler, all
+                // of them are the `object`s of a `string.Format`.
+                let string = self.special(SpecialType::String);
+                let taken = if super::own_type::waits_for_a_type(&value)
+                    && self.framework_type(DEFAULT_HANDLER).is_some()
+                    && self.reaches_by_branches(&value, &string)
+                {
+                    string
+                } else {
+                    object
+                };
+                let converted = self.convert(value, &taken);
                 self.typeless_holes.insert(converted.span, written);
                 converted
             }
@@ -197,6 +209,7 @@ impl BodyBinder<'_> {
             span,
         )];
         for hole in holes {
+            let hole = self.typeless_holes.get(&hole.span).cloned().unwrap_or(hole);
             let boxed = self.convert(hole, &object);
             arguments.push(boxed);
         }

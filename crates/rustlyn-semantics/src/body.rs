@@ -54,6 +54,7 @@ mod queries;
 mod scopes;
 mod statements;
 mod tuples;
+mod waiting_operands;
 
 /// Binds the statements and expressions of one body.
 pub struct BodyBinder<'a> {
@@ -100,6 +101,10 @@ pub struct BodyBinder<'a> {
     /// typeless because its branches disagreed, by span: overload
     /// resolution asks them which parameters the whole thing can reach.
     branch_types: HashMap<TextSpan, Vec<Type>>,
+    /// The bound branches of the same, for what each is given to to convert:
+    /// binding them anew for every type asked about would bind what is inside
+    /// them twice at each level.
+    held_branches: HashMap<TextSpan, own_type::Held>,
     /// The natural types of a collection expression's plain elements, by
     /// the expression's span, for overload resolution to ask whether a
     /// candidate's element type is one they reach.
@@ -228,6 +233,8 @@ struct LambdaFrame {
     captured: Vec<LocalId>,
     captured_parameters: Vec<SymbolId>,
     captures_this: bool,
+    /// Whether it is written `static`, and may capture nothing.
+    is_static: bool,
     /// The local functions called from inside, whose captures become the
     /// frame's once every body is bound.
     calls: Vec<SymbolId>,
@@ -610,12 +617,12 @@ impl<'a> BodyBinder<'a> {
     /// Reports each argument given to a `ref readonly` parameter as itself or
     /// with `in`, below C# 12: a compiler of that version takes the parameter
     /// for a plain `ref`, and only a `ref` goes to one. `arguments` are in the
-    /// order of `parameters`; one with no text inside `call` is a default.
+    /// order of `parameters`; one with no text is a default that a name after
+    /// it skipped over.
     fn check_ref_readonly_arguments(
         &mut self,
         parameters: &[SymbolId],
         arguments: &[BoundExpression],
-        call: TextSpan,
     ) {
         let version = self.language_version();
         let Some(code) = ref_readonly_parameters_missing_in(version) else {
@@ -626,9 +633,12 @@ impl<'a> BodyBinder<'a> {
             .iter()
             .zip(arguments)
             .filter(|(parameter, argument)| {
-                !argument.ty.is_error()
+                let wrong_already = argument.ty.is_error()
+                    && !typeless(argument)
+                    && !matches!(argument.kind, BoundExpressionKind::Default(_));
+                !wrong_already
+                    && !argument.span.is_empty()
                     && Passing::of(symbols, **parameter).ref_readonly
-                    && calls::written_at_call(argument.span, call)
             })
             .filter_map(|(_, argument)| match &argument.kind {
                 BoundExpressionKind::RefArgument { kind, operand } => {
@@ -674,6 +684,7 @@ impl<'a> BodyBinder<'a> {
             constant_locals: HashMap::new(),
             capture_floor: 0,
             branch_types: HashMap::new(),
+            held_branches: HashMap::new(),
             collection_types: HashMap::new(),
             collection_constants: HashMap::new(),
             collection_kinds: HashMap::new(),

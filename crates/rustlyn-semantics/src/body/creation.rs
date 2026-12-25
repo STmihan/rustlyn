@@ -8,7 +8,7 @@ use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
 use super::inference::InferenceArgument;
-use super::{BodyBinder, ElementKind, Resolved, identifier_text, member_parameters};
+use super::{BodyBinder, ElementKind, Resolved, identifier_text, member_parameters, typeless};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundExpression, BoundExpressionKind, BoundStatement, BoundStatementKind, BoundSymbol,
@@ -2172,11 +2172,30 @@ impl BodyBinder<'_> {
         let declared_element = matches!(ty, Type::Array { .. });
         let element_type = match &ty {
             Type::Array { element, .. } => (**element).clone(),
-            _ => self.best_common_type(&elements).unwrap_or_else(|| {
-                elements
-                    .first()
-                    .map_or(Type::Error, |first| first.ty.clone())
-            }),
+            _ => match self.best_common_type(&elements) {
+                Some(best) => {
+                    // `new[] { 1, null }`: each value has to be one of them.
+                    for (element, node) in elements.iter().zip(&written) {
+                        if matches!(element.ty, Type::Null) {
+                            self.check_assignable(node, element, &best);
+                        }
+                    }
+                    best
+                }
+                None => {
+                    // An element that is wrong in itself has been reported.
+                    if node.kind() == SyntaxKind::ImplicitArrayCreationExpression
+                        && elements
+                            .iter()
+                            .all(|element| typeless(element) || !element.ty.is_error())
+                    {
+                        self.report(ErrorCode::ErrImplicitlyTypedArrayNoBestType, span, &[]);
+                    }
+                    elements
+                        .first()
+                        .map_or(Type::Error, |first| first.ty.clone())
+                }
+            },
         };
         let ty = match ty {
             Type::Array { .. } => ty,
@@ -2213,6 +2232,8 @@ impl BodyBinder<'_> {
                             // that fits.
                             let int = self.special(SpecialType::Int32);
                             Self::dynamic_array_index(bound, &int)
+                        } else if super::own_type::waits_for_a_type(&bound) {
+                            self.as_array_index(bound)
                         } else {
                             bound
                         }

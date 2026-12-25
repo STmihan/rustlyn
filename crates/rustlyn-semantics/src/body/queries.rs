@@ -993,6 +993,7 @@ impl BodyBinder<'_> {
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
+            is_static: false,
             calls: Vec::new(),
             iterator: None,
             declares: None,

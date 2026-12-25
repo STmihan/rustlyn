@@ -501,6 +501,8 @@ impl BodyBinder<'_> {
                             && matches!(index.kind, BoundExpressionKind::Default(_))
                         {
                             self.convert(index, &int)
+                        } else if super::own_type::waits_for_a_type(&index) {
+                            self.as_array_index(index)
                         } else {
                             index
                         }
@@ -712,7 +714,7 @@ impl BodyBinder<'_> {
                 if skip == 1 {
                     receiver = self.extension_receiver(receiver, indexer, &inferred);
                 }
-                self.check_ref_readonly_arguments(&parameters, &indices, span);
+                self.check_ref_readonly_arguments(&parameters, &indices);
                 let indices = self.pack_params_indices(indexer, indices, &other, skip, span);
                 let indices: Vec<BoundExpression> = if parameters.len() >= indices.len() {
                     let given: Vec<Option<TextSpan>> =

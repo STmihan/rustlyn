@@ -66,6 +66,23 @@ impl Emitter<'_> {
             && self.compilation.declaration_nodes(property).is_empty()
     }
 
+    /// The parameter a record's positional property is declared by.
+    pub(crate) fn positional_parameter(&self, property: SymbolId) -> Option<SymbolId> {
+        if !self.is_positional_property(property) {
+            return None;
+        }
+        let symbols = self.compilation.symbols();
+        let symbol = symbols.get(property);
+        let record = symbols.get(symbol.container?).as_named_type()?;
+        symbols
+            .get(record.primary_constructor?)
+            .as_method()?
+            .parameters
+            .iter()
+            .copied()
+            .find(|parameter| symbols.get(*parameter).name == symbol.name)
+    }
+
     /// What `virtual`, `override`, `abstract` a member the language gave a
     /// record has, which Roslyn decides from the record and its base.
     pub(crate) fn record_member_modifiers(&self, member: SymbolId) -> Modifiers {

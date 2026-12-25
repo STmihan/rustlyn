@@ -455,7 +455,26 @@ impl BodyBinder<'_> {
             &Default::default(),
             None,
         );
-        self.report(ErrorCode::ErrObjectRequired, span, &[&display]);
+        let code = if self.in_initializer {
+            ErrorCode::ErrFieldInitRefNonstatic
+        } else {
+            ErrorCode::ErrObjectRequired
+        };
+        self.report(code, span, &[&display]);
+    }
+
+    /// Reports the instance member `member` that a name alone at `node` means
+    /// where there is no `this` to read it from.
+    pub(super) fn check_has_this(&mut self, member: SymbolId, node: &SyntaxNode) {
+        if self.needs_this(member)
+            && !self.in_nameof
+            // That a `static` local function may not is said where it reads
+            // `this`.
+            && !self.in_static_local_function()
+            && (self.static_context() || self.precedes_this(node))
+        {
+            self.report_object_required(member, node.span());
+        }
     }
 
     /// CS0120 and CS0176 for `left.Name`: an instance member reached through
@@ -524,7 +543,7 @@ impl BodyBinder<'_> {
 
     /// Whether a simple name means a value and a type at once, as `Color` in
     /// `Color.Red` does inside a type with a `Color Color` property.
-    fn means_a_value_and_a_type(&self, left: &SyntaxNode) -> bool {
+    pub(super) fn means_a_value_and_a_type(&self, left: &SyntaxNode) -> bool {
         left.kind() == SyntaxKind::IdentifierName
             && identifier_text(left).is_some_and(|name| {
                 let value = self.lookup_local(&name).is_some()
@@ -658,20 +677,7 @@ impl BodyBinder<'_> {
             // Nor is the innermost type always the one that says: a class
             // nested in `Derived` reaches `Base<string, int>.Shared` through
             // `Derived`, not through anything it derives from itself.
-            let mut enclosing = self.context.enclosing_type();
-            let mut ty = None;
-            while let Some(current) = enclosing {
-                let from = self.binder.self_type(current);
-                if let Some(found) = self.binder.constructed_from(&from, container) {
-                    ty = Some(found);
-                    break;
-                }
-                enclosing = symbols
-                    .get(current)
-                    .container
-                    .filter(|outer| symbols.get(*outer).kind == SymbolKind::NamedType);
-            }
-            let ty = ty.unwrap_or_else(|| self.binder.self_type(container));
+            let ty = self.construction_seen_here(container);
             return Some(Box::new(BoundExpression::new(
                 BoundExpressionKind::TypeExpression(container),
                 ty,
@@ -679,13 +685,41 @@ impl BodyBinder<'_> {
             )));
         }
         // An instance member reached without a receiver reads `this`, which a
-        // lambda has to capture like anything else.
-        self.note_this_capture();
+        // lambda has to capture like anything else. A local function reads it
+        // only where its body does, which is an error of its own there.
+        let symbols = self.binder.compilation().symbols();
+        let is_local = symbols
+            .get(member)
+            .container
+            .is_some_and(|around| symbols.get(around).kind != SymbolKind::NamedType);
+        if is_local {
+            self.capture_this();
+        } else {
+            self.note_this_capture(span);
+        }
         Some(Box::new(BoundExpression::new(
             BoundExpressionKind::This,
             self.this_type(),
             span,
         )))
+    }
+
+    /// The construction of the generic type `container` that a name written
+    /// here means: what the nearest type around that is or derives from it
+    /// makes of it.
+    pub(super) fn construction_seen_here(&self, container: SymbolId) -> Type {
+        let symbols = self.binder.compilation().symbols();
+        std::iter::successors(self.context.enclosing_type(), |current| {
+            symbols
+                .get(*current)
+                .container
+                .filter(|outer| symbols.get(*outer).kind == SymbolKind::NamedType)
+        })
+        .find_map(|current| {
+            let from = self.binder.self_type(current);
+            self.binder.constructed_from(&from, container)
+        })
+        .unwrap_or_else(|| self.binder.self_type(container))
     }
 
     /// Reports a property or an event that an interface or a type parameter
@@ -1053,8 +1087,17 @@ impl BodyBinder<'_> {
         candidates: &[SymbolId],
         span: TextSpan,
     ) -> Option<Box<BoundExpression>> {
+        let first = *candidates.first()?;
         if !self.is_mixed_group(candidates) {
-            return self.implicit_receiver(*candidates.first()?, span);
+            return self.implicit_receiver(first, span);
+        }
+        // The methods of a type around this one have no `this` here, and are
+        // seen through that type. Only a static one may be meant.
+        if let Some(container) = self.binder.compilation().symbols().get(first).container
+            && !self.is_an_instance_here(container)
+        {
+            let method = candidates.iter().find(|method| self.is_static(**method));
+            return self.implicit_receiver(*method?, span);
         }
         Some(Box::new(BoundExpression::new(
             BoundExpressionKind::This,
@@ -1063,9 +1106,17 @@ impl BodyBinder<'_> {
         )))
     }
 
+    /// Whether the innermost type here is `container` or derives from it, so
+    /// that `this` has the members `container` declares.
+    pub(super) fn is_an_instance_here(&self, container: SymbolId) -> bool {
+        self.this_type()
+            .symbol()
+            .is_none_or(|this| self.binder.derives_from_definition(this, container, 0))
+    }
+
     /// Whether code runs before there is a `this` to read: the initializer of
     /// a field or a property, and what a constructor hands to another.
-    fn precedes_this(&self, node: &SyntaxNode) -> bool {
+    pub(super) fn precedes_this(&self, node: &SyntaxNode) -> bool {
         self.in_initializer
             || node.ancestors().any(|ancestor| {
                 matches!(
@@ -1185,7 +1236,7 @@ impl BodyBinder<'_> {
                     span,
                 );
             }
-            self.note_parameter_capture(parameter);
+            self.note_parameter_capture(parameter, span);
             self.body
                 .references
                 .insert(span, BoundSymbol::Declared(parameter));
@@ -1246,13 +1297,12 @@ impl BodyBinder<'_> {
             // picks; only a field or property is blamed here.
             if self.kind_of(found) != SymbolKind::Method
                 && self.needs_this(found)
-                && self.static_context()
                 && self
                     .binder
                     .resolve_namespace_or_type(node, &self.context)
                     .is_none()
             {
-                self.report_object_required(found, span);
+                self.check_has_this(found, node);
             }
             self.check_accessible(found, &name, span);
             if self.kind_of(found) == SymbolKind::Method {

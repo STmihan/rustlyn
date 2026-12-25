@@ -1241,22 +1241,10 @@ impl BodyBinder<'_> {
         let (Some(left), Some(right)) = (left, right) else {
             return BoundExpression::error(span);
         };
-        // `1 + (flag ? 1 : "a")`: an operator gives its operands no type.
-        if operator != BinaryOperator::Coalesce
-            && (super::own_type::waits_for_a_type(&left)
-                || super::own_type::waits_for_a_type(&right))
-            && let Some((shown_left, shown_right)) =
-                self.described(&left).zip(self.described(&right))
-        {
-            self.report(
-                ErrorCode::ErrBadBinaryOps,
-                span,
-                &[operator_token_text(operator), &shown_left, &shown_right],
-            );
-            self.with_a_type(left);
-            self.with_a_type(right);
-            return BoundExpression::error(span);
-        }
+        let (left, right) = match self.operands_with_types(operator, left, right, span) {
+            Some(operands) => operands,
+            None => return BoundExpression::error(span),
+        };
         // `t == default` compares a tuple with the default of its type,
         // which the tuple comparison then takes apart like any other.
         let (left, right) = if operator == BinaryOperator::Coalesce {
@@ -1272,6 +1260,66 @@ impl BodyBinder<'_> {
             return compared;
         }
         self.bind_binary_on(operator, left, right, span)
+    }
+
+    /// The operands of `operator`, given types where they wait for one:
+    /// `1 + (flag ? count : id)`. `None` where no operator takes them, which
+    /// is reported.
+    pub(super) fn operands_with_types(
+        &mut self,
+        operator: BinaryOperator,
+        left: BoundExpression,
+        right: BoundExpression,
+        span: TextSpan,
+    ) -> Option<(BoundExpression, BoundExpression)> {
+        let waits = super::own_type::waits_for_a_type;
+        if !waits(&left) && !waits(&right) {
+            return Some((left, right));
+        }
+        match operator {
+            // `&&` and `||` read their operands with the types they have.
+            BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr => {
+                self.with_a_type(left);
+                self.with_a_type(right);
+                return None;
+            }
+            // `a ?? (flag ? b : c)` is an `A` where that is one, and else
+            // whatever `a` is (§12.15).
+            BinaryOperator::Coalesce => {
+                if left.ty.is_error() || !waits(&right) {
+                    return Some((left, right));
+                }
+                let targets = self
+                    .binder
+                    .nullable_underlying(&left.ty)
+                    .into_iter()
+                    .chain([left.ty.clone()]);
+                for target in targets.collect::<Vec<_>>() {
+                    if self.reaches_by_branches(&right, &target) {
+                        let right = self.convert(right, &target);
+                        return Some((left, right));
+                    }
+                }
+            }
+            _ => {
+                let given = (left.clone(), right.clone());
+                if let Some(typed) = self.typed_operands(operator, given.0, given.1, span) {
+                    return Some(typed);
+                }
+            }
+        }
+        if let Some((shown_left, shown_right)) = self.described(&left).zip(self.described(&right)) {
+            self.report(
+                ErrorCode::ErrBadBinaryOps,
+                span,
+                &[operator_token_text(operator), &shown_left, &shown_right],
+            );
+        }
+        if operator != BinaryOperator::Coalesce {
+            self.with_a_type(left);
+            self.with_a_type(right);
+        }
+        None
     }
 
     /// Whether `enumeration` is an enum (or a `T?` of one) and `other` a

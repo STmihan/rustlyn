@@ -577,7 +577,7 @@ impl BodyBinder<'_> {
                         self.binder.derives_from_definition(this, container, 0)
                     }) =>
                 {
-                    self.note_this_capture();
+                    self.note_this_capture(span);
                     BoundExpression::new(BoundExpressionKind::This, self.this_type(), span)
                 }
                 None => BoundExpression::new(
@@ -1007,10 +1007,8 @@ impl BodyBinder<'_> {
                         callee.kind(),
                         SyntaxKind::IdentifierName | SyntaxKind::GenericName
                     )
-                    && self.needs_this(method)
-                    && self.static_context()
                 {
-                    self.report_object_required(method, name_node.span());
+                    self.check_has_this(method, &callee);
                 }
                 // `T.Add(1)` names the type parameter the static abstract
                 // method is reached on.
@@ -1648,7 +1646,7 @@ impl BodyBinder<'_> {
         // reach the parameter is the wrong argument (CS1503).
         let hidden = usize::from(detail.is_extension && matches!(receiver, Type::Void));
         let mut arguments = arguments;
-        self.check_ref_readonly_arguments(&detail.parameters, &arguments, span);
+        self.check_ref_readonly_arguments(&detail.parameters, &arguments);
         // What a `params` array is made of is an element of it, and no array.
         let whole = match self.params_element(method, &parameters) {
             Some(_) if !self.passes_the_array(&arguments, &parameters) => parameters.len() - 1,
@@ -2300,12 +2298,14 @@ impl BodyBinder<'_> {
                                 .map(|argument| argument.span)
                         })
                         .collect();
-                    let Some(filled) =
+                    let Some(mut filled) =
                         self.default_argument(parameters[index], &wanted, span, &given)
                     else {
                         placed = false;
                         break;
                     };
+                    // Nothing was written for it.
+                    filled.span = TextSpan::new(span.start(), 0);
                     slots[index] = Some(filled);
                 }
                 if !placed || (exact && last != arguments.len()) {
@@ -3231,6 +3231,9 @@ impl BodyBinder<'_> {
                 if kind == RefKind::None {
                     return bound;
                 }
+                if matches!(kind, RefKind::Ref | RefKind::Out) {
+                    self.check_may_be_written(&bound);
+                }
                 // `ref x` passes `x` itself. The type stays `x`'s, because
                 // that is what overload resolution compares against the
                 // parameter; what changes is how the value gets there.
@@ -3628,9 +3631,13 @@ fn safe_to_reorder(argument: &BoundExpression, locals: &[LocalSymbol]) -> bool {
 }
 
 /// Whether an argument's span is text the call wrote, rather than a default
-/// filled in for it, which carries the call's own span or its declaration's.
-pub(super) fn written_at_call(argument: TextSpan, call: TextSpan) -> bool {
-    argument != call && call.start() <= argument.start() && argument.end() <= call.end()
+/// filled in for it, which has no text, or carries the call's own span or its
+/// declaration's.
+fn written_at_call(argument: TextSpan, call: TextSpan) -> bool {
+    !argument.is_empty()
+        && argument != call
+        && call.start() <= argument.start()
+        && argument.end() <= call.end()
 }
 
 /// Whether an `await` sits anywhere in an expression; a lambda is a body of

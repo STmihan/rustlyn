@@ -8,6 +8,7 @@ use rustlyn_text::TextSpan;
 
 use super::ElementKind;
 use super::inference::InferenceArgument;
+use super::own_type::waits_for_a_type;
 use super::{
     AddressOfGroup, Betterness, BodyBinder, Bound, BranchFunction, Evidence, Interpolated, Passing,
     Resolved, Seen, Shape, TupleLiteralElement, arity_fits, generality,
@@ -274,13 +275,14 @@ impl BodyBinder<'_> {
         }
         Some(
             arms.iter()
-                .map(|arm| TupleLiteralElement {
-                    ty: arm.value.ty.clone(),
-                    constant: self.binder.folded(&arm.value),
-                    nested: self.tuple_literal_elements(&arm.value),
-                    interpolated: arm.value.is_interpolated_string().then(|| Interpolated {
-                        lone: matches!(arm.value.kind, BoundExpressionKind::InterpolatedString(_)),
-                        constant: self.binder.folded(&arm.value).is_some(),
+                .map(super::patterns::unconverted)
+                .map(|value| TupleLiteralElement {
+                    ty: value.ty.clone(),
+                    constant: self.binder.folded(value),
+                    nested: self.tuple_literal_elements(value),
+                    interpolated: value.is_interpolated_string().then(|| Interpolated {
+                        lone: matches!(value.kind, BoundExpressionKind::InterpolatedString(_)),
+                        constant: self.binder.folded(value).is_some(),
                     }),
                 })
                 .collect(),
@@ -958,7 +960,7 @@ impl BodyBinder<'_> {
         let evidence = self.evidence(arguments);
         let flag = |flags: &[bool], index: usize| flags.get(index).copied().unwrap_or(false);
         let plain_arguments = arguments.iter().enumerate().all(|(index, argument)| {
-            closed(&argument.ty)
+            (closed(&argument.ty) || waits_for_a_type(argument))
                 && !argument.is_interpolated_string()
                 && evidence
                     .refs
@@ -1114,6 +1116,12 @@ impl BodyBinder<'_> {
                                     doubtful.set(true);
                                 }
                                 return true;
+                            }
+                            // Branches that convert each on its own say no
+                            // more than that they do.
+                            if waits_for_a_type(argument) {
+                                return evidence.branches[index].is_some()
+                                    && self.branches_reach(&evidence.branches, index, parameter);
                             }
                             self.binder.converts_implicitly(&argument.ty, parameter)
                                 || self.constant_fits(argument, parameter)
@@ -3079,6 +3087,45 @@ impl BodyBinder<'_> {
                 && self.as_value_tuples(first) == self.as_value_tuples(second))
     }
 
+    /// Two types that are one but for `dynamic`, with a `dynamic` wherever
+    /// either has one: what branches of the two give (§12.6.3.16).
+    pub(super) fn with_dynamic(&self, first: &Type, second: &Type) -> Type {
+        let all = |ours: &[Type], theirs: &[Type]| {
+            ours.iter()
+                .zip(theirs)
+                .map(|(one, other)| self.with_dynamic(one, other))
+                .collect()
+        };
+        match (first, second) {
+            (Type::Dynamic, _) | (_, Type::Dynamic) => Type::Dynamic,
+            (
+                Type::Named {
+                    symbol,
+                    type_arguments,
+                },
+                Type::Named {
+                    type_arguments: others,
+                    ..
+                },
+            ) if type_arguments.len() == others.len() => Type::Named {
+                symbol: *symbol,
+                type_arguments: all(type_arguments, others),
+            },
+            (Type::Array { element, rank }, Type::Array { element: other, .. }) => Type::Array {
+                element: Box::new(self.with_dynamic(element, other)),
+                rank: *rank,
+            },
+            (Type::Tuple(elements), Type::Tuple(others)) if elements.len() == others.len() => {
+                let mut merged = elements.clone();
+                for (element, other) in merged.iter_mut().zip(others) {
+                    element.ty = self.with_dynamic(&element.ty, &other.ty);
+                }
+                Type::Tuple(merged)
+            }
+            _ => first.clone(),
+        }
+    }
+
     /// A type with every tuple in it spelled as the `ValueTuple` it is.
     fn as_value_tuples(&self, ty: &Type) -> Type {
         match ty {
@@ -3960,7 +4007,7 @@ fn branches_are_collections(node: &SyntaxNode) -> bool {
 }
 
 /// Whether a type names any type parameter at all, whoever declares it.
-fn mentions_a_type_parameter(ty: &Type) -> bool {
+pub(super) fn mentions_a_type_parameter(ty: &Type) -> bool {
     match ty {
         Type::TypeParameter(_) => true,
         Type::Named { type_arguments, .. } => type_arguments.iter().any(mentions_a_type_parameter),

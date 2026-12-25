@@ -4,6 +4,8 @@
 use rustlyn_diagnostics::ErrorCode;
 use rustlyn_syntax::SyntaxKind;
 
+use super::own_type::waits_for_a_type;
+use super::patterns::unconverted;
 use super::{BodyBinder, Resolved};
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -482,12 +484,12 @@ impl BodyBinder<'_> {
             && !target.is_error()
             && value.ty != *target
             && !self.binder.converts_implicitly(&value.ty, target)
-            && arms.iter().all(|arm| {
-                arm.value.ty.is_error()
-                    || matches!(arm.value.ty, Type::Null)
-                    || self.binder.converts_implicitly(&arm.value.ty, target)
-                    || self.constant_fits(&arm.value, target)
-                    || (arm.value.is_interpolated_string() && self.is_handler_type(target))
+            && arms.iter().map(unconverted).all(|value| {
+                value.ty.is_error()
+                    || matches!(value.ty, Type::Null)
+                    || self.binder.converts_implicitly(&value.ty, target)
+                    || self.constant_fits(value, target)
+                    || (value.is_interpolated_string() && self.is_handler_type(target))
             })
             && let Some(node) = self.syntax_at(value.span)
             && node.kind() == SyntaxKind::SwitchExpression
@@ -500,6 +502,12 @@ impl BodyBinder<'_> {
         // whole thing is being converted to.
         // A `switch` expression whose arms have no type of their own takes
         // the one it is given, arm by arm.
+        if waits_for_a_type(&value)
+            && let Some(made) = self.held_as(value.span, target)
+        {
+            self.body.types.insert(value.span, made.ty.clone());
+            return made;
+        }
         if let BoundExpressionKind::UnboundSwitch(at) = value.kind {
             let node = self.syntax_at(at);
             return match node {
