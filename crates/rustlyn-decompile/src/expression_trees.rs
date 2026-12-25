@@ -70,7 +70,7 @@ pub fn fold(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
 /// is none at all. What stands in names the variables each reads, by address
 /// so that none is taken for the value it holds.
 #[must_use]
-pub fn set_aside(stmts: &mut [Stmt]) -> Vec<Body> {
+pub fn set_aside(stmts: &mut [Stmt]) -> Vec<(u32, Body)> {
     let mut aside = Vec::new();
     for stmt in stmts {
         stmt.map_exprs_top_down(&mut |e| {
@@ -78,7 +78,6 @@ pub fn set_aside(stmts: &mut [Stmt]) -> Vec<Body> {
                 id, params, body, ..
             } = e
                 && *id >= FIRST_ID
-                && !matches!(body.as_ref(), Body::Expr(held) if matches!(held.as_ref(), Expr::Raw(_)))
             {
                 let mut own: Vec<u16> = params.clone();
                 let mut read: Vec<Expr> = Vec::new();
@@ -97,8 +96,8 @@ pub fn set_aside(stmts: &mut [Stmt]) -> Vec<Body> {
                         .map(|e| Expr::unary(UnOp::AddressOf, e))
                         .collect(),
                 )));
-                *id = SET_ASIDE + aside.len() as u32;
-                aside.push(std::mem::replace(body.as_mut(), stand_in));
+                let known = std::mem::replace(id, SET_ASIDE + aside.len() as u32);
+                aside.push((known, std::mem::replace(body.as_mut(), stand_in)));
             }
         });
     }
@@ -106,7 +105,7 @@ pub fn set_aside(stmts: &mut [Stmt]) -> Vec<Body> {
 }
 
 /// Puts back what [`set_aside`] took.
-pub fn put_back(stmts: &mut [Stmt], aside: &[Body]) {
+pub fn put_back(stmts: &mut [Stmt], aside: &[(u32, Body)]) {
     if aside.is_empty() {
         return;
     }
@@ -114,10 +113,10 @@ pub fn put_back(stmts: &mut [Stmt], aside: &[Body]) {
         stmt.map_exprs(&mut |e| {
             if let Expr::Lambda { id, body, .. } = e
                 && let Some(at) = id.checked_sub(SET_ASIDE)
-                && let Some(held) = aside.get(at as usize)
+                && let Some((known, held)) = aside.get(at as usize)
             {
                 *body = Box::new(held.clone());
-                *id = FIRST_ID + at;
+                *id = *known;
             }
         });
     }
@@ -303,8 +302,8 @@ fn fold_block(
         }
     }
     if changed {
-        drop_unread_parameters(resolver, stmts);
         drop_unread_parts(stmts, &held);
+        drop_unread_parameters(resolver, stmts);
     }
     changed
 }
@@ -828,10 +827,19 @@ impl Reader<'_, '_, '_> {
     /// A comparison or a logical operator, with whether a lifted one gives a
     /// `null` and the operator's method after the operands.
     fn binary(&self, op: Operator, args: &[Expr]) -> Option<Expr> {
-        let [left, right, ..] = args else {
+        let [left, right, rest @ ..] = args else {
             return None;
         };
-        let (left, right) = (self.node(left)?, self.node(right)?);
+        let (mut left, mut right) = (self.node(left)?, self.node(right)?);
+        // A `null` an operator somebody declared is given is of its type, and
+        // no test for one.
+        if let Some(operator) = rest.last().and_then(|e| method_info(self.part(e))) {
+            for side in [&mut left, &mut right] {
+                if matches!(side, Expr::Null) {
+                    *side = Expr::Cast(operator.declaring.clone(), Box::new(Expr::Null));
+                }
+            }
+        }
         Some(match op {
             Operator::Compare(op) => {
                 let float = matches!(

@@ -517,8 +517,15 @@ impl<'a> Writer<'a> {
         let name = self.resolver.assembly.heaps().string(method.number(3));
         name.contains(">b__")
             && crate::instructions_of(self.resolver, method_row).is_some_and(|code| {
-                matches!(code.as_slice(), [null, throw, ..]
-                    if null.name == "ldnull" && throw.name == "throw")
+                // After the display class around its own is loaded, at most.
+                matches!(code.as_slice(), [before @ .., null, throw]
+                if null.name == "ldnull"
+                    && throw.name == "throw"
+                    && before.iter().all(|instruction| {
+                        instruction.name.starts_with("ldarg")
+                            || instruction.name.starts_with("stloc")
+                            || instruction.name == "ldfld"
+                    }))
             })
     }
 
