@@ -1567,6 +1567,14 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Whether a parameter is `ref readonly` rather than `in` (C# 12).
+    fn is_ref_readonly(&self, param: Token) -> bool {
+        self.resolver.has_attribute(
+            param,
+            "System.Runtime.CompilerServices.RequiresLocationAttribute",
+        )
+    }
+
     /// The attributes of a parameter, on one line, or nothing.
     fn param_attributes(&self, param: Option<Token>, generics: &Generics) -> String {
         param.map_or(String::new(), |token| {
@@ -2109,6 +2117,8 @@ impl<'a> Writer<'a> {
                 }) || (flags & 0x0001 != 0 && flags & 0x0002 == 0);
                 if flags & 0x0002 != 0 && flags & 0x0001 == 0 {
                     text.push_str("out ");
+                } else if param_token.is_some_and(|token| self.is_ref_readonly(token)) {
+                    text.push_str("ref readonly ");
                 } else if is_in {
                     text.push_str("in ");
                 } else {
@@ -3692,6 +3702,7 @@ pub(crate) fn declared_of(
             crate::ir::DeclaredParam {
                 attributes: writer.param_attributes(Some(token), generics),
                 is_in: flags & 0x0003 == 0x0001 && matches!(ty, TypeSig::ByRef(_)),
+                is_ref_readonly: writer.is_ref_readonly(token),
                 is_params: resolver.has_attribute(token, "System.ParamArrayAttribute"),
                 value: writer.param_default(Some(token), *flags, ty, generics),
             }

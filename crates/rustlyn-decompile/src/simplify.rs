@@ -244,7 +244,7 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
         // After the statements are folded: a foreach's element or a
         // using's resource is not a temporary.
         forward_local_copies(typer, stmts);
-        drop_dead_slots(stmts);
+        drop_dead_slots(typer, stmts);
     }
     if fold_null_conditional_tail(stmts) {
         rewrite_exprs(typer, stmts);
@@ -4314,6 +4314,23 @@ fn propagate_immutable_locals(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses
             values.insert(local, first.clone());
         }
     }
+    // Nor is a constant converted with a check: `checked((ulong)(-2))` does
+    // not compile, where a variable's value overflows when it runs.
+    let mut checked: HashSet<u16> = HashSet::new();
+    for stmt in stmts.iter() {
+        stmt.walk_exprs(&mut |e| {
+            if let Expr::CheckedCast(_, inner) | Expr::Checked(inner) = e {
+                inner.walk(&mut |inside| {
+                    if let Expr::Local(local) = inside {
+                        checked.insert(*local);
+                    }
+                });
+            }
+        });
+    }
+    values.retain(|local, value| {
+        !(checked.contains(local) && matches!(value, Expr::Int(_) | Expr::Long(_)))
+    });
     // `null` is no receiver, nor the left of a `??`: a local that is one
     // keeps its name.
     let mut receivers: HashSet<u16> = HashSet::new();
@@ -6754,16 +6771,16 @@ fn fold_compound(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) -> bool {
 
 /// Slots nothing reads are dropped, and the ones read more than once stay
 /// as temporaries.
-fn drop_dead_slots(stmts: &mut Vec<Stmt>) {
+fn drop_dead_slots(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
     let reads = slot_reads(stmts);
-    fn prune(stmts: &mut Vec<Stmt>, reads: &HashMap<u32, usize>) {
+    fn prune(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, reads: &HashMap<u32, usize>) {
         let mut index = 0;
         while index < stmts.len() {
             if let Some((target, value)) = assignment(&stmts[index])
                 && let Some(slot) = slot_of(target)
                 && reads.get(&slot).copied().unwrap_or(0) == 0
             {
-                if value.is_pure() {
+                if value.is_pure() && !calls_operator(typer, value) {
                     stmts.remove(index);
                     continue;
                 }
@@ -6777,12 +6794,12 @@ fn drop_dead_slots(stmts: &mut Vec<Stmt>) {
                 stmts[index] = Stmt::Expr(value);
             }
             for block in stmts[index].blocks_mut() {
-                prune(block, reads);
+                prune(typer, block, reads);
             }
             index += 1;
         }
     }
-    prune(stmts, &reads);
+    prune(typer, stmts, &reads);
 }
 
 trait PipeAssignment {
@@ -6829,7 +6846,7 @@ fn fold_filter(typer: &Typer<'_, '_>, catch: &mut Catch) {
             gotos: all_goto_counts(stmts),
         };
         simplify_block(typer, stmts, &reads);
-        drop_dead_slots(stmts);
+        drop_dead_slots(typer, stmts);
     }
     rewrite_exprs(typer, stmts);
     let real: Vec<Stmt> = stmts
@@ -7163,6 +7180,18 @@ fn boxes_apart(typer: &Typer<'_, '_>, ty: &TypeSig, value: &Expr) -> bool {
     }
 }
 
+/// Whether a number is boxed as another kind than it has: `(ulong)i` is
+/// widened by its sign first, a `long` until it is boxed.
+fn boxes_as_another(typer: &Typer<'_, '_>, ty: &TypeSig, value: &Expr) -> bool {
+    match typer.type_of(value) {
+        Some(TypeSig::Int64) => *ty == TypeSig::UInt64 && !value.is_constant(),
+        Some(TypeSig::UInt64) => *ty == TypeSig::Int64 && !value.is_constant(),
+        Some(TypeSig::Int32) => *ty == TypeSig::UInt32 && !value.is_constant(),
+        Some(TypeSig::UInt32) => *ty == TypeSig::Int32 && !value.is_constant(),
+        _ => false,
+    }
+}
+
 /// Keeps the type a value goes by where a conversion or an operator reads it,
 /// before a box or a `default(T?)` is written as the bare value: unboxing a
 /// boxed `int` as a `long` throws, and converting the `int` does not.
@@ -7227,7 +7256,9 @@ fn rewrite_exprs(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
             && let Stmt::Expr(Expr::Assign(_, value)) = stmt
         {
             let mut inner = std::mem::replace(value.as_mut(), Expr::Null);
-            if boxes_apart(typer, &ty, &inner) {
+            if boxes_as_another(typer, &ty, &inner) {
+                inner = Expr::Cast(ty.clone(), Box::new(inner));
+            } else if boxes_apart(typer, &ty, &inner) {
                 crate::fit::fit_value(typer, &mut inner, &ty);
             }
             **value = Expr::Box(ty, Box::new(inner));
@@ -7842,7 +7873,9 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         // `Boolean` is `c`, not the `int` it would print as.
         Expr::Box(ty, inner) => {
             let mut inner = (**inner).clone();
-            if boxes_apart(typer, ty, &inner) {
+            if boxes_as_another(typer, ty, &inner) {
+                inner = Expr::Cast(ty.clone(), Box::new(inner));
+            } else if boxes_apart(typer, ty, &inner) {
                 crate::fit::fit_value(typer, &mut inner, ty);
             }
             Some(inner)

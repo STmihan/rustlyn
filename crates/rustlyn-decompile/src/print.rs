@@ -846,6 +846,18 @@ impl<'c, 'a> Printer<'c, 'a> {
                     {
                         self.expr(inner, 0)
                     }
+                    // `checked { x += 1; }` where the operator is a declared
+                    // one, which gives no value.
+                    Expr::Checked(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            Expr::Compound(..) | Expr::Increment { .. } | Expr::Assign(..)
+                        ) =>
+                    {
+                        let body = vec![Stmt::Expr((**inner).clone())];
+                        self.stmt(&Stmt::Checked(body), path);
+                        return;
+                    }
                     // A value computed for nothing but its side effects.
                     other if !is_statement_expression(other) => {
                         format!("_ = {}", self.expr(other, 1))
@@ -2490,6 +2502,9 @@ impl<'c, 'a> Printer<'c, 'a> {
         let ty = match self.var_types.get(&var) {
             Some(TypeSig::ByRef(inner)) if outs.get(at) == Some(&true) => {
                 format!("out {}", self.type_name(inner))
+            }
+            Some(TypeSig::ByRef(inner)) if around.is_ref_readonly => {
+                format!("ref readonly {}", self.type_name(inner))
             }
             Some(TypeSig::ByRef(inner)) if around.is_in => {
                 format!("in {}", self.type_name(inner))

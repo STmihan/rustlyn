@@ -302,6 +302,7 @@ pub struct DeclaredParam {
     /// Its attributes, each with a space after it.
     pub attributes: String,
     pub is_in: bool,
+    pub is_ref_readonly: bool,
     pub is_params: bool,
     /// ` = 5`
     pub value: String,

@@ -1094,3 +1094,205 @@ class Program
         "non-optional DecimalConstant became optional:\n{text}"
     );
 }
+
+#[test]
+fn csharp_14_members_are_written_as_they_were() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+
+struct V { public int X; }
+
+static class Extensions
+{
+    extension(V)
+    {
+        public static V operator +(V a, V b) => new V { X = a.X + b.X };
+    }
+
+    extension<T>(T[] items)
+    {
+        public static T[] operator *(T[] a, int n) => a;
+    }
+}
+
+struct Counter
+{
+    public int N;
+    public void operator +=(int n) { N += n; }
+    public void operator ++() { N += 100; }
+    public static Counter operator ++(Counter c) { c.N++; return c; }
+}
+
+class Named
+{
+    public string Name { get; set => field = value.Trim(); } = "none";
+    public int Twice { get => field * 2; init; }
+}
+
+class Shape { public virtual object Kind() => "shape"; }
+class Circle : Shape { public override string Kind() => "circle"; }
+
+class Program
+{
+    static void Main()
+    {
+        Counter c = default;
+        c += 2;
+        c++;
+        Counter old = c++;
+        Console.WriteLine(old.N + " " + c.N);
+        Console.WriteLine((new V { X = 1 } + new V { X = 2 }).X);
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "extension(V)",
+            "public static V operator +(V a, V b)",
+            "extension<T>(T[]",
+            "public static T[] operator *(T[] a, int n)",
+            "public void operator +=(int n)",
+            "public void operator ++()",
+            "public static Counter operator ++(Counter c)",
+            "get;",
+            "field = value.Trim();",
+            "} = \"none\";",
+            "return field * 2;",
+            "public override string Kind()",
+            "counter += 2;",
+        ],
+    );
+    assert!(!text.contains("BackingField"), "{text}");
+}
+
+#[test]
+fn what_metadata_says_beside_the_code_is_written() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
+[AttributeUsage(AttributeTargets.All)]
+class TagAttribute : Attribute { public TagAttribute(object o) { } }
+
+unsafe class Program
+{
+    [DllImport("lib", EntryPoint = "f", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool F([MarshalAs(UnmanagedType.LPWStr)] string s);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [return: Tag((byte)3)]
+    static int M([Tag("p")] int a) => a;
+
+    static int Twice(int x) => x * 2;
+
+    static void Main()
+    {
+        [Tag("local")] static int Local([Tag("lp")] int a, int b = 4) => a + b;
+        delegate*<int, int> p = &Twice;
+        Console.WriteLine(p(4) + M(1) + Local(1));
+        Func<int, int> f = Local1;
+        static int Local1(int a) => a;
+        Console.WriteLine(f(1));
+        (int, int, int, int, int, int, int, int, string) t = (1, 2, 3, 4, 5, 6, 7, 8, "nine");
+        Console.WriteLine(t);
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "[System.Runtime.InteropServices.DllImport(\"lib\", EntryPoint = \"f\"",
+            "SetLastError = true",
+            "[System.Runtime.InteropServices.MarshalAs((System.Runtime.InteropServices.UnmanagedType)21)] string s",
+            "MethodImplOptions.NoInlining",
+            "[return: Tag((byte)(3))]",
+            "[Tag(\"p\")] int a",
+            "delegate*<int, int>",
+            "= &Twice;",
+            "[Tag(\"local\")]",
+            "[Tag(\"lp\")] int a, int b = 4",
+            "static int Local1(int a)",
+        ],
+    );
+    assert!(!text.contains(".Rest"), "{text}");
+}
+
+#[test]
+fn expression_trees_are_the_lambdas_they_describe() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Linq.Expressions;
+
+class Person { public int Id; public string Name; public List<int> Marks; }
+
+class Program
+{
+    static void Show<T>(Expression<T> e) => Console.WriteLine(e);
+
+    static void Main()
+    {
+        var people = new List<Person>().AsQueryable();
+        int least = 3;
+        Show<Func<IQueryable<Person>>>(() => people.Where(p => p.Id > least && p.Marks.Any(m => m > p.Id)));
+        Show<Func<Person, string>>(p => p == null ? null : p.Name);
+        Expression<Func<Person, object>> made = p => new { p.Id, Upper = p.Name.ToUpper() };
+        Console.WriteLine(made);
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "(Person p) => p.Id > least && p.Marks.Any((int m) => m > p.Id)",
+            "(p == null) ? null : p.Name",
+            "new { p.Id, Upper = p.Name.ToUpper() }",
+        ],
+    );
+    assert!(!text.contains("Expression.Lambda"), "{text}");
+}
+
+#[test]
+fn a_variable_read_unassigned_is_declared_with_a_value() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Threading.Tasks;
+
+class Program
+{
+    static async Task<int> Id(int n) { await Task.Yield(); return n; }
+
+    static async Task Main()
+    {
+        object o = 5;
+        Console.WriteLine((o is int n ? n : -1) + await Id(1));
+        string s = null;
+        Console.WriteLine(s ?? (await Id(2)).ToString());
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(&text, &["= default("]);
+}

@@ -59,6 +59,44 @@ impl Consumed {
     }
 }
 
+/// Says the type of a delegate made of a lambda where a member is called on
+/// it: `((Func<int>)(() => 1)).Method`. One of a type the compiler made up is
+/// said to be what declares the member, `Delegate`.
+fn say_receiver_type(resolver: Resolver<'_>, expr: &mut Expr) {
+    let (receiver, declaring) = match expr {
+        Expr::Call {
+            receiver: Some(receiver),
+            method,
+            ..
+        } => (receiver, &method.declaring),
+        Expr::Property {
+            receiver: Some(receiver),
+            declaring,
+            ..
+        } => (receiver, &*declaring),
+        _ => return,
+    };
+    let made = match receiver.as_ref() {
+        // The delegate kept in a field of the class the lambda is in.
+        Expr::Binary(BinOp::Coalesce, _, right) => match right.as_ref() {
+            Expr::Assign(_, value) => value.as_ref(),
+            _ => return,
+        },
+        other => other,
+    };
+    if let Expr::Delegate { ty, method, .. } = made
+        && method.name.contains(">b__")
+    {
+        let ty = if resolver.mentions_anonymous(ty) {
+            declaring.clone()
+        } else {
+            ty.clone()
+        };
+        let inner = std::mem::replace(receiver.as_mut(), Expr::Null);
+        **receiver = Expr::OperatorCast(ty, Box::new(inner));
+    }
+}
+
 /// Marks the delegates made anew of static methods, `new D(M)`.
 ///
 /// C# 11 keeps the delegate `M` alone converts to and gives the same one the
@@ -392,6 +430,8 @@ impl Pass<'_, '_, '_> {
     /// Rewrites field accesses and delegate constructions, everywhere.
     fn rewrite(&mut self, stmts: &mut [Stmt]) {
         for stmt in stmts.iter_mut() {
+            let resolver = self.resolver;
+            stmt.map_exprs_top_down(&mut |expr| say_receiver_type(resolver, expr));
             stmt.map_exprs(&mut |expr| self.rewrite_expr(expr));
         }
     }

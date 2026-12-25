@@ -27,8 +27,14 @@ const ROUNDS: usize = 12;
 /// Lambda ids of this pass start here, past those of the closures.
 const FIRST_ID: u32 = 1 << 24;
 
-/// The ids of those whose bodies are put aside.
+/// The ids of those whose bodies are put aside. The condition of a `when` not
+/// folded yet has the highest one there is.
 const SET_ASIDE: u32 = 1 << 28;
+
+/// Whether an id is of a lambda read back, its body in place.
+fn is_read_back(id: u32) -> bool {
+    (FIRST_ID..SET_ASIDE).contains(&id)
+}
 
 /// Reads the expression trees of a body back into lambdas. All of it is left
 /// as it was when a lambda would end up reading a parameter of another that
@@ -77,7 +83,7 @@ pub fn set_aside(stmts: &mut [Stmt]) -> Vec<(u32, Body)> {
             if let Expr::Lambda {
                 id, params, body, ..
             } = e
-                && *id >= FIRST_ID
+                && is_read_back(*id)
             {
                 let mut own: Vec<u16> = params.clone();
                 let mut read: Vec<Expr> = Vec::new();
@@ -240,7 +246,7 @@ fn reads_loose_parameter(stmts: &[Stmt], made: &Made) -> bool {
     let mut found = false;
     for stmt in stmts {
         stmt.walk_exprs(&mut |e| {
-            if matches!(e, Expr::Lambda { id, .. } if *id >= FIRST_ID && !inside.contains(id)) {
+            if matches!(e, Expr::Lambda { id, .. } if is_read_back(*id) && !inside.contains(id)) {
                 found |= loose(e, &mut Vec::new(), made);
             }
         });
@@ -563,7 +569,7 @@ impl Reader<'_, '_, '_> {
         }
         // A lambda inside, given as the delegate it converts to.
         if let Expr::Cast(_, inner) = expr
-            && matches!(inner.as_ref(), Expr::Lambda { id, .. } if *id >= FIRST_ID)
+            && matches!(inner.as_ref(), Expr::Lambda { id, .. } if is_read_back(*id))
         {
             return Some((**inner).clone());
         }
@@ -590,7 +596,17 @@ impl Reader<'_, '_, '_> {
                 // with `n` an `int?` makes the `1` one too.
                 Expr::binary(op, self.implied(&left, &right), self.implied(&right, &left))
             } else {
-                Expr::binary(op, left, right)
+                // `d * 2` with `d` a `decimal?` makes the `2` a `decimal`
+                // and then one that may be missing, a cast each.
+                let twice = |side: &Expr| {
+                    matches!(side, Expr::Cast(_, inner) if matches!(inner.as_ref(),
+                        Expr::Cast(_, literal) if literal.is_constant()))
+                };
+                let once = |side: &Expr, other: &Expr| match self.implied(side, other) {
+                    Expr::Cast(_, literal) if twice(side) => *literal,
+                    _ => side.clone(),
+                };
+                Expr::binary(op, once(&left, &right), once(&right, &left))
             };
             return Some(if checked {
                 Expr::Checked(Box::new(whole))
@@ -669,7 +685,14 @@ impl Reader<'_, '_, '_> {
                 UnOp::Neg,
                 self.node(operand)?,
             )))),
-            ("Not", [operand, ..]) => {
+            ("Not", [operand, declared]) => {
+                let op = match method_info(self.part(declared))?.name.as_str() {
+                    "op_LogicalNot" => UnOp::Not,
+                    _ => UnOp::BitNot,
+                };
+                Some(Expr::unary(op, self.node(operand)?))
+            }
+            ("Not", [operand]) => {
                 let operand = self.node(operand)?;
                 let ty = self.typer.type_of(&operand)?;
                 let ty = match &ty {
@@ -1007,7 +1030,7 @@ fn say_types(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
     let strip = |expr: &mut Expr, wanted: &TypeSig| {
         if let Expr::Cast(ty, inner) = expr
             && ty == wanted
-            && matches!(inner.as_ref(), Expr::Lambda { id, .. } if *id >= FIRST_ID)
+            && matches!(inner.as_ref(), Expr::Lambda { id, .. } if is_read_back(*id))
         {
             let inner = std::mem::replace(inner.as_mut(), Expr::Null);
             *expr = inner;
