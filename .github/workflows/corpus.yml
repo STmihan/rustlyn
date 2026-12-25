@@ -20,6 +20,12 @@ env:
 
 jobs:
   corpus:
+    # Roslyn takes about as long as all the others and has a job to itself.
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [libraries, roslyn]
+    name: corpus (${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
@@ -34,8 +40,8 @@ jobs:
           cache-workspace-crates: true
           cache-on-failure: true
 
-      # PR and master runs target .NET 10; nightly and manual runs cover
-      # every supported SDK (8, 9, 10, and 11).
+      # PR and master runs target .NET 10, Roslyn included; nightly and
+      # manual runs cover every supported SDK (8, 9, 10, and 11).
       - name: Set up .NET 10
         if: env.FULL_CORPUS != 'true'
         uses: actions/setup-dotnet@v4
@@ -57,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: STmihan/csharp-compiler-corpus
-          ref: 167ef56bfd7119b5907ff29de20d004da04a2b13
+          ref: 4f14b04f2d5ee0c0015a99bf83009400c80da335
           path: corpus
 
       - name: Build Rustlyn release examples
@@ -66,8 +72,8 @@ jobs:
       - name: Fetch corpus libraries
         working-directory: corpus
         run: |
-          if [ "$FULL_CORPUS" = "true" ]; then
-            python3 setup.py
+          if [ "${{ matrix.part }}" = "roslyn" ]; then
+            python3 setup.py --only Roslyn
           else
             python3 setup.py --skip-large
           fi
@@ -75,17 +81,17 @@ jobs:
       - name: Run corpus
         working-directory: corpus
         run: |
-          if [ "$FULL_CORPUS" = "true" ]; then
-            python3 corpus.py run --net 8,9,10,11 --all --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE"
-          else
-            python3 corpus.py run --net 10 --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE"
-          fi
+          net=10
+          if [ "$FULL_CORPUS" = "true" ]; then net=8,9,10,11; fi
+          only=()
+          if [ "${{ matrix.part }}" = "roslyn" ]; then only=(--only Roslyn); fi
+          python3 corpus.py run --net "$net" "${only[@]}" --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE"
 
       - name: Upload corpus logs on failure
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: corpus-logs-${{ github.event_name }}
+          name: corpus-logs-${{ matrix.part }}-${{ github.event_name }}
           if-no-files-found: ignore
           path: |
             corpus/reports/

@@ -4636,7 +4636,13 @@ mod tests {
                          public class Open { internal int Secret; internal void Style(string path) { } }\n\
                      }\n\
                      namespace Widgets { public class Button { public int Clicks; } }\n\
-                     namespace Game.System { internal class Hidden { } }",
+                     namespace Game.System { internal class Hidden { } }\n\
+                     namespace System {\n\
+                         internal readonly ref struct Span<T> { }\n\
+                         internal static class MemoryExtensions {\n\
+                             public static Span<T> AsSpan<T>(this T[] array, int start, int length) => default;\n\
+                         }\n\
+                     }",
                 ),
                 &ParseOptions::default(),
             )],
@@ -4646,7 +4652,8 @@ mod tests {
             .expect("the library emits")
             .assembly;
         let mut references = framework.clone();
-        references.push((PathBuf::from("/refs/Engine.dll"), Arc::from(library)));
+        // Ahead of the framework: the order must not decide.
+        references.insert(0, (PathBuf::from("/refs/Engine.dll"), Arc::from(library)));
         let tool =
             "class Tool { int M(Engine.Open open) => (int)Engine.Hidden.One + open.Secret; }";
         // Not a friend: `Button` is the public one, as it is to Roslyn.
@@ -4676,6 +4683,7 @@ mod tests {
                 (PathBuf::from("/p/Game.cs"), 0),
                 (PathBuf::from("/p/Tool.cs"), 1),
                 (PathBuf::from("/p/Copy.cs"), 0),
+                (PathBuf::from("/p/Spans.cs"), 0),
             ],
             owned_folders: Vec::new(),
             language_versions: Vec::new(),
@@ -4688,11 +4696,19 @@ mod tests {
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
         };
+        // A public method of an internal class is internal too: `AsSpan` is
+        // the framework's, whose `Span<int>` is what `Take` takes.
+        let spans = "using System;\n\
+                     class Spans {\n\
+                         void M(int[] a) { var part = a.AsSpan(0, 1); Take(ref part); }\n\
+                         void Take(ref Span<int> part) { }\n\
+                     }";
         let semantic = Semantic::build(
             project,
             vec![
                 (PathBuf::from("/p/Tool.cs"), tool.to_string()),
                 (PathBuf::from("/p/Game.cs"), game.to_string()),
+                (PathBuf::from("/p/Spans.cs"), spans.to_string()),
                 (PathBuf::from("/p/Copy.cs"), tool.replace("Tool", "Copy")),
             ],
             &references,
@@ -4709,6 +4725,7 @@ mod tests {
         };
         assert_eq!(errors("/p/Tool.cs"), Vec::<String>::new());
         assert_eq!(errors("/p/Game.cs"), Vec::<String>::new());
+        assert_eq!(errors("/p/Spans.cs"), Vec::<String>::new());
         // The same code in a project the reference does not name sees only
         // what is public.
         assert!(!errors("/p/Copy.cs").is_empty());

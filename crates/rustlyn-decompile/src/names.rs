@@ -55,6 +55,16 @@ pub struct Index {
     /// The token naming each primitive type here (`System.Int32`), for
     /// finding the methods of `int` where it is defined.
     primitive_tokens: HashMap<String, Token>,
+    /// Method row → its `ImplMap` row.
+    imports: HashMap<u32, u32>,
+    /// `Field` or `Param` → the blob of how it is marshalled.
+    marshals: HashMap<Token, u32>,
+    /// Field row → its place in a type laid out explicitly.
+    field_offsets: HashMap<u32, u32>,
+    /// Type row → `(packing, size)`.
+    layouts: HashMap<u32, (u32, u32)>,
+    /// Whether some type keeps the delegates method groups convert to.
+    caches_method_groups: bool,
 }
 
 impl Index {
@@ -159,7 +169,32 @@ impl Index {
                 .or_default()
                 .push(row.token(1));
         }
+        for (at, row) in assembly.table(table::IMPL_MAP).iter().enumerate() {
+            let member = row.token(1);
+            if member.table() == table::METHOD_DEF {
+                index.imports.entry(member.row()).or_insert(at as u32 + 1);
+            }
+        }
+        for row in assembly.table(table::FIELD_MARSHAL).iter() {
+            index.marshals.entry(row.token(0)).or_insert(row.number(1));
+        }
+        for row in assembly.table(table::FIELD_LAYOUT).iter() {
+            index
+                .field_offsets
+                .entry(row.number(1))
+                .or_insert(row.number(0));
+        }
+        for row in assembly.table(table::CLASS_LAYOUT).iter() {
+            index
+                .layouts
+                .entry(row.number(2))
+                .or_insert((row.number(0), row.number(1)));
+        }
         let types = assembly.table(table::TYPE_DEF);
+        index.caches_method_groups = types.iter().any(|row| {
+            let name = heaps.string(row.number(1));
+            name == "<>O" || (name.starts_with('<') && name.contains(">O__"))
+        });
         let methods = assembly.rows(table::METHOD_DEF);
         let fields = assembly.rows(table::FIELD);
         index.method_owner = vec![0; methods as usize + 2];
@@ -2095,10 +2130,34 @@ impl<'a> Resolver<'a> {
     /// as C# 11 does: in a class `<>O`, or `<M>O__…` for a generic method.
     #[must_use]
     pub fn caches_method_groups(&self) -> bool {
-        self.assembly.table(table::TYPE_DEF).iter().any(|row| {
-            let name = self.string(row.number(1));
-            name == "<>O" || (name.starts_with('<') && name.contains(">O__"))
-        })
+        self.index.caches_method_groups
+    }
+
+    /// The `ImplMap` row of a method that is in a native library.
+    #[must_use]
+    pub fn import_of(&self, method_row: u32) -> Option<Row<'a>> {
+        self.assembly
+            .table(table::IMPL_MAP)
+            .row(*self.index.imports.get(&method_row)?)
+    }
+
+    /// How a field or a parameter is marshalled, as the blob that says it.
+    #[must_use]
+    pub fn marshal_of(&self, parent: Token) -> Option<&'a [u8]> {
+        let blob = *self.index.marshals.get(&parent)?;
+        self.assembly.heaps().blob(blob).ok()
+    }
+
+    /// Where a field is in a type laid out explicitly.
+    #[must_use]
+    pub fn field_offset(&self, field_row: u32) -> Option<u32> {
+        self.index.field_offsets.get(&field_row).copied()
+    }
+
+    /// The packing and the size a type is given.
+    #[must_use]
+    pub fn class_layout(&self, type_row: u32) -> Option<(u32, u32)> {
+        self.index.layouts.get(&type_row).copied()
     }
 
     /// Whether a method named like an accessor is known to be none: the ones

@@ -11,13 +11,24 @@
 //!   cargo run --release -p rustlyn-emit --example assemble -- \
 //!     $FRAMEWORK out/Roslyn.dll --define NET
 //! ```
+//!
+//! The options for the compilation are those of `csc`: `--define`,
+//! `--langversion`, `--optimize`, `--checked`, `--unsafe`, `--nullable` and
+//! `--nowarn`.
 
 use std::io::Read;
 use std::path::PathBuf;
 
 use rustlyn_semantics::Compilation;
-use rustlyn_syntax::ParseOptions;
 use rustlyn_text::SourceText;
+
+#[path = "../../rustlyn-semantics/examples/arguments/mod.rs"]
+mod arguments;
+
+use arguments::Arguments;
+
+/// The options of this example alone, with how many values follow each.
+const OWN: &[(&str, usize)] = &[("--diagnostics", 1), ("--resource", 1)];
 
 fn main() -> std::process::ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -26,44 +37,42 @@ fn main() -> std::process::ExitCode {
         arguments.next().map(PathBuf::from),
     ) else {
         eprintln!(
-            "usage: assemble <shared framework directory> <out.dll> [--define A;B] [--resource Ns.Class=file.resx]"
+            "usage: assemble <shared framework directory> <out.dll> {} [--resource Ns.Class=file.resx]... [--diagnostics <text>]",
+            arguments::USAGE
         );
         return std::process::ExitCode::FAILURE;
     };
-    let arguments: Vec<String> = arguments.collect();
-    let mut symbols: Vec<String> = Vec::new();
+    let read = Arguments::parse(arguments, OWN)
+        .and_then(|given| Ok((given.parse_options()?, given.compilation_options()?, given)));
+    let (options, compilation_options, arguments) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     // `--diagnostics <text>` says why something did not bind: the stub says
     // which expression, and this says what the binder made of it.
-    let mut wanted: Option<String> = None;
+    let wanted = arguments.value("--diagnostics");
     // `--resource Namespace.Class=path/to/Class.resx` embeds the strings of
     // a `.resx` under `Namespace.Class.resources`, which is where the
     // `ResourceManager` the generated class makes goes looking for them.
     let mut resources: Vec<rustlyn_emit::Resource> = Vec::new();
-    let mut expecting = None;
-    for argument in &arguments {
-        match expecting.take() {
-            Some("define") => symbols.extend(argument.split(';').map(str::to_string)),
-            Some("diagnostics") => wanted = Some(argument.clone()),
-            Some("resource") => {
-                let Some((base, path)) = argument.split_once('=') else {
-                    eprintln!("--resource wants Namespace.Class=file.resx, not `{argument}`");
-                    return std::process::ExitCode::FAILURE;
-                };
-                let text =
-                    std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
-                let entries = rustlyn_emit::resources::resx_strings(&text);
-                resources.push(rustlyn_emit::Resource::strings(
-                    &format!("{base}.resources"),
-                    &entries,
-                ));
-            }
-            _ if argument == "--define" => expecting = Some("define"),
-            _ if argument == "--diagnostics" => expecting = Some("diagnostics"),
-            _ if argument == "--resource" => expecting = Some("resource"),
-            _ => {}
-        }
+    for values in arguments.every("--resource") {
+        let Some((base, path)) = values[0].split_once('=') else {
+            eprintln!(
+                "error: --resource wants Namespace.Class=file.resx, not `{}`",
+                values[0]
+            );
+            return std::process::ExitCode::FAILURE;
+        };
+        let text = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+        let entries = rustlyn_emit::resources::resx_strings(&text);
+        resources.push(rustlyn_emit::Resource::strings(
+            &format!("{base}.resources"),
+            &entries,
+        ));
     }
-    let options = ParseOptions::with_symbols(symbols);
 
     let reading = rustlyn_semantics::timing::phase("read references");
     let mut references: Vec<_> = std::fs::read_dir(&framework)
@@ -100,13 +109,14 @@ fn main() -> std::process::ExitCode {
     .collect();
     let files = sources.len();
     drop(parsing);
-    let compilation = Compilation::parse_with_references(sources, &options, &images);
+    let compilation = Compilation::parse_with_references(sources, &options, &images)
+        .with_options(compilation_options);
 
-    if let Some(wanted) = &wanted {
+    if let Some(wanted) = wanted {
         let mut found = 0usize;
         for entry in compilation.semantic_diagnostics() {
             let rendered = compilation.render(&entry);
-            if rendered.contains(wanted.as_str()) {
+            if rendered.contains(wanted) {
                 println!("{rendered}");
                 found += 1;
             }

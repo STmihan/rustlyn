@@ -1524,13 +1524,7 @@ impl<'a> Writer<'a> {
             0x08 => "Sequential",
             _ => "Auto",
         };
-        let (pack, size) = self
-            .resolver
-            .assembly
-            .table(table::CLASS_LAYOUT)
-            .iter()
-            .find(|layout| layout.number(2) == row)
-            .map_or((0, 0), |layout| (layout.number(0), layout.number(1)));
+        let (pack, size) = self.resolver.class_layout(row).unwrap_or((0, 0));
         let default_kind = if value_type { "Sequential" } else { "Auto" };
         let default_size = value_type && kind == "Sequential" && pack == 0 && size == 1;
         let charset = match flags & 0x0003_0000 {
@@ -1710,12 +1704,7 @@ impl<'a> Writer<'a> {
             return texts;
         };
         let implementation = method.number(1);
-        let import = self
-            .resolver
-            .assembly
-            .table(table::IMPL_MAP)
-            .iter()
-            .find(|row| row.token(1) == token);
+        let import = self.resolver.import_of(method_row);
         if let Some(import) = &import {
             let library = self
                 .resolver
@@ -1853,13 +1842,7 @@ impl<'a> Writer<'a> {
                 texts.push(text);
             }
             if matches!(parent.table(), table::FIELD | table::PARAM)
-                && let Some(marshal) = self
-                    .resolver
-                    .assembly
-                    .table(table::FIELD_MARSHAL)
-                    .iter()
-                    .find(|marshal| marshal.token(0) == parent)
-                && let Ok(blob) = self.resolver.assembly.heaps().blob(marshal.number(1))
+                && let Some(blob) = self.resolver.marshal_of(parent)
                 && let Some(text) = marshal_as(blob)
             {
                 texts.push(text);
@@ -1868,13 +1851,7 @@ impl<'a> Writer<'a> {
                 texts.extend(self.direction_attributes(parent, flags, generics));
             }
             if parent.table() == table::FIELD
-                && let Some(offset) = self
-                    .resolver
-                    .assembly
-                    .table(table::FIELD_LAYOUT)
-                    .iter()
-                    .find(|layout| layout.number(1) == parent.row())
-                    .map(|layout| layout.number(0))
+                && let Some(offset) = self.resolver.field_offset(parent.row())
             {
                 texts.push(format!(
                     "[System.Runtime.InteropServices.FieldOffset({offset})]"
@@ -3859,13 +3836,7 @@ impl Writer<'_> {
             TypeSig::Int64 | TypeSig::UInt64 | TypeSig::Double => 8,
             _ => return None,
         };
-        let size = self
-            .resolver
-            .assembly
-            .table(table::CLASS_LAYOUT)
-            .iter()
-            .find(|layout| layout.number(2) == token.row())?
-            .number(1);
+        let (_, size) = self.resolver.class_layout(token.row())?;
         Some((self.tn(&element, generics), size / element_size))
     }
 }

@@ -54,7 +54,9 @@ would read itself: `.sln`/`.slnx`, `.csproj` in both formats (references from
 `HintPath`, `DefineConstants`, target framework, old-style `<Compile>`, shared
 `.projitems`), `obj/project.assets.json` with transitive NuGet packages,
 `packs/Microsoft.NETCore.App.Ref` of the installed .NET (including `%ProgramFiles%\dotnet`
-on Windows when `DOTNET_ROOT` is unset), and the symbols and
+on Windows when `DOTNET_ROOT` is unset) — of a package's assembly and the framework's of
+the same name the one with the greater version, as the SDK has it, though the framework's
+never replaces one a project names itself by `HintPath` — and the symbols and
 `global using`s the SDK would add for `ImplicitUsings` and `<Using>` (with `Alias`,
 `Static` and `Remove`), including from `Directory.Build.props` and
 `Directory.Build.targets` above an SDK project and what they import through
