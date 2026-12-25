@@ -352,7 +352,7 @@ pub fn decompile_body<'a>(
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
-    simplify::simplify(&typer, &mut stmts);
+    simplify::simplify_final(&typer, &mut stmts);
     if debug {
         eprintln!("-- final");
         for stmt in &stmts {

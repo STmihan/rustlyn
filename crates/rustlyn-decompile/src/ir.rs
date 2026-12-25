@@ -599,6 +599,18 @@ impl Expr {
 
     /// Rewrites every sub-expression bottom-up.
     pub fn map(&mut self, rewrite: &mut dyn FnMut(&mut Self)) {
+        self.map_order(rewrite, false);
+    }
+
+    /// Rewrites every sub-expression top-down.
+    pub fn map_top_down(&mut self, rewrite: &mut dyn FnMut(&mut Self)) {
+        self.map_order(rewrite, true);
+    }
+
+    fn map_order(&mut self, rewrite: &mut dyn FnMut(&mut Self), top_down: bool) {
+        if top_down {
+            rewrite(self);
+        }
         match self {
             Self::Unary(_, inner)
             | Self::Cast(_, inner)
@@ -611,103 +623,105 @@ impl Expr {
             | Self::Checked(inner)
             | Self::MaybeNull(inner)
             | Self::StackAlloc(_, inner)
-            | Self::Await(inner) => inner.map(rewrite),
+            | Self::Await(inner) => inner.map_order(rewrite, top_down),
             Self::IsPattern(_, inner, target) => {
-                inner.map(rewrite);
-                target.map(rewrite);
+                inner.map_order(rewrite, top_down);
+                target.map_order(rewrite, top_down);
             }
             Self::Binary(_, left, right)
             | Self::Assign(left, right)
             | Self::Compound(_, left, right)
             | Self::Compare { left, right, .. } => {
-                left.map(rewrite);
-                right.map(rewrite);
+                left.map_order(rewrite, top_down);
+                right.map_order(rewrite, top_down);
             }
-            Self::Increment { target, .. } => target.map(rewrite),
+            Self::Increment { target, .. } => target.map_order(rewrite, top_down),
             Self::Call { receiver, args, .. } => {
                 if let Some(receiver) = receiver {
-                    receiver.map(rewrite);
+                    receiver.map_order(rewrite, top_down);
                 }
                 for arg in args {
-                    arg.map(rewrite);
+                    arg.map_order(rewrite, top_down);
                 }
             }
             Self::New {
                 args, initializer, ..
             } => {
                 for arg in args {
-                    arg.map(rewrite);
+                    arg.map_order(rewrite, top_down);
                 }
                 for (_, value) in initializer {
-                    value.map(rewrite);
+                    value.map_order(rewrite, top_down);
                 }
             }
             Self::With {
                 source,
                 initializer,
             } => {
-                source.map(rewrite);
+                source.map_order(rewrite, top_down);
                 for (_, value) in initializer {
-                    value.map(rewrite);
+                    value.map_order(rewrite, top_down);
                 }
             }
             Self::NewArray { size, items, .. } => {
-                size.map(rewrite);
+                size.map_order(rewrite, top_down);
                 if let Some(items) = items {
                     for item in items {
-                        item.map(rewrite);
+                        item.map_order(rewrite, top_down);
                     }
                 }
             }
             Self::Field { receiver, .. } | Self::Property { receiver, .. } => {
                 if let Some(receiver) = receiver {
-                    receiver.map(rewrite);
+                    receiver.map_order(rewrite, top_down);
                 }
             }
             Self::Index { array, indices } => {
-                array.map(rewrite);
+                array.map_order(rewrite, top_down);
                 for index in indices {
-                    index.map(rewrite);
+                    index.map_order(rewrite, top_down);
                 }
             }
             Self::Indexer { receiver, args } => {
-                receiver.map(rewrite);
+                receiver.map_order(rewrite, top_down);
                 for arg in args {
-                    arg.map(rewrite);
+                    arg.map_order(rewrite, top_down);
                 }
             }
             Self::Conditional(a, b, c) => {
-                a.map(rewrite);
-                b.map(rewrite);
-                c.map(rewrite);
+                a.map_order(rewrite, top_down);
+                b.map_order(rewrite, top_down);
+                c.map_order(rewrite, top_down);
             }
             Self::Delegate {
                 target: Some(target),
                 ..
-            } => target.map(rewrite),
+            } => target.map_order(rewrite, top_down),
             Self::Tuple(items) => {
                 for item in items {
-                    item.map(rewrite);
+                    item.map_order(rewrite, top_down);
                 }
             }
             Self::Interpolated(parts) => {
                 for part in parts {
                     if let Interpolation::Hole(expr, _) = part {
-                        expr.map(rewrite);
+                        expr.map_order(rewrite, top_down);
                     }
                 }
             }
             Self::Lambda { body, .. } => match body.as_mut() {
-                Body::Expr(expr) => expr.map(rewrite),
+                Body::Expr(expr) => expr.map_order(rewrite, top_down),
                 Body::Block(stmts) => {
                     for stmt in stmts {
-                        stmt.map_exprs(rewrite);
+                        stmt.map_exprs_order(rewrite, top_down);
                     }
                 }
             },
             _ => {}
         }
-        rewrite(self);
+        if !top_down {
+            rewrite(self);
+        }
     }
 
     /// How many times a sub-expression matching the predicate occurs.
@@ -930,18 +944,32 @@ impl Stmt {
         }
     }
 
-    /// Rewrites every expression in the statement, nested ones included.
+    /// Rewrites every expression in the statement bottom-up, nested ones included.
     pub fn map_exprs(&mut self, rewrite: &mut dyn FnMut(&mut Expr)) {
+        self.map_exprs_order(rewrite, false);
+    }
+
+    /// Rewrites every expression in the statement top-down, nested ones included.
+    pub fn map_exprs_top_down(&mut self, rewrite: &mut dyn FnMut(&mut Expr)) {
+        self.map_exprs_order(rewrite, true);
+    }
+
+    fn map_exprs_order(&mut self, rewrite: &mut dyn FnMut(&mut Expr), top_down: bool) {
+        let map_block = |block: &mut [Stmt], rewrite: &mut dyn FnMut(&mut Expr)| {
+            for stmt in block {
+                stmt.map_exprs_order(rewrite, top_down);
+            }
+        };
         match self {
-            Self::Expr(expr) | Self::YieldReturn(expr) => expr.map(rewrite),
+            Self::Expr(expr) | Self::YieldReturn(expr) => expr.map_order(rewrite, top_down),
             Self::Declare { value, .. } => {
                 if let Some(value) = value {
-                    value.map(rewrite);
+                    value.map_order(rewrite, top_down);
                 }
             }
             Self::Return(value) | Self::Throw(value) => {
                 if let Some(value) = value {
-                    value.map(rewrite);
+                    value.map_order(rewrite, top_down);
                 }
             }
             Self::If {
@@ -949,13 +977,13 @@ impl Stmt {
                 then,
                 otherwise,
             } => {
-                condition.map(rewrite);
-                map_all(then, rewrite);
-                map_all(otherwise, rewrite);
+                condition.map_order(rewrite, top_down);
+                map_block(then, rewrite);
+                map_block(otherwise, rewrite);
             }
             Self::While { condition, body } | Self::DoWhile { body, condition } => {
-                condition.map(rewrite);
-                map_all(body, rewrite);
+                condition.map_order(rewrite, top_down);
+                map_block(body, rewrite);
             }
             Self::For {
                 initializer,
@@ -964,36 +992,36 @@ impl Stmt {
                 body,
             } => {
                 if let Some(initializer) = initializer {
-                    initializer.map_exprs(rewrite);
+                    initializer.map_exprs_order(rewrite, top_down);
                 }
-                condition.map(rewrite);
+                condition.map_order(rewrite, top_down);
                 if let Some(step) = step {
-                    step.map(rewrite);
+                    step.map_order(rewrite, top_down);
                 }
-                map_all(body, rewrite);
+                map_block(body, rewrite);
             }
             Self::ForEach { source, body, .. } => {
-                source.map(rewrite);
-                map_all(body, rewrite);
+                source.map_order(rewrite, top_down);
+                map_block(body, rewrite);
             }
             Self::Using { resource, body, .. } => {
-                resource.map(rewrite);
-                map_all(body, rewrite);
+                resource.map_order(rewrite, top_down);
+                map_block(body, rewrite);
             }
             Self::Lock { target, body }
             | Self::Fixed {
                 init: target, body, ..
             } => {
-                target.map(rewrite);
-                map_all(body, rewrite);
+                target.map_order(rewrite, top_down);
+                map_block(body, rewrite);
             }
             Self::Switch { value, cases } => {
-                value.map(rewrite);
+                value.map_order(rewrite, top_down);
                 for case in cases {
                     for label in case.labels.iter_mut().flatten() {
-                        label.map(rewrite);
+                        label.map_order(rewrite, top_down);
                     }
-                    map_all(&mut case.body, rewrite);
+                    map_block(&mut case.body, rewrite);
                 }
             }
             Self::Try {
@@ -1001,18 +1029,18 @@ impl Stmt {
                 catches,
                 finally,
             } => {
-                map_all(body, rewrite);
+                map_block(body, rewrite);
                 for catch in catches {
                     if let Some(filter) = &mut catch.filter {
-                        filter.map(rewrite);
+                        filter.map_order(rewrite, top_down);
                     }
-                    map_all(&mut catch.body, rewrite);
+                    map_block(&mut catch.body, rewrite);
                 }
                 if let Some(finally) = finally {
-                    map_all(finally, rewrite);
+                    map_block(finally, rewrite);
                 }
             }
-            Self::Checked(body) | Self::LocalFunction { body, .. } => map_all(body, rewrite),
+            Self::Checked(body) | Self::LocalFunction { body, .. } => map_block(body, rewrite),
             Self::Break
             | Self::Continue
             | Self::Goto(_)
@@ -1135,12 +1163,6 @@ impl Stmt {
 fn walk_all(stmts: &[Stmt], visit: &mut dyn FnMut(&Expr)) {
     for stmt in stmts {
         stmt.walk_exprs(visit);
-    }
-}
-
-fn map_all(stmts: &mut [Stmt], rewrite: &mut dyn FnMut(&mut Expr)) {
-    for stmt in stmts {
-        stmt.map_exprs(rewrite);
     }
 }
 

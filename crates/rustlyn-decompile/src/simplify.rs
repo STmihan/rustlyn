@@ -213,6 +213,17 @@ impl Typer<'_, '_> {
 
 /// Everything the simplifier does to a body, in order.
 pub fn simplify(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
+    simplify_inner(typer, stmts, false);
+}
+
+/// Final simplification pass, unwrapping remaining `new Nullable<T>(v)`
+/// wrappers before `fit_types` runs so overload/type casts see the unwrapped
+/// expressions.
+pub fn simplify_final(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
+    simplify_inner(typer, stmts, true);
+}
+
+fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) {
     // Casts are written while calls still say what they take: `Add` is
     // folded into a collection initializer that does not.
     crate::fit::fit_arguments(typer, stmts);
@@ -266,6 +277,9 @@ pub fn simplify(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
     rewrite_exprs(typer, stmts);
     free_iteration_variables(typer, stmts);
     drop_ref_unpins(typer, stmts);
+    if finalize {
+        unwrap_nullable_news(typer.ctx.resolver, stmts);
+    }
     crate::fit::fit_types(typer, stmts);
     unshare_pattern_variables(typer, stmts);
 }
@@ -6911,6 +6925,7 @@ fn span_over_data(resolver: Resolver<'_>, expr: &Expr) -> Option<Expr> {
 fn rewrite_exprs(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
     let resolver = typer.ctx.resolver;
     for stmt in stmts.iter_mut() {
+        fold_nullable_news_in_stmt(resolver, stmt);
         stmt.map_exprs(&mut |expr| rewrite_expr(typer, resolver, expr));
         // Filters carry their own block until folded.
         if let Stmt::Try { catches, .. } = stmt {
@@ -6924,6 +6939,212 @@ fn rewrite_exprs(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
         }
     }
     settle_statements(typer, stmts);
+}
+
+/// Unwraps `new Nullable<T>(v)` to `v` once propagation and `fold_nullable_news`
+/// have finished, preserving `(T?)v` where the nullable type itself matters
+/// (e.g. `??`, member access that could not be folded, or overloaded / generic
+/// call arguments where `T` vs `T?` affects overload resolution or inference).
+fn unwrap_nullable_news(resolver: Resolver<'_>, stmts: &mut [Stmt]) {
+    let is_nullable_new = |expr: &Expr| match expr {
+        Expr::New { ctor, args, .. }
+            if args.len() == 1
+                && matches!(&ctor.declaring, TypeSig::Generic { definition, .. }
+                    if matches!(definition.as_ref(), TypeSig::ValueType(token) | TypeSig::Class(token)
+                        if resolver.raw_name(*token).as_deref() == Some("System.Nullable`1"))) =>
+        {
+            Some((ctor.declaring.clone(), args[0].clone()))
+        }
+        _ => None,
+    };
+    for stmt in stmts.iter_mut() {
+        stmt.map_exprs_top_down(&mut |expr| {
+            // Keep `(T?)v` on `??` left operands so `3 ?? null` stays typed.
+            if let Expr::Binary(BinOp::Coalesce, left, _) = expr
+                && let Some((ty, value)) = is_nullable_new(left)
+            {
+                **left = Expr::Cast(ty, Box::new(value));
+            }
+            // Keep `(T?)v` when passing to an overloaded method/constructor or
+            // a generic/object parameter so `M((int?)5)` does not resolve to
+            // `M(int)` or infer `T = int`.
+            match expr {
+                Expr::Call { method, args, .. } => {
+                    let overloaded = resolver.is_overloaded(method);
+                    for (at, arg) in args.iter_mut().enumerate() {
+                        let needs_nullable_type = overloaded
+                            || matches!(
+                                method.sig.parameters.get(at),
+                                Some(TypeSig::MVar(_) | TypeSig::Var(_) | TypeSig::Object)
+                            );
+                        if needs_nullable_type && let Some((ty, value)) = is_nullable_new(arg) {
+                            *arg = Expr::Cast(ty, Box::new(value));
+                        }
+                    }
+                }
+                Expr::New { ctor, args, .. } => {
+                    let overloaded = resolver.is_overloaded(ctor);
+                    for (at, arg) in args.iter_mut().enumerate() {
+                        let needs_nullable_type = overloaded
+                            || matches!(
+                                ctor.sig.parameters.get(at),
+                                Some(TypeSig::Var(_) | TypeSig::Object)
+                            );
+                        if needs_nullable_type && let Some((ty, value)) = is_nullable_new(arg) {
+                            *arg = Expr::Cast(ty, Box::new(value));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // Keep `(T?)v` on any remaining nullable member receiver.
+            let receiver_opt = match expr {
+                Expr::Property {
+                    receiver: Some(receiver),
+                    ..
+                }
+                | Expr::Call {
+                    receiver: Some(receiver),
+                    ..
+                } => Some(receiver),
+                _ => None,
+            };
+            if let Some(receiver) = receiver_opt {
+                if let Expr::Unary(UnOp::AddressOf, inner) = receiver.as_mut()
+                    && let Some((ty, value)) = is_nullable_new(inner)
+                {
+                    **inner = Expr::Cast(ty, Box::new(value));
+                } else if let Some((ty, value)) = is_nullable_new(receiver) {
+                    **receiver = Expr::Cast(ty, Box::new(value));
+                }
+            }
+        });
+        stmt.map_exprs(&mut |expr| {
+            if let Some((_, value)) = is_nullable_new(expr) {
+                *expr = value;
+            }
+        });
+    }
+}
+
+/// Folds `new Nullable<T>(v).Value` / `.HasValue` / `.GetValueOrDefault(...)`
+/// (preserving side effects) and keeps `(T?)null` typed on direct
+/// `default(Nullable<T>)` receivers before bottom-up rewriting strips them.
+fn fold_nullable_news_in_stmt(resolver: Resolver<'_>, stmt: &mut Stmt) {
+    fn is_nullable_new<'a>(resolver: Resolver<'_>, expr: &'a Expr) -> Option<&'a Expr> {
+        let inner = match expr {
+            Expr::Unary(UnOp::AddressOf, inner) => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            Expr::New { ctor, args, .. }
+                if args.len() == 1
+                    && matches!(&ctor.declaring, TypeSig::Generic { definition, .. }
+                        if matches!(definition.as_ref(), TypeSig::ValueType(token) | TypeSig::Class(token)
+                            if resolver.raw_name(*token).as_deref() == Some("System.Nullable`1"))) =>
+            {
+                Some(&args[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn is_nullable_default(resolver: Resolver<'_>, expr: &Expr) -> Option<(TypeSig, TypeSig)> {
+        let inner = match expr {
+            Expr::Unary(UnOp::AddressOf, inner) => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            Expr::Default(
+                ty @ TypeSig::Generic {
+                    definition,
+                    arguments,
+                },
+            ) if arguments.len() == 1
+                && matches!(definition.as_ref(), TypeSig::ValueType(token) | TypeSig::Class(token)
+                    if resolver.raw_name(*token).as_deref() == Some("System.Nullable`1")) =>
+            {
+                Some((ty.clone(), arguments[0].clone()))
+            }
+            _ => None,
+        }
+    }
+
+    stmt.map_exprs_top_down(&mut |expr| {
+        if let Expr::Binary(BinOp::Coalesce, left, _) = expr
+            && let Some((ty, _)) = is_nullable_default(resolver, left)
+        {
+            **left = Expr::Cast(ty, Box::new(Expr::Null));
+            return;
+        }
+        let replacement = match expr {
+            Expr::Property {
+                receiver: Some(receiver),
+                name,
+                ..
+            } => {
+                if let Some(value) = is_nullable_new(resolver, receiver) {
+                    match name.as_str() {
+                        "Value" => Some(value.clone()),
+                        "HasValue" if value.is_pure() => Some(Expr::Bool(true)),
+                        _ => None,
+                    }
+                } else if let Some((nullable_ty, _)) = is_nullable_default(resolver, receiver) {
+                    match name.as_str() {
+                        "HasValue" => Some(Expr::Bool(false)),
+                        _ => {
+                            let cast_null = Expr::Cast(nullable_ty, Box::new(Expr::Null));
+                            if let Expr::Unary(UnOp::AddressOf, inner) = receiver.as_mut() {
+                                **inner = cast_null;
+                            } else {
+                                **receiver = cast_null;
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Call {
+                receiver: Some(receiver),
+                method,
+                args,
+            } => {
+                if let Some(value) = is_nullable_new(resolver, receiver) {
+                    match (method.name.as_str(), args.len()) {
+                        ("get_Value" | "GetValueOrDefault", 0) => Some(value.clone()),
+                        ("GetValueOrDefault", 1) if args[0].is_pure() => Some(value.clone()),
+                        ("get_HasValue", 0) if value.is_pure() => Some(Expr::Bool(true)),
+                        _ => None,
+                    }
+                } else if let Some((nullable_ty, inner_ty)) =
+                    is_nullable_default(resolver, receiver)
+                {
+                    match (method.name.as_str(), args.len()) {
+                        ("get_HasValue", 0) => Some(Expr::Bool(false)),
+                        ("GetValueOrDefault", 0) => Some(Expr::Default(inner_ty)),
+                        ("GetValueOrDefault", 1) => Some(args[0].clone()),
+                        _ => {
+                            let cast_null = Expr::Cast(nullable_ty, Box::new(Expr::Null));
+                            if let Expr::Unary(UnOp::AddressOf, inner) = receiver.as_mut() {
+                                **inner = cast_null;
+                            } else {
+                                **receiver = cast_null;
+                            }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(next) = replacement {
+            *expr = next;
+        }
+    });
 }
 
 /// The statement-level rewrites of `rewrite_exprs`, in nested blocks too;
@@ -7140,13 +7361,16 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         {
             Some(Expr::NewOf(method.type_args[0].clone()))
         }
-        // `a.GetValueOrDefault(5)` is how `a ?? 5` compiles for an `int?`.
+        // `a.GetValueOrDefault(5)` is how `a ?? 5` compiles for an `int?`,
+        // only when the fallback is pure (otherwise `??` would skip its side
+        // effects when `a` has a value).
         Expr::Call {
             method,
             receiver: Some(receiver),
             args,
         } if method.name == "GetValueOrDefault"
             && args.len() == 1
+            && args[0].is_pure()
             && resolver.is_nullable(&method.declaring) =>
         {
             let receiver = match receiver.as_ref() {
@@ -7295,14 +7519,6 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
                 crate::fit::fit_value(typer, &mut inner, ty);
             }
             Some(inner)
-        }
-        Expr::New { ctor, args, .. }
-            if args.len() == 1
-                && matches!(&ctor.declaring, TypeSig::Generic { definition, .. }
-                    if matches!(definition.as_ref(), TypeSig::ValueType(token) | TypeSig::Class(token)
-                        if resolver.raw_name(*token).as_deref() == Some("System.Nullable`1"))) =>
-        {
-            Some(args[0].clone())
         }
         Expr::Default(TypeSig::Generic { definition, .. })
             if matches!(definition.as_ref(), TypeSig::ValueType(token) | TypeSig::Class(token)

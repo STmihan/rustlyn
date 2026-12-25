@@ -21,6 +21,7 @@ rustlyn-ide = { path = "crates/rustlyn-ide", version = "0.0.1" }
 rustlyn-ffi = { path = "crates/rustlyn-ffi", version = "0.0.1" }
 rustlyn-decompile = { path = "crates/rustlyn-decompile", version = "0.0.1" }
 rustlyn-analyzer = { path = "crates/rustlyn-analyzer", version = "0.0.1" }
+rustlyn-lsp = { path = "crates/rustlyn-lsp", version = "0.0.1" }
 
 [workspace.lints.rust]
 missing_debug_implementations = "warn"

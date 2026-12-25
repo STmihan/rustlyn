@@ -765,31 +765,39 @@ pub fn machine_body<'a>(
         };
         token.table() == table::TYPE_DEF && token.row() == machine_type
     };
-    for stmt in &mut stmts {
-        stmt.map_exprs(&mut |e| {
-            if let Expr::Field {
-                receiver: Some(_),
-                field,
-            } = e
-                && is_machine_field(field)
-            {
-                match roles.get(&field.name) {
-                    Some(Role::This) => *e = Expr::This,
-                    Some(Role::Parameter(at)) => *e = Expr::Arg(*at),
-                    _ => {
-                        if let Some(local) = field_locals.get(&field.name) {
-                            *e = Expr::Local(*local);
+    let rewrite_machine_fields = |stmts: &mut [Stmt]| {
+        for stmt in stmts.iter_mut() {
+            stmt.map_exprs(&mut |e| {
+                if let Expr::Field {
+                    receiver: Some(_),
+                    field,
+                } = e
+                    && is_machine_field(field)
+                {
+                    match roles.get(&field.name) {
+                        Some(Role::This) => *e = Expr::This,
+                        Some(Role::Parameter(at)) => *e = Expr::Arg(*at),
+                        _ => {
+                            if let Some(local) = field_locals.get(&field.name) {
+                                *e = Expr::Local(*local);
+                            }
                         }
                     }
                 }
-            }
-        });
-    }
+            });
+        }
+    };
+    rewrite_machine_fields(&mut stmts);
     drop_unread_machine_copies(&mut stmts);
     crate::simplify::simplify(&typer, &mut stmts);
+    // Method-group delegate caches (`<>O.<0>__M ?? (<>O.<0>__M = M)`) only
+    // fold into coalescing expressions during `simplify`, so inline closures
+    // once more afterwards as `decompile_body` does.
+    crate::closures::inline(&typer, options, &mut stmts);
+    rewrite_machine_fields(&mut stmts);
     drop_final_clears(&mut stmts, &field_locals);
     drop_dead_clears(&mut stmts, &field_locals);
-    crate::simplify::simplify(&typer, &mut stmts);
+    crate::simplify::simplify_final(&typer, &mut stmts);
     if machine.kind == Kind::Iterator {
         yield_breaks(&mut stmts);
     }
