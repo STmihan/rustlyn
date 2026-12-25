@@ -46,7 +46,8 @@ impl Drop for TempDir {
 
 /// Builds a tiny real Roslyn `IIncrementalGenerator` DLL into `dir/testgen/` that
 /// generates `public const string GeneratedTag = "<ClassName>";` for every
-/// partial class marked with `[AutoTag]`.
+/// partial class marked with `[AutoTag]`, and one named as Unity's generator of
+/// the list of scripts, whose output nobody should see.
 fn build_test_generator_dll(dir: &TempDir) -> PathBuf {
     dir.write(
         "testgen/NuGet.config",
@@ -101,6 +102,18 @@ public sealed class AutoTagGenerator : IIncrementalGenerator
                 name + ".AutoTag.g.cs",
                 "public partial class " + name + " { public const string GeneratedTag = \"" + name + "\"; }\n");
         });
+    }
+}
+
+namespace Unity.MonoScriptGenerator
+{
+    // By the name of the one Unity adds to every assembly, which the host leaves out.
+    [Generator(LanguageNames.CSharp)]
+    public sealed class MonoScriptInfoGenerator : IIncrementalGenerator
+    {
+        public void Initialize(IncrementalGeneratorInitializationContext context) =>
+            context.RegisterPostInitializationOutput(static c =>
+                c.AddSource("AssemblyMonoScriptTypes.generated.cs", "internal class Listed { }"));
     }
 }
 "#,
@@ -215,6 +228,11 @@ fn genhost_load_update_content_diff_non_locking_and_unload() {
         std::fs::read_to_string(&gen_file)
             .expect("read generated")
             .contains("GeneratedTag = \"Foo\"")
+    );
+
+    assert!(
+        !out_dir.join("MonoScriptInfoGenerator").exists(),
+        "Unity's list of scripts is not generated"
     );
 
     // 2. Verify analyzer DLL is NOT locked on Windows while loaded in collectible ALC.

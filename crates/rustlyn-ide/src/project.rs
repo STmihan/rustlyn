@@ -1923,6 +1923,18 @@ fn dlls_in(directory: &Path) -> Vec<PathBuf> {
 const GENERATED_CACHE_MAGIC: &[u8] = b"rln-gen-1";
 const GENERATED_CACHE_VERSION: u32 = 1;
 
+/// The file one of Unity's own generators writes into every assembly: which
+/// scripts it is made of and which types each declares, for the editor to
+/// read from the built assembly.
+///
+/// It declares one internal class that no code names, and lists every type
+/// of the assembly twice, in comments and as arrays of bytes — for an
+/// assembly of twenty thousand scripts that is a file of 22 MB, parsed on
+/// every compile and in every search for a type it mentions. Nothing the
+/// IDE answers is in it, so it is not compiled here. Hot reload builds the
+/// assembly the editor runs from a folder of its own and keeps the file.
+const UNITY_SCRIPT_LIST: &str = "AssemblyMonoScriptTypes.generated.cs";
+
 /// Where Unity leaves what its source generators wrote.
 ///
 /// Unity runs the generators itself, on every script compilation, and does
@@ -2105,6 +2117,8 @@ fn write_generated_cache(
 /// it runs on would declare everything in it as many times. The same text
 /// is kept once; different text declaring the same name in two assemblies
 /// is not told apart, and shows as the duplicate it would be in one.
+///
+/// [`UNITY_SCRIPT_LIST`] is left out.
 fn unity_generated_files(folders: &[PathBuf], cache_dir: Option<&Path>) -> GeneratedListing {
     let seeds: Vec<(PathBuf, usize, u8)> = folders
         .iter()
@@ -2123,7 +2137,11 @@ fn unity_generated_files(folders: &[PathBuf], cache_dir: Option<&Path>) -> Gener
                 // may be called anything.
                 return depth < 8;
             }
-            if path.extension().is_some_and(|extension| extension == "cs") {
+            if path.extension().is_some_and(|extension| extension == "cs")
+                && path
+                    .file_name()
+                    .is_none_or(|name| name != UNITY_SCRIPT_LIST)
+            {
                 let is_regular = entry.file_type().is_ok_and(|kind| kind.is_file());
                 local.push((path, entry_stamp(entry, is_regular)));
             }
@@ -3293,6 +3311,27 @@ mod tests {
                 .join("Library/Bee/artifacts/1900b0aE.dag/Game.gen/Player.Health.g.cs")
         ));
         assert!(!is_generated(&folders, &dir.0.join("Assets/Player.cs")));
+    }
+
+    /// Only where generators write: a script of that name is a script.
+    #[test]
+    fn unitys_list_of_scripts_is_not_compiled() {
+        let dir = TempDir::new("scriptlist");
+        unity_with_generated_code(&dir);
+        let list =
+            "// Types: Player\ninternal class UnitySourceGeneratedAssemblyMonoScriptTypes_v1 { }\n";
+        for folder in ["Temp/GeneratedCode/Game/MonoScriptInfoGenerator", "Assets"] {
+            dir.write(&format!("{folder}/{UNITY_SCRIPT_LIST}"), list);
+        }
+        let script = dir.0.join("Assets").join(UNITY_SCRIPT_LIST);
+        let project = Project::discover(&dir.0, &[]);
+        let files = compiled_files(&project, std::slice::from_ref(&script));
+        let lists: Vec<&PathBuf> = files
+            .iter()
+            .filter(|path| path.ends_with(UNITY_SCRIPT_LIST))
+            .collect();
+        assert_eq!(lists, [&script]);
+        assert!(files.iter().any(|path| path.ends_with("Registry.g.cs")));
     }
 
     #[test]
