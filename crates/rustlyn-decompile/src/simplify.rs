@@ -225,11 +225,16 @@ pub fn simplify_final(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
     simplify_inner(typer, stmts, true);
 }
 
+/// How often the passes go over a body: each may open the way for one that
+/// ran before it, and most bodies are done after two rounds.
+const ROUNDS: usize = 4;
+
 fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) {
     // Casts are written while calls still say what they take: `Add` is
     // folded into a collection initializer that does not.
     crate::fit::fit_arguments(typer, stmts);
-    for _ in 0..4 {
+    for _ in 0..ROUNDS {
+        let before = stmts.clone();
         rewrite_exprs(typer, stmts);
         let mut reads = Uses {
             slots: slot_reads(typer, stmts),
@@ -251,6 +256,10 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
         // using's resource is not a temporary.
         forward_local_copies(typer, stmts);
         drop_dead_slots(typer, stmts);
+        // The next round would find what this one did.
+        if *stmts == before {
+            break;
+        }
     }
     if fold_null_conditional_tail(stmts) {
         rewrite_exprs(typer, stmts);
