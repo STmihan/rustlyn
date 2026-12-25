@@ -2336,18 +2336,24 @@ mod tests {
             "Temp/GeneratedCode/Assembly-CSharp/Game.g.cs",
             "partial class Game { void Made() {} }",
         );
+        let hosts = dir.write(
+            "Library/Rustlyn/Generated/Assembly-CSharp/Game.g.cs",
+            "partial class Game { void Made() {} }",
+        );
         dir.write(
             "Library/PilotHot/generated/Game.g.cs",
             "partial class Game { void Made() {} }",
         );
         let session = Session::new(&dir.0, None, Vec::new());
-        session.reindex(&[game.clone(), unitys.clone()]);
+        // As the server compiles: what its host wrote is on disk, and read.
+        session.trust_generated_code();
+        session.reindex(&[game.clone(), unitys.clone(), hosts.clone()]);
         *session.hot_generated.write().expect("not poisoned") =
             Some(dir.0.join("Library/PilotHot/generated"));
         let compiled = session.compile(&[]);
         assert_eq!(
             compiled.files, 2,
-            "the game and hot reload's copy of what was generated, not Unity's too"
+            "the game and hot reload's copy of what was generated, not Unity's or the host's too"
         );
     }
 

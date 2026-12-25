@@ -2030,11 +2030,11 @@ const UNITY_SCRIPT_LIST: &str = "AssemblyMonoScriptTypes.generated.cs";
 /// Where Unity leaves what its source generators wrote.
 ///
 /// Unity runs the generators itself, on every script compilation, and does
-/// not commit their output anywhere a project file would name. What it does
-/// is hand the compiler a folder to write it to: `-generatedfilesout:` in
-/// the response files under `Library/Bee`, one per assembly. Where those say
-/// nothing, `Temp/GeneratedCode`, which is where Unity has put it all along.
-/// Both are read; a folder that is not there is simply empty.
+/// not commit their output anywhere a project file would name. What some
+/// versions do is hand the compiler a folder to write it to:
+/// `-generatedfilesout:` in the response files under `Library/Bee`, one per
+/// assembly, or `Temp/GeneratedCode` where those say nothing. Both are read;
+/// a folder that is not there is simply empty.
 fn unity_generated_folders(unity: &Path) -> Vec<PathBuf> {
     let mut folders = vec![unity.join("Temp/GeneratedCode")];
     let mut responses = Vec::new();

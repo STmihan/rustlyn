@@ -44,7 +44,9 @@ question before working: did the inputs change? First `stat`: length and modific
 time, without reading. If those moved, the file is read and hashed, and **a matching
 hash counts as unchanged**: `git checkout` there and back rewrites timestamps on files
 whose content is the same, and that should cost a read, not a reparse. Then the cache
-directory from the previous run. Only then the work.
+directory from the previous run. Only then the work. The outlines of all the files of a
+project are one file there, `outlines.bin`, written again without those of files that are
+gone; a session keeps no second copy of them in memory.
 
 ## What to compile
 
@@ -109,7 +111,9 @@ the compilation, so go to definition, references and completion work on them. Te
 written for several assemblies is taken once, and never edited: `rln_is_generated` tells
 the editor to open such a file read-only, no edit (rename, light bulb, Fix All) goes into
 it, and something declared only there cannot be renamed, as in Roslyn. Freshness is
-Unity's: new generated code appears after Unity recompiles scripts.
+Unity's: new generated code appears after Unity recompiles scripts. One file is left
+out, `AssemblyMonoScriptTypes.generated.cs`: Unity's list of an assembly's scripts, which
+no code names and which is parsed for nothing.
 
 Not every Unity leaves that output (2022.3 writes neither), and Unity deletes `Temp/`
 when it quits. There are two ways to cover those assemblies:
@@ -117,8 +121,10 @@ when it quits. There are two ways to cover those assemblies:
 * **Out-of-process Roslyn source generators (`tools/genhost`):** `rustlyn-lsp` drives
   the .NET 8 [`rustlyn-genhost`](../tools/genhost/README.md) sidecar, which executes the
   project's real Roslyn `ISourceGenerator`/`IIncrementalGenerator` DLLs from Unity
-  `.rsp` files or SDK `.csproj`/`obj/project.assets.json` and feeds the generated `.cs`
-  output into `Session` via `Folder` (see [lsp.md](lsp.md)).
+  `.rsp` files or SDK `.csproj`/`project.assets.json` and keeps the generated `.cs`
+  output in the project ([`rustlyn_ide::generated_code`](../crates/rustlyn-ide/src/generated_code.rs):
+  `Library/Rustlyn/Generated`, or `obj/.rustlyn/generated` outside Unity), where every
+  session reads it (see [lsp.md](lsp.md)).
 * **Built-in / host generators ([`rustlyn_ide::generators`](../crates/rustlyn-ide/src/generators.rs)):**
   for an assembly with no generated code on disk (or when `rustlyn-genhost` is not
   configured), a `SourceGenerator` reads the parsed files of the compilation and returns
@@ -132,6 +138,15 @@ when it quits. There are two ways to cover those assemblies:
   layout of `Temp/GeneratedCode` and of `csc -generatedfilesout:` run per assembly) and
   stands for every generator of the assemblies it has; generators for the host's own
   project come after it.
+
+Code kept in the project outlives the server that wrote it, so a session asks before it
+compiles any: an assembly's code is read while its `.rustlyn-stamp` is the hash of what
+the generators would be given now. Otherwise `Temp/GeneratedCode` is asked — with a stamp,
+the same question; without one it is Unity's own and is read — and where nothing fits, the
+session's generators run for the assembly. One place is read for each assembly, never two.
+A host that runs the real generators itself says so with `Session::trust_generated_code`,
+and gets the code on disk as it is: between a save and the generators' answer no stamp
+matches, and all of an assembly's generated code would be gone meanwhile.
 
 ```rust
 session.set_generators(
@@ -211,7 +226,8 @@ metadata references, and what it was built against (the project, assembly stamps
 Rustlyn build itself). `rln_load_compilation` streams it back without parsing trees:
 declarations and derivation/obsolete/priority tables are already populated, and a file's
 tree is parsed on demand into the bounded LRU cache under the same symbols, hence with
-the same offsets. The first `rln_compile` after loading validates files in batched
+the same offsets. Who derives from whom is found by parsing only the headers of types, cut
+out of each file, and not every file once more. The first `rln_compile` after loading validates files in batched
 per-directory metadata checks (`batch_stamps`) and, if nothing changed, returns
 `unchanged` and keeps what was loaded; subsequent body edits can update the reloaded
 compilation incrementally via `with_trees_replaced`. On Roslyn: a 57 MB snapshot, 0.7 s
