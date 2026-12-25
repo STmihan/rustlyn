@@ -855,7 +855,7 @@ const MODERN_SNIPPETS: &[&str] = &[
     "await t;",
     "finally",
     "await Task.Delay(1);",
-    "public static async IAsyncEnumerable<int> Count(int n, CancellationToken ct = default)",
+    "public static async IAsyncEnumerable<int> Count(int n, [EnumeratorCancellation] CancellationToken ct = default)",
     "for (int i = 0; i < n; i++)",
     "await Task.Delay(1, ct);",
     "yield return i;",

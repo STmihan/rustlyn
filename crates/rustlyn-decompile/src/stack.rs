@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rustlyn_metadata::body::{Body, Handler, Instruction, Value};
-use rustlyn_metadata::signature::TypeSig;
+use rustlyn_metadata::signature::{Blob, FunctionPointerSig, TypeSig};
 use rustlyn_metadata::{Token, table};
 
 use crate::ir::{BinOp, Cmp, Expr, Stmt, UnOp};
@@ -703,10 +703,13 @@ impl Reader<'_, '_> {
             }
             "calli" => {
                 let target = self.pop();
-                self.emit(Stmt::Comment(format!(
-                    "calli through {}",
-                    self.text(&target.expr)
-                )));
+                match self.pointed_signature(token) {
+                    Some(pointed) => self.call_pointer(target.expr, pointed),
+                    None => self.emit(Stmt::Comment(format!(
+                        "calli through {}",
+                        self.text(&target.expr)
+                    ))),
+                }
             }
             "jmp" => {
                 self.emit(Stmt::Comment("jmp".into()));
@@ -1464,6 +1467,56 @@ impl Reader<'_, '_> {
     }
 
     #[allow(clippy::too_many_lines)]
+    /// The signature a `calli` names, as the pointer's type.
+    fn pointed_signature(&self, token: Token) -> Option<FunctionPointerSig> {
+        let assembly = self.resolver().assembly;
+        let bytes = assembly.heaps().blob(assembly.row(token)?.number(0)).ok()?;
+        Some(FunctionPointerSig {
+            convention: *bytes.first()?,
+            returns_optional: Vec::new(),
+            signature: Blob::new(bytes).method_sig().ok()?,
+        })
+    }
+
+    /// A call through a function pointer, `p(x)`, which is written the way a
+    /// delegate's `Invoke` is.
+    fn call_pointer(&mut self, target: Expr, pointed: FunctionPointerSig) {
+        let signature = pointed.signature.clone();
+        let entries = self.pop_n(signature.parameters.len());
+        let mut args = Vec::with_capacity(entries.len());
+        for (entry, param) in entries.into_iter().zip(&signature.parameters) {
+            let mut expr = self.coerce(entry, param);
+            if matches!(param, TypeSig::ByRef(_))
+                && !matches!(expr, Expr::Unary(UnOp::AddressOf, _))
+            {
+                expr = Expr::unary(UnOp::AddressOf, expr);
+            }
+            args.push(expr);
+        }
+        let returns = signature.returns.clone();
+        let call = Expr::Call {
+            method: crate::names::MethodRef {
+                token: Token(0),
+                name: "Invoke".into(),
+                declaring: TypeSig::FunctionPointer(Box::new(pointed)),
+                sig: signature,
+                type_args: Vec::new(),
+                out_params: Vec::new(),
+                param_names: Vec::new(),
+                param_defaults: Vec::new(),
+                is_extension: false,
+                is_virtual: false,
+            },
+            receiver: Some(Box::new(target)),
+            args,
+        };
+        if returns == TypeSig::Void {
+            self.emit(Stmt::Expr(call));
+        } else {
+            self.push(call, returns);
+        }
+    }
+
     fn call(&mut self, token: Token, creating: bool, is_virtual: bool, constrained: Option<Token>) {
         let Some(mut method) = self.resolver().method_ref(token) else {
             self.emit(Stmt::Comment(format!("call to {token:?}")));
@@ -1483,6 +1536,13 @@ impl Reader<'_, '_> {
                 _ => false,
             };
             if !method.sig.instance || is_object_declaring {
+                // What the interface's own type arguments stand for goes with
+                // its name.
+                let of_interface = |ty: &TypeSig| substitute(ty, &method.declaring, &[]);
+                let returns = of_interface(&method.sig.returns);
+                let parameters = method.sig.parameters.iter().map(of_interface).collect();
+                method.sig.returns = returns;
+                method.sig.parameters = parameters;
                 method.declaring = self.resolver().token_sig(constrained);
             }
         }
@@ -1534,6 +1594,23 @@ impl Reader<'_, '_> {
                     .raw_name(*token)
                     .is_some_and(|raw| raw.starts_with("System.ValueTuple`"))
             {
+                // The eighth holds the rest of a longer one.
+                if args.len() == 8 {
+                    if !matches!(args[7], Expr::Tuple(_)) {
+                        self.push(
+                            Expr::New {
+                                ctor: method,
+                                args,
+                                initializer: Vec::new(),
+                            },
+                            ty,
+                        );
+                        return;
+                    }
+                    if let Some(Expr::Tuple(rest)) = args.pop() {
+                        args.extend(rest);
+                    }
+                }
                 self.push(Expr::Tuple(args), ty);
                 return;
             }

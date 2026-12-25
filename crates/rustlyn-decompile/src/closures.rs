@@ -26,6 +26,10 @@ use crate::{Options, decompile_body};
 pub struct Consumed {
     pub methods: HashSet<u32>,
     pub types: HashSet<u32>,
+    /// The types of the compiler's a body still names once all that could be
+    /// was folded, with the method whose body it is: they are written however
+    /// little is left of them, if that method is.
+    pub named: HashSet<(u32, u32)>,
     /// The lifted methods being folded right now, so that one calling
     /// itself is folded once rather than without end.
     pub in_progress: HashSet<u32>,
@@ -70,6 +74,7 @@ pub fn inline(typer: &Typer<'_, '_>, options: &Options, stmts: &mut Vec<Stmt>) {
         displays: HashMap::new(),
         aliases: HashMap::new(),
         local_functions: Vec::new(),
+        static_functions: HashSet::new(),
         next_lambda: 0,
         changed: false,
     };
@@ -77,7 +82,12 @@ pub fn inline(typer: &Typer<'_, '_>, options: &Options, stmts: &mut Vec<Stmt>) {
     pass.absorb_field_stores(stmts);
     pass.absorb_aliases(stmts);
     pass.rewrite(stmts);
-    let functions = std::mem::take(&mut pass.local_functions);
+    let mut functions = std::mem::take(&mut pass.local_functions);
+    for (row, function) in &mut functions {
+        if let Stmt::LocalFunction { declared, .. } = function {
+            declared.is_static |= pass.static_functions.contains(row);
+        }
+    }
     if !functions.is_empty() {
         // Declared at the end of the body, before its final `return`.
         let at = if matches!(stmts.last(), Some(Stmt::Return(None))) {
@@ -121,6 +131,9 @@ struct Pass<'p, 'c, 'a> {
     aliases: HashMap<u16, Expr>,
     /// Local functions folded back, by method row, in order of first call.
     local_functions: Vec<(u32, Stmt)>,
+    /// The local functions a delegate is cached of, which are the `static`
+    /// ones.
+    static_functions: HashSet<u32>,
     next_lambda: u32,
     changed: bool,
 }
@@ -364,6 +377,11 @@ impl Pass<'_, '_, '_> {
                 if method_group_cache && let Some(row) = self.cache_class_row(&field.declaring) {
                     self.options.consumed.borrow_mut().types.insert(row);
                 }
+                if let Expr::Delegate { method, .. } = value.as_ref()
+                    && let Some(row) = self.own_method_row(method)
+                {
+                    self.static_functions.insert(row);
+                }
                 let value = (**value).clone();
                 *expr = value;
                 self.changed = true;
@@ -596,6 +614,13 @@ impl Pass<'_, '_, '_> {
             .method_ref(Token::new(table::METHOD_DEF, method_row))
             .map(|method| method.out_params)
             .unwrap_or_default();
+        let mut declared =
+            crate::members::declared_of(self.resolver, method_row, &inner.ctx.generics);
+        let mut at = 0;
+        declared.params.retain(|_| {
+            at += 1;
+            !display_args.contains(&(at - 1))
+        });
         let mut arg_map: HashMap<u16, Expr> = HashMap::new();
         for (at, ty) in inner.ctx.params.iter().enumerate() {
             if display_args.contains(&at) {
@@ -687,6 +712,7 @@ impl Pass<'_, '_, '_> {
                     .to_vec(),
                 params,
                 outs,
+                declared: Box::new(declared),
                 returns,
                 constraints: crate::members::constraint_clauses(
                     self.resolver,
@@ -895,6 +921,11 @@ impl Pass<'_, '_, '_> {
             id,
             params,
             outs,
+            declared: Box::new(crate::members::declared_of(
+                self.resolver,
+                method_row,
+                &self.typer.ctx.generics,
+            )),
             body: Box::new(body),
         })
     }

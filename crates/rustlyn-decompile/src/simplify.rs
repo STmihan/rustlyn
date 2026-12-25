@@ -239,7 +239,7 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
         // may sit in different branches.
         propagate_slot_copies(stmts, &reads);
         propagate_immutable_locals(typer, stmts, &reads);
-        drop_dead_local_stores(stmts, &reads);
+        drop_dead_local_stores(typer, stmts, &reads);
         simplify_block(typer, stmts, &reads);
         // After the statements are folded: a foreach's element or a
         // using's resource is not a temporary.
@@ -278,6 +278,7 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
     free_iteration_variables(typer, stmts);
     drop_ref_unpins(typer, stmts);
     if finalize {
+        name_clones(stmts);
         unwrap_nullable_news(typer.ctx.resolver, stmts);
     }
     crate::fit::fit_types(typer, stmts);
@@ -1414,7 +1415,7 @@ fn simplify_block(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, reads: &Uses) {
         changed |= fold_parallel_ternaries(stmts);
         changed |= inline_place_refs(typer, stmts);
         changed |= inline_span_temps(typer, stmts);
-        changed |= fold_increments(stmts, reads);
+        changed |= fold_increments(typer, stmts, reads);
         changed |= fold_assignment_expressions(stmts, reads);
         changed |= hoist_invoked_lambdas(typer, stmts);
         changed |= inline_slots(typer, stmts, reads);
@@ -1446,7 +1447,7 @@ fn simplify_block(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, reads: &Uses) {
         changed |= fold_coalesce_assignment_temps(stmts, reads);
         changed |= fold_null_conditional_returns(stmts);
         changed |= drop_else_after_exit(stmts);
-        changed |= fold_compound(stmts);
+        changed |= fold_compound(typer, stmts);
         changed |= fold_return_locals(stmts);
         changed |= merge_try_finally(stmts);
     }
@@ -3035,6 +3036,30 @@ fn default_of(ty: &TypeSig) -> Expr {
     }
 }
 
+/// A record copied with nothing changed is `r with { }`: the method that
+/// copies it has a name C# cannot say.
+fn name_clones(stmts: &mut [Stmt]) {
+    for stmt in stmts.iter_mut() {
+        stmt.map_exprs(&mut |e| {
+            if let Expr::Call {
+                method,
+                receiver: Some(receiver),
+                args,
+            } = e
+                && method.name == "<Clone>$"
+                && args.is_empty()
+                && !matches!(receiver.as_ref(), Expr::Base)
+            {
+                let source = std::mem::replace(receiver.as_mut(), Expr::Null);
+                *e = Expr::With {
+                    source: Box::new(source),
+                    initializer: Vec::new(),
+                };
+            }
+        });
+    }
+}
+
 /// `t = new C(); t.A = 1; t.B = 2;` becomes `t = new C { A = 1, B = 2 }`.
 fn fold_object_initializers(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) -> bool {
     let mut changed = false;
@@ -4254,14 +4279,26 @@ fn propagate_immutable_locals(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses
             crate::fit::fit_value(typer, value, &ty);
         }
     }
-    fn apply(stmts: &mut Vec<Stmt>, values: &HashMap<u16, Expr>) {
+    fn apply(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, values: &HashMap<u16, Expr>) {
         stmts.retain(|stmt| {
             !matches!(assignment(stmt), Some((Expr::Local(local), _)) if values.contains_key(local))
         });
         for stmt in stmts.iter_mut() {
             for block in stmt.blocks_mut() {
-                apply(block, values);
+                apply(typer, block, values);
             }
+            // A `null` that is converted is converted from its type.
+            stmt.map_exprs_top_down(&mut |e| {
+                if let Expr::Cast(to, inner) = e
+                    && let Expr::Local(local) = inner.as_ref()
+                    && values.get(local) == Some(&Expr::Null)
+                    && let Some(from) = typer.type_of(inner)
+                    && from != TypeSig::Object
+                    && from != *to
+                {
+                    **inner = Expr::Cast(from, Box::new(Expr::Null));
+                }
+            });
             stmt.map_exprs(&mut |e| {
                 if let Expr::Local(local) = e
                     && let Some(value) = values.get(local)
@@ -4271,7 +4308,7 @@ fn propagate_immutable_locals(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses
             });
         }
     }
-    apply(stmts, &values);
+    apply(typer, stmts, &values);
     true
 }
 
@@ -4956,29 +4993,87 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
 
 /// A store of a pure value into a local nothing ever reads is dropped:
 /// the compiler's temporary for a value the source discarded.
-fn drop_dead_local_stores(stmts: &mut Vec<Stmt>, uses: &Uses) {
-    fn prune(stmts: &mut Vec<Stmt>, uses: &Uses) {
+fn drop_dead_local_stores(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses: &Uses) {
+    fn prune(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses: &Uses) {
         stmts.retain(|stmt| {
             !matches!(assignment(stmt), Some((Expr::Local(local), value))
-                if matches!(uses.locals.get(local), Some((_, 0, false))) && value.is_pure())
+                if matches!(uses.locals.get(local), Some((_, 0, false)))
+                    && value.is_pure()
+                    && !calls_operator(typer, value))
         });
         for stmt in stmts.iter_mut() {
             for block in stmt.blocks_mut() {
-                prune(block, uses);
+                prune(typer, block, uses);
             }
         }
     }
-    prune(stmts, uses);
+    prune(typer, stmts, uses);
+}
+
+/// Whether an operator somebody declared runs in the expression, a
+/// conversion included: it may do anything.
+fn calls_operator(typer: &Typer<'_, '_>, expr: &Expr) -> bool {
+    let resolver = typer.ctx.resolver;
+    let declares = |ty: &TypeSig, names: &[&str]| {
+        resolver.as_primitive(ty).is_none()
+            && names.iter().any(|name| resolver.declares_method(ty, name))
+    };
+    let mut found = false;
+    expr.walk(&mut |e| match e {
+        Expr::Cast(to, inner) => {
+            let conversions = ["op_Implicit", "op_Explicit"];
+            let from = typer.type_of(inner);
+            found |= from.as_ref() != Some(to)
+                && (declares(to, &conversions)
+                    || from.is_some_and(|from| declares(&from, &conversions)));
+        }
+        Expr::Unary(UnOp::Neg | UnOp::Plus | UnOp::BitNot | UnOp::Not, inner)
+        | Expr::Binary(_, inner, _)
+        | Expr::Compare { left: inner, .. } => {
+            found |= typer.type_of(inner).is_some_and(|ty| {
+                resolver.as_primitive(&ty).is_none()
+                    && !matches!(ty, TypeSig::String | TypeSig::Object)
+                    && resolver.enum_underlying(&ty).is_none()
+                    && matches!(
+                        ty,
+                        TypeSig::Class(_) | TypeSig::ValueType(_) | TypeSig::Generic { .. }
+                    )
+                    && !matches!(e, Expr::Compare { right, .. } if **right == Expr::Null)
+            });
+        }
+        _ => {}
+    });
+    found
+}
+
+/// Whether an increment of a value of this type is done by an operator of
+/// its own that changes it in place.
+fn increments_in_place(typer: &Typer<'_, '_>, target: &Expr) -> bool {
+    typer.type_of(target).is_some_and(|ty| {
+        let ty = match ty {
+            TypeSig::ByRef(inner) => *inner,
+            other => other,
+        };
+        ["op_IncrementAssignment", "op_DecrementAssignment"]
+            .iter()
+            .any(|name| typer.ctx.resolver.declares_method(&ty, name))
+    })
 }
 
 /// `s = x; x++; use(s)` is `use(x++)`, and `x++; s = x; use(s)` is
 /// `use(++x)`.
-fn fold_increments(stmts: &mut Vec<Stmt>, uses: &Uses) -> bool {
+fn fold_increments(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses: &Uses) -> bool {
     let mut changed = false;
     let mut index = 0;
     while index + 2 < stmts.len() {
         let step = |stmt: &Stmt| -> Option<(Expr, i64)> {
             match stmt {
+                // `x++` for its value is the static operator, not this one.
+                Stmt::Expr(Expr::Increment { target, .. })
+                    if increments_in_place(typer, target) =>
+                {
+                    None
+                }
                 Stmt::Expr(Expr::Increment { target, delta, .. }) => {
                     Some(((**target).clone(), *delta))
                 }
@@ -6463,7 +6558,7 @@ fn drop_else_after_exit(stmts: &mut Vec<Stmt>) -> bool {
 }
 
 /// `x = x + 1` is `x++`, `x = x + e` is `x += e`.
-fn fold_compound(stmts: &mut [Stmt]) -> bool {
+fn fold_compound(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) -> bool {
     let mut changed = false;
     for stmt in stmts.iter_mut() {
         let Stmt::Expr(expr) = stmt else {
@@ -6488,10 +6583,23 @@ fn fold_compound(stmts: &mut [Stmt]) -> bool {
                 _ => None,
             }
         {
-            *expr = Expr::Increment {
-                target: target.clone(),
-                delta,
-                postfix: false,
+            // Beside an operator that works in place, the static one is
+            // taken only where the old value is wanted.
+            *expr = if increments_in_place(typer, target) {
+                Expr::assign(
+                    Expr::Raw("_".into()),
+                    Expr::Increment {
+                        target: target.clone(),
+                        delta,
+                        postfix: true,
+                    },
+                )
+            } else {
+                Expr::Increment {
+                    target: target.clone(),
+                    delta,
+                    postfix: false,
+                }
             };
             changed = true;
             continue;
@@ -6545,7 +6653,13 @@ fn drop_dead_slots(stmts: &mut Vec<Stmt>) {
                     stmts.remove(index);
                     continue;
                 }
-                let value = value.clone();
+                // A lambda has no type of its own: the discard says it.
+                let value = match value {
+                    Expr::Delegate { ty, .. } => {
+                        Expr::OperatorCast(ty.clone(), Box::new(value.clone()))
+                    }
+                    other => other.clone(),
+                };
                 stmts[index] = Stmt::Expr(value);
             }
             for block in stmts[index].blocks_mut() {
@@ -6922,11 +7036,87 @@ fn span_over_data(resolver: Resolver<'_>, expr: &Expr) -> Option<Expr> {
 }
 
 /// Expression-level rewrites, applied everywhere.
+/// Whether a value put in a box has to be made the box's type first: on the
+/// stack a `bool` and a `char` are numbers, and `ulong.MaxValue` is `-1`.
+fn boxes_apart(ty: &TypeSig, value: &Expr) -> bool {
+    match ty {
+        TypeSig::Boolean | TypeSig::Char => true,
+        TypeSig::UInt32 | TypeSig::UInt64 => {
+            matches!(value, Expr::Int(n) | Expr::Long(n) if *n < 0)
+        }
+        _ => false,
+    }
+}
+
+/// Keeps the type a value goes by where a conversion or an operator reads it,
+/// before a box or a `default(T?)` is written as the bare value: unboxing a
+/// boxed `int` as a `long` throws, and converting the `int` does not.
+fn keep_types(resolver: Resolver<'_>, expr: &mut Expr) {
+    let as_object = |side: &mut Expr| {
+        if let Expr::Box(_, inner) = side {
+            let inner = std::mem::replace(inner.as_mut(), Expr::Null);
+            *side = Expr::Cast(TypeSig::Object, Box::new(inner));
+        }
+    };
+    match expr {
+        Expr::Cast(to, inner) => match inner.as_mut() {
+            Expr::Box(from, _) => {
+                let is_same = from == to
+                    || (resolver.is_nullable(to)
+                        && matches!(to, TypeSig::Generic { arguments, .. }
+                            if arguments.first() == Some(from)));
+                if resolver.is_value_type(to) && !is_same {
+                    as_object(inner);
+                }
+            }
+            Expr::Default(from) if resolver.is_nullable(from) && from != to => {
+                let from = from.clone();
+                **inner = Expr::Cast(from, Box::new(Expr::Null));
+            }
+            _ => {}
+        },
+        Expr::Binary(op, left, right)
+            if !matches!(
+                op,
+                BinOp::Coalesce | BinOp::LogicalAnd | BinOp::LogicalOr | BinOp::Add
+            ) =>
+        {
+            as_object(left);
+            as_object(right);
+        }
+        _ => {}
+    }
+}
+
 fn rewrite_exprs(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
     let resolver = typer.ctx.resolver;
     for stmt in stmts.iter_mut() {
         fold_nullable_news_in_stmt(resolver, stmt);
+        stmt.map_exprs_top_down(&mut |expr| keep_types(resolver, expr));
+        // What an `object` variable is given stays boxed: moved to where the
+        // variable is read, its type is what an unboxing goes by.
+        let boxed = match stmt {
+            Stmt::Expr(Expr::Assign(target, value)) => match (target.as_ref(), value.as_mut()) {
+                (Expr::Local(_) | Expr::Slot(_), Expr::Box(ty, inner)) => {
+                    let ty = ty.clone();
+                    let inner = std::mem::replace(inner.as_mut(), Expr::Null);
+                    **value = inner;
+                    Some(ty)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
         stmt.map_exprs(&mut |expr| rewrite_expr(typer, resolver, expr));
+        if let Some(ty) = boxed
+            && let Stmt::Expr(Expr::Assign(_, value)) = stmt
+        {
+            let mut inner = std::mem::replace(value.as_mut(), Expr::Null);
+            if boxes_apart(&ty, &inner) {
+                crate::fit::fit_value(typer, &mut inner, &ty);
+            }
+            **value = Expr::Box(ty, Box::new(inner));
+        }
         // Filters carry their own block until folded.
         if let Stmt::Try { catches, .. } = stmt {
             for catch in catches {
@@ -7305,6 +7495,21 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         *expr = taken;
         return;
     }
+    // `null?.M()` is nothing.
+    if let Expr::Call {
+        method,
+        receiver: Some(receiver),
+        ..
+    } = expr
+        && let Expr::MaybeNull(inner) = receiver.as_ref()
+        && matches!(inner.as_ref(), Expr::Null)
+        && !resolver.is_value_type(&method.sig.returns)
+        && method.sig.returns != TypeSig::Void
+    {
+        let ty = substitute(&method.sig.returns, &method.declaring, &method.type_args);
+        *expr = Expr::Cast(ty, Box::new(Expr::Null));
+        return;
+    }
     // `null ?? b` is `b`.
     if let Expr::Binary(BinOp::Coalesce, left, right) = expr
         && matches!(left.as_ref(), Expr::Null | Expr::Default(_))
@@ -7422,7 +7627,9 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         } => {
             let name = method.name.clone();
             if let Some(property) = name.strip_prefix("get_") {
-                if args.is_empty() && !property.is_empty() {
+                if receiver.is_none() && resolver.is_no_accessor(method) {
+                    None
+                } else if args.is_empty() && !property.is_empty() {
                     let ty = substitute(&method.sig.returns, &method.declaring, &method.type_args);
                     Some(Expr::Property {
                         receiver: receiver.take(),
@@ -7442,6 +7649,11 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
                 } else {
                     None
                 }
+            } else if let Some(operator) = name.strip_prefix("op_")
+                && let Some(operator) = operator.strip_suffix("Assignment")
+                && (receiver.is_some() || !args.is_empty())
+            {
+                in_place_operator_expr(typer, operator, receiver.take(), args)
             } else if let Some(operator) = name.strip_prefix("op_")
                 && receiver.is_none()
             {
@@ -7515,7 +7727,7 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         // `Boolean` is `c`, not the `int` it would print as.
         Expr::Box(ty, inner) => {
             let mut inner = (**inner).clone();
-            if matches!(ty, TypeSig::Boolean | TypeSig::Char) {
+            if boxes_apart(ty, &inner) {
                 crate::fit::fit_value(typer, &mut inner, ty);
             }
             Some(inner)
@@ -7763,6 +7975,7 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
     } = expr
         && let Some(property) = method.name.strip_prefix("set_")
         && !args.is_empty()
+        && !(receiver.is_none() && resolver.is_no_accessor(method))
     {
         let value = args.pop().unwrap_or(Expr::Null);
         let ty = method.sig.parameters.last().cloned();
@@ -8483,6 +8696,74 @@ fn format_expr(args: &mut [Expr]) -> Option<Expr> {
     Some(Expr::Interpolated(pieces))
 }
 
+/// A call of an operator that changes its operand in place (C# 14), `+=`,
+/// `++` and the like. The operand is the receiver, or the first argument of
+/// one declared in an extension block.
+fn in_place_operator_expr(
+    typer: &Typer<'_, '_>,
+    operator: &str,
+    receiver: Option<Box<Expr>>,
+    args: &mut Vec<Expr>,
+) -> Option<Expr> {
+    let target = match receiver {
+        Some(receiver) => *receiver,
+        None => args.remove(0),
+    };
+    let target = match target {
+        Expr::Unary(UnOp::AddressOf, place) => *place,
+        other if matches!(typer.type_of(&other), Some(TypeSig::Pointer(_))) => {
+            Expr::unary(UnOp::Deref, other)
+        }
+        other => other,
+    };
+    // An `in` operand is given by itself.
+    unaddress(args);
+    let (operator, checked) = match operator.strip_prefix("Checked") {
+        Some(operator) => (operator, true),
+        None => (operator, false),
+    };
+    let expr = match (operator, args.pop()) {
+        ("Increment" | "Decrement", None) => Expr::Increment {
+            target: Box::new(target),
+            delta: if operator == "Increment" { 1 } else { -1 },
+            postfix: true,
+        },
+        (_, Some(value)) => {
+            let op = match operator {
+                "Addition" => BinOp::Add,
+                "Subtraction" => BinOp::Sub,
+                "Multiplication" => BinOp::Mul,
+                "Division" => BinOp::Div,
+                "Modulus" => BinOp::Rem,
+                "BitwiseAnd" => BinOp::And,
+                "BitwiseOr" => BinOp::Or,
+                "ExclusiveOr" => BinOp::Xor,
+                "LeftShift" => BinOp::Shl,
+                "RightShift" => BinOp::Shr,
+                _ => BinOp::UShr,
+            };
+            Expr::Compound(op, Box::new(target), Box::new(value))
+        }
+        (_, None) => return None,
+    };
+    Some(if checked {
+        Expr::Checked(Box::new(expr))
+    } else {
+        expr
+    })
+}
+
+/// Operands given by reference, the way an operator with `in` parameters
+/// takes them, as the values they are.
+fn unaddress(args: &mut [Expr]) {
+    for arg in args {
+        if let Expr::Unary(UnOp::AddressOf, place) = arg {
+            let place = std::mem::replace(place.as_mut(), Expr::Null);
+            *arg = place;
+        }
+    }
+}
+
 /// A user-defined operator call as the operator.
 fn operator_expr(
     typer: &Typer<'_, '_>,
@@ -8490,6 +8771,15 @@ fn operator_expr(
     method: &crate::names::MethodRef,
     args: &mut Vec<Expr>,
 ) -> Option<Expr> {
+    unaddress(args);
+    for (at, arg) in args.iter_mut().enumerate() {
+        // An operator of `object` given a number: without the box it would
+        // be the number's.
+        if matches!(arg, Expr::Box(..)) && method.sig.parameters.get(at) == Some(&TypeSig::Object) {
+            let boxed = std::mem::replace(arg, Expr::Null);
+            *arg = Expr::Cast(TypeSig::Object, Box::new(boxed));
+        }
+    }
     let binary = |op: BinOp, args: &mut Vec<Expr>| {
         if args.len() != 2 {
             return None;
@@ -8511,6 +8801,13 @@ fn operator_expr(
         }
         let right = args.pop()?;
         let left = args.pop()?;
+        // The operator a constraint declares, not a test of references.
+        if matches!(op, Cmp::Eq | Cmp::Ne)
+            && matches!(method.declaring, TypeSig::Var(_) | TypeSig::MVar(_))
+        {
+            let left = Expr::OperatorCast(method.declaring.clone(), Box::new(left));
+            return Some(Expr::compare(op, left, right));
+        }
         if matches!(op, Cmp::Eq | Cmp::Ne) {
             return Some(Expr::compare(op, marked(left), marked(right)));
         }
@@ -8537,7 +8834,7 @@ fn operator_expr(
         "UnaryNegation" if args.len() == 1 => args.pop().map(|a| Expr::unary(UnOp::Neg, a)),
         "LogicalNot" if args.len() == 1 => args.pop().map(|a| Expr::unary(UnOp::Not, a)),
         "OnesComplement" if args.len() == 1 => args.pop().map(|a| Expr::unary(UnOp::BitNot, a)),
-        "UnaryPlus" if args.len() == 1 => args.pop(),
+        "UnaryPlus" if args.len() == 1 => args.pop().map(|a| Expr::unary(UnOp::Plus, a)),
         // The `checked` operators of C# 11 are the operators in a
         // `checked` context.
         "CheckedAddition" => binary(BinOp::Add, args).map(|e| Expr::Checked(Box::new(e))),

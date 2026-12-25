@@ -235,6 +235,14 @@ pub fn machine_body<'a>(
         roles.insert(name, role);
     }
 
+    // A parameter may be hoisted like any local: the method starting the
+    // machine says which by storing it.
+    for (name, at) in stored_parameters(resolver, outer_row) {
+        if matches!(roles.get(&name), Some(Role::Local(_))) {
+            roles.insert(name, Role::Parameter(at));
+        }
+    }
+
     // The local that holds a copy of the state, and the state a fresh
     // machine starts in.
     let fresh = match machine.kind {
@@ -242,13 +250,19 @@ pub fn machine_body<'a>(
         Kind::Async => -1,
     };
     let mut state_local: Option<u16> = None;
-    if let Some(first) = blocks.blocks.first()
-        && let Some(Stmt::Expr(Expr::Assign(target, value))) =
-            first.stmts.iter().find(|s| !matches!(s, Stmt::Label(_)))
-        && let Expr::Local(local) = target.as_ref()
-        && is_field(value, &roles, |role| matches!(role, Role::State))
-    {
-        state_local = Some(*local);
+    // The copy of `this` may come before it.
+    if let Some(first) = blocks.blocks.first() {
+        state_local = first.stmts.iter().find_map(|stmt| match stmt {
+            Stmt::Expr(Expr::Assign(target, value))
+                if is_field(value, &roles, |role| matches!(role, Role::State)) =>
+            {
+                match target.as_ref() {
+                    Expr::Local(local) => Some(*local),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
     }
 
     // Regions the machinery made: the fault handler that disposes an
@@ -743,6 +757,9 @@ pub fn machine_body<'a>(
         strip_try_markers(&mut stmts);
     }
     drop_final_clears(&mut stmts, &field_locals);
+    if !matches!(ctx.this_type, TypeSig::ByRef(_)) {
+        replace_this_copy(&mut stmts);
+    }
     let typer = crate::simplify::Typer {
         ctx: &ctx,
         slot_types: &blocks.slot_types,
@@ -826,6 +843,75 @@ pub fn machine_body<'a>(
         is_async: machine.kind == Kind::Async,
         base_call_is_trivial: false,
     })
+}
+
+/// The fields a method stores its parameters into as they are, with the
+/// number of each, `this` not counted.
+fn stored_parameters(resolver: Resolver<'_>, method_row: u32) -> Vec<(String, u16)> {
+    use rustlyn_metadata::body::Value;
+    let is_static = resolver
+        .assembly
+        .table(table::METHOD_DEF)
+        .row(method_row)
+        .is_none_or(|method| method.number(2) & 0x0010 != 0);
+    let Some(instructions) = crate::instructions_of(resolver, method_row) else {
+        return Vec::new();
+    };
+    instructions
+        .windows(2)
+        .filter_map(|pair| {
+            let [load, store] = pair else {
+                return None;
+            };
+            let number = match (load.name, load.value.clone()) {
+                (_, Value::Variable(number)) if load.name.starts_with("ldarg") => number,
+                (name, _) => name.strip_prefix("ldarg.")?.parse().ok()?,
+            };
+            let Value::Token(field) = store.value else {
+                return None;
+            };
+            if store.name != "stfld" {
+                return None;
+            }
+            let at = number.checked_sub(u16::from(!is_static))?;
+            Some((resolver.field_ref(field)?.name, at))
+        })
+        .collect()
+}
+
+/// The local `MoveNext` keeps the method's `this` in, as `this`: the class
+/// may be one a closure was lifted into, whose fields are variables.
+fn replace_this_copy(stmts: &mut Vec<Stmt>) {
+    let Some((at, local)) = stmts.iter().enumerate().find_map(|(at, stmt)| match stmt {
+        Stmt::Expr(Expr::Assign(target, value)) if **value == Expr::This => match target.as_ref() {
+            Expr::Local(local) => Some((at, *local)),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut others = 0;
+    for stmt in stmts.iter() {
+        stmt.walk_exprs(&mut |e| match e {
+            Expr::Assign(target, _) if **target == Expr::Local(local) => others += 1,
+            Expr::Unary(crate::ir::UnOp::AddressOf, place) if **place == Expr::Local(local) => {
+                others += 1;
+            }
+            _ => {}
+        });
+    }
+    if others != 1 {
+        return;
+    }
+    stmts.remove(at);
+    for stmt in stmts.iter_mut() {
+        stmt.map_exprs(&mut |e| {
+            if *e == Expr::Local(local) {
+                *e = Expr::This;
+            }
+        });
+    }
 }
 
 /// `awaiter.GetResult()` as `await task`, for the task the awaiter was

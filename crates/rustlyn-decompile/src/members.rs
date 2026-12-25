@@ -508,6 +508,19 @@ impl<'a> Writer<'a> {
             })
     }
 
+    /// Whether a method that is written out names a type the compiler made.
+    fn is_named(&self, type_row: u32) -> bool {
+        let consumed = self.options.consumed.borrow();
+        consumed.named.iter().any(|(named, method)| {
+            *named == type_row
+                && !consumed.methods.contains(method)
+                && self
+                    .resolver
+                    .method_owner(*method)
+                    .is_none_or(|owner| owner != type_row && !consumed.machines.contains(&owner))
+        })
+    }
+
     fn kind_of(&self, row: Row<'_>) -> Kind {
         let flags = row.number(0);
         if flags & 0x20 != 0 {
@@ -534,7 +547,8 @@ impl<'a> Writer<'a> {
         let heaps = self.resolver.assembly.heaps();
         let flags = row.number(0);
         let kind = self.kind_of(row);
-        let name = crate::names::strip_arity(heaps.string(row.number(1))).to_string();
+        let name = crate::names::strip_arity(heaps.string(row.number(1)));
+        let name = crate::names::identifier(name).into_owned();
         let type_token = Token::new(table::TYPE_DEF, row_number);
         let generics = Generics {
             type_params: self.resolver.type_generics(row_number),
@@ -810,16 +824,45 @@ impl<'a> Writer<'a> {
         let mut properties = self.properties_of(row_number);
         let mut backing_fields: HashSet<String> = properties
             .iter()
-            .filter_map(|property| property.auto_backing.clone())
+            .filter_map(|property| {
+                property
+                    .auto_backing
+                    .clone()
+                    .or_else(|| property.field_keyword.clone())
+            })
             .collect();
         if let Some(record) = &record {
             properties.retain(|property| !record.hidden_properties.contains(&property.name));
         }
         let events = self.events_of(row_number);
         backing_fields.extend(events.iter().map(|event| event.name.clone()));
-        for (field_row, field) in self.resolver.fields_of(row_number) {
+        // Initializers run in the order they are written: a property whose
+        // own does something stands before the fields that follow it and do.
+        let mut written_early: HashSet<String> = HashSet::new();
+        let does_something = |field: &str| {
+            initializers
+                .get(field)
+                .is_some_and(|text| initializer_calls(text))
+        };
+        let fields = self.resolver.fields_of(row_number);
+        let last_active = fields.iter().rposition(|(_, field)| {
+            let name = heaps.string(field.number(1));
+            !backing_fields.contains(name) && does_something(name)
+        });
+        for (at, (field_row, field)) in fields.into_iter().enumerate() {
             let field_name = heaps.string(field.number(1)).to_string();
             if backing_fields.contains(&field_name) {
+                if last_active.is_some_and(|last| at < last)
+                    && does_something(&field_name)
+                    && let Some(property) = properties.iter().find(|property| {
+                        property.auto_backing.as_ref() == Some(&field_name)
+                            || property.field_keyword.as_ref() == Some(&field_name)
+                    })
+                {
+                    self.property(property, &generics, kind, &initializers, filter);
+                    written_early.insert(property.name.clone());
+                    wrote_any = true;
+                }
                 continue;
             }
             if record
@@ -909,7 +952,7 @@ impl<'a> Writer<'a> {
                 let value = match (&constant, self.resolver.enum_of(&ty)) {
                     (Constant::Int(value), Some(members)) => {
                         members.iter().find(|(_, v)| v == value).map_or_else(
-                            || format!("({}){value}", self.tn(&ty, &generics)),
+                            || self.enum_number(&ty, *value, &generics),
                             |(name, _)| format!("{}.{name}", self.tn(&ty, &generics)),
                         )
                     }
@@ -926,6 +969,9 @@ impl<'a> Writer<'a> {
 
         // Properties and events.
         for property in &properties {
+            if written_early.contains(&property.name) {
+                continue;
+            }
             if wrote_any {
                 self.line("");
             }
@@ -936,7 +982,7 @@ impl<'a> Writer<'a> {
             if wrote_any {
                 self.line("");
             }
-            self.event(event, &generics, kind, filter);
+            self.event(event, &generics, kind, &initializers, filter);
             wrote_any = true;
         }
 
@@ -952,6 +998,14 @@ impl<'a> Writer<'a> {
                 continue;
             }
             let method_name = heaps.string(method.number(3));
+            if method_name.contains('.')
+                && self
+                    .resolver
+                    .method_sig_at(method.number(4))
+                    .is_some_and(|sig| self.is_in_forwarder(row_number, method_row, &sig))
+            {
+                continue;
+            }
             if !self.options.compiler_generated
                 && is_compiler_generated_name(method_name)
                 && !method_name.starts_with('<')
@@ -1016,14 +1070,20 @@ impl<'a> Writer<'a> {
             if !self.options.compiler_generated && is_compiler_generated_name(&nested_name) {
                 continue;
             }
-            if self.options.consumed.borrow().types.contains(&nested) && self.fully_consumed(nested)
+            let is_named = self.is_named(nested);
+            if !is_named
+                && self.options.consumed.borrow().types.contains(&nested)
+                && self.fully_consumed(nested)
             {
                 continue;
             }
             // A display class with no lambdas of its own holds the
             // variables of an outer scope for the closures nested in it:
             // it goes with them.
-            if nested_name.starts_with("<>c__DisplayClass") && self.fully_consumed(nested) {
+            if !is_named
+                && nested_name.starts_with("<>c__DisplayClass")
+                && self.fully_consumed(nested)
+            {
                 continue;
             }
             if crate::machines::is_folded_machine(&self.options, nested) {
@@ -1449,7 +1509,12 @@ impl<'a> Writer<'a> {
             .map_or((0, 0), |layout| (layout.number(0), layout.number(1)));
         let default_kind = if value_type { "Sequential" } else { "Auto" };
         let default_size = value_type && kind == "Sequential" && pack == 0 && size == 1;
-        if kind == default_kind && pack == 0 && (size == 0 || default_size) {
+        let charset = match flags & 0x0003_0000 {
+            0x0001_0000 => Some("Unicode"),
+            0x0002_0000 => Some("Auto"),
+            _ => None,
+        };
+        if kind == default_kind && pack == 0 && (size == 0 || default_size) && charset.is_none() {
             return None;
         }
         let mut text = format!(
@@ -1461,27 +1526,176 @@ impl<'a> Writer<'a> {
         if size != 0 && !default_size {
             let _ = write!(text, ", Size = {size}");
         }
+        if let Some(charset) = charset {
+            let _ = write!(
+                text,
+                ", CharSet = System.Runtime.InteropServices.CharSet.{charset}"
+            );
+        }
         text.push_str(")]");
         Some(text)
     }
 
     /// Custom attributes on a row, by name only.
     fn attributes(&mut self, parent: Token, generics: &Generics) {
+        for text in self.attribute_texts(parent, generics) {
+            self.line(&text);
+        }
+    }
+
+    /// The attributes of a parameter, on one line, or nothing.
+    fn param_attributes(&self, param: Option<Token>, generics: &Generics) -> String {
+        param.map_or(String::new(), |token| {
+            self.attribute_texts(token, generics)
+                .into_iter()
+                .map(|text| text + " ")
+                .collect()
+        })
+    }
+
+    /// The attributes of a method and of its result.
+    fn method_attributes(&self, method_row: u32, generics: &Generics) -> Vec<String> {
+        let mut texts = self.attribute_texts(Token::new(table::METHOD_DEF, method_row), generics);
+        texts.extend(self.implementation_attributes(method_row));
+        if let Some(result) = self.return_param(method_row) {
+            texts.extend(
+                self.attribute_texts(result, generics)
+                    .into_iter()
+                    .map(|text| text.replacen('[', "[return: ", 1)),
+            );
+        }
+        texts
+    }
+
+    /// `[DllImport(…)]` and `[MethodImpl(…)]`, which metadata keeps as an
+    /// `ImplMap` row and as flags.
+    fn implementation_attributes(&self, method_row: u32) -> Vec<String> {
+        const PRESERVE_SIG: u32 = 0x0080;
+        // NoInlining, ForwardRef, Synchronized, NoOptimization,
+        // AggressiveInlining, AggressiveOptimization and InternalCall.
+        const SAID: u32 = 0x0008 | 0x0010 | 0x0020 | 0x0040 | 0x0100 | 0x0200 | 0x1000;
+        let mut texts = Vec::new();
+        let heaps = self.resolver.assembly.heaps();
+        let token = Token::new(table::METHOD_DEF, method_row);
+        let Some(method) = self.resolver.assembly.row(token) else {
+            return texts;
+        };
+        let implementation = method.number(1);
+        let import = self
+            .resolver
+            .assembly
+            .table(table::IMPL_MAP)
+            .iter()
+            .find(|row| row.token(1) == token);
+        if let Some(import) = import {
+            let library = self
+                .resolver
+                .assembly
+                .table(table::MODULE_REF)
+                .row(import.number(3))
+                .map_or("", |row| heaps.string(row.number(0)));
+            let mut parts = vec![crate::print::string_literal(library)];
+            let entry = heaps.string(import.number(2));
+            if entry != heaps.string(method.number(3)) {
+                parts.push(format!(
+                    "EntryPoint = {}",
+                    crate::print::string_literal(entry)
+                ));
+            }
+            let flags = import.number(0);
+            match flags & 0x0006 {
+                0x0002 => {
+                    parts.push("CharSet = System.Runtime.InteropServices.CharSet.Ansi".into())
+                }
+                0x0004 => {
+                    parts.push("CharSet = System.Runtime.InteropServices.CharSet.Unicode".into());
+                }
+                0x0006 => {
+                    parts.push("CharSet = System.Runtime.InteropServices.CharSet.Auto".into())
+                }
+                _ => {}
+            }
+            // `Winapi` is what one gets without saying.
+            let convention = match flags & 0x0700 {
+                0x0200 => Some("Cdecl"),
+                0x0300 => Some("StdCall"),
+                0x0400 => Some("ThisCall"),
+                0x0500 => Some("FastCall"),
+                _ => None,
+            };
+            if let Some(convention) = convention {
+                parts.push(format!(
+                    "CallingConvention = System.Runtime.InteropServices.CallingConvention.{convention}"
+                ));
+            }
+            if flags & 0x0040 != 0 {
+                parts.push("SetLastError = true".into());
+            }
+            if flags & 0x0001 != 0 {
+                parts.push("ExactSpelling = true".into());
+            }
+            match flags & 0x0030 {
+                0x0010 => parts.push("BestFitMapping = true".into()),
+                0x0020 => parts.push("BestFitMapping = false".into()),
+                _ => {}
+            }
+            match flags & 0x3000 {
+                0x1000 => parts.push("ThrowOnUnmappableChar = true".into()),
+                0x2000 => parts.push("ThrowOnUnmappableChar = false".into()),
+                _ => {}
+            }
+            if implementation & PRESERVE_SIG == 0 {
+                parts.push("PreserveSig = false".into());
+            }
+            texts.push(format!(
+                "[System.Runtime.InteropServices.DllImport({})]",
+                parts.join(", ")
+            ));
+        }
+        // A delegate's methods and those of a runtime class are not said.
+        let said = implementation & SAID;
+        if said != 0 && implementation & 0x0003 == 0 {
+            let names = [
+                (0x0008, "NoInlining"),
+                (0x0010, "ForwardRef"),
+                (0x0020, "Synchronized"),
+                (0x0040, "NoOptimization"),
+                (0x0100, "AggressiveInlining"),
+                (0x0200, "AggressiveOptimization"),
+                (0x1000, "InternalCall"),
+            ];
+            let options: Vec<String> = names
+                .iter()
+                .filter(|(bit, _)| said & bit != 0)
+                .map(|(_, name)| {
+                    format!("System.Runtime.CompilerServices.MethodImplOptions.{name}")
+                })
+                .collect();
+            texts.push(format!(
+                "[System.Runtime.CompilerServices.MethodImpl({})]",
+                options.join(" | ")
+            ));
+        }
+        texts
+    }
+
+    fn attribute_texts(&self, parent: Token, generics: &Generics) -> Vec<String> {
+        let mut texts: Vec<String> = Vec::new();
         // What the metadata keeps as flags rather than as attributes.
         if let Some(row) = self.resolver.assembly.row(parent) {
             let flags = row.number(0);
             if parent.table() == table::TYPE_DEF && flags & 0x2000 != 0 {
-                self.line("[Serializable]");
+                texts.push("[Serializable]".into());
             }
             if parent.table() == table::FIELD && flags & 0x0080 != 0 {
-                self.line("[NonSerialized]");
+                texts.push("[NonSerialized]".into());
             }
             // The layout is flags and a ClassLayout row; it changes what the
             // runtime does (a union through `Explicit`), so it is said.
             if parent.table() == table::TYPE_DEF
                 && let Some(text) = self.struct_layout(parent.row(), flags)
             {
-                self.line(&text);
+                texts.push(text);
             }
             if parent.table() == table::FIELD
                 && let Some(offset) = self
@@ -1492,7 +1706,7 @@ impl<'a> Writer<'a> {
                     .find(|layout| layout.number(1) == parent.row())
                     .map(|layout| layout.number(0))
             {
-                self.line(&format!(
+                texts.push(format!(
                     "[System.Runtime.InteropServices.FieldOffset({offset})]"
                 ));
             }
@@ -1522,7 +1736,6 @@ impl<'a> Writer<'a> {
                     | "IsUnmanagedAttribute"
                     | "DynamicAttribute"
                     | "NativeIntegerAttribute"
-                    | "InlineArrayAttribute"
                     | "EmbeddedAttribute"
                     | "FixedBufferAttribute"
                     | "UnsafeValueTypeAttribute"
@@ -1572,8 +1785,9 @@ impl<'a> Writer<'a> {
                 }
                 _ => format!("[{shown}]"),
             };
-            self.line(&text);
+            texts.push(text);
         }
+        texts
     }
 
     /// The value of a `const decimal`, from its `DecimalConstant` attribute.
@@ -1714,6 +1928,17 @@ impl<'a> Writer<'a> {
 
     /// A method's parameter list, names and modifiers included.
     fn parameters(&self, method_row: u32, sig: &MethodSig, generics: &Generics) -> String {
+        self.parameters_after(method_row, sig, generics, 0)
+    }
+
+    /// The same without the first `skipped` of them.
+    fn parameters_after(
+        &self,
+        method_row: u32,
+        sig: &MethodSig,
+        generics: &Generics,
+        skipped: usize,
+    ) -> String {
         let names = crate::param_names(self.resolver, method_row, sig.parameters.len());
         let params = self.resolver.params_of(method_row);
         let param_row_of = |sequence: usize| -> Option<Token> {
@@ -1729,12 +1954,13 @@ impl<'a> Writer<'a> {
                 .map(|(n, _)| Token::new(table::PARAM, n))
         };
         let mut texts = Vec::with_capacity(sig.parameters.len());
-        for (index, ty) in sig.parameters.iter().enumerate() {
+        for (index, ty) in sig.parameters.iter().enumerate().skip(skipped) {
             let flags = params
                 .iter()
                 .find(|(sequence, _, _)| *sequence as usize == index + 1)
                 .map_or(0, |(_, flags, _)| *flags);
-            let mut text = String::new();
+            let param_token = param_row_of(index + 1);
+            let mut text = self.param_attributes(param_token, generics);
             let is_extension_this = index == 0
                 && self.resolver.has_attribute(
                     Token::new(table::METHOD_DEF, method_row),
@@ -1743,7 +1969,6 @@ impl<'a> Writer<'a> {
             if is_extension_this {
                 text.push_str("this ");
             }
-            let param_token = param_row_of(index + 1);
             // `scoped`: the reference, or the span, may not escape the call.
             if param_token.is_some_and(|token| {
                 self.resolver
@@ -1782,42 +2007,153 @@ impl<'a> Writer<'a> {
                 text.push_str(&self.tn_annotated(ty, generics, &mut annotations));
             }
             let _ = write!(text, " {}", escape_name(&names[index]));
-            if flags & 0x0010 != 0
-                && let Some(token) = param_token
-                && let Some(literal) = self.decimal_constant(token)
-            {
-                let _ = write!(text, " = {literal}");
-            } else if flags & 0x1000 != 0
-                && let Some(token) = param_token
-            {
-                match self.resolver.constant_of(token) {
-                    Some(constant) => {
-                        let value = match (&constant, self.resolver.enum_of(ty)) {
-                            (Constant::Int(value), Some(members)) => {
-                                members.iter().find(|(_, v)| v == value).map_or_else(
-                                    || format!("({}){value}", self.tn(ty, generics)),
-                                    |(name, _)| format!("{}.{name}", self.tn(ty, generics)),
-                                )
-                            }
-                            // `in S s = default` is by reference.
-                            (Constant::Null, _)
-                                if self.resolver.is_value_type(match ty {
-                                    TypeSig::ByRef(inner) => inner,
-                                    other => other,
-                                }) =>
-                            {
-                                "default".to_string()
-                            }
-                            _ => constant_text(&constant),
-                        };
-                        let _ = write!(text, " = {value}");
-                    }
-                    None => text.push_str(" = default"),
-                }
+            // Nothing can be left out before a parameter that cannot: the
+            // value of an extension indexer's setter is such a one.
+            let trailing = params.iter().all(|(sequence, flags, _)| {
+                (*sequence as usize) <= index + 1 || flags & 0x0010 != 0
+            }) || (index + 2 == sig.parameters.len()
+                && param_row_of(index + 2).is_some_and(|token| {
+                    self.resolver
+                        .has_attribute(token, "System.ParamArrayAttribute")
+                }));
+            if trailing {
+                text.push_str(&self.param_default(param_token, flags, ty, generics));
             }
             texts.push(text);
         }
         texts.join(", ")
+    }
+
+    /// A value of an enum that none of its members has: `(E)(-3)`.
+    fn enum_number(&self, ty: &TypeSig, value: i64, generics: &Generics) -> String {
+        let shown = self.tn(ty, generics);
+        if value >= 0 {
+            return format!("({shown}){value}");
+        }
+        if self.resolver.enum_underlying(ty) == Some(TypeSig::UInt64) {
+            return format!("({shown}){}", value as u64);
+        }
+        format!("({shown})({value})")
+    }
+
+    /// ` = 5` after an optional parameter's name.
+    fn param_default(
+        &self,
+        param: Option<Token>,
+        flags: u16,
+        ty: &TypeSig,
+        generics: &Generics,
+    ) -> String {
+        let Some(token) = param else {
+            return String::new();
+        };
+        if flags & 0x0010 != 0
+            && let Some(literal) = self.decimal_constant(token)
+        {
+            return format!(" = {literal}");
+        }
+        if flags & 0x1000 == 0 {
+            return String::new();
+        }
+        let Some(constant) = self.resolver.constant_of(token) else {
+            return " = default".into();
+        };
+        let value = match (&constant, self.resolver.enum_of(ty)) {
+            (Constant::Int(value), Some(members)) => {
+                members.iter().find(|(_, v)| v == value).map_or_else(
+                    || self.enum_number(ty, *value, generics),
+                    |(name, _)| format!("{}.{name}", self.tn(ty, generics)),
+                )
+            }
+            // `in S s = default` is by reference.
+            (Constant::Null, _)
+                if self.resolver.is_value_type(match ty {
+                    TypeSig::ByRef(inner) => inner,
+                    other => other,
+                }) =>
+            {
+                "default".to_string()
+            }
+            _ => constant_text(&constant),
+        };
+        format!(" = {value}")
+    }
+
+    /// Whether a method only stands in for a member of the class where an
+    /// interface's `in` parameter is: the override of the interface's needs
+    /// a signature of its own, which the member itself has not. The compiler
+    /// writes it again.
+    fn is_in_forwarder(&self, type_row: u32, method_row: u32, sig: &MethodSig) -> bool {
+        let Some(instructions) = crate::instructions_of(self.resolver, method_row) else {
+            return false;
+        };
+        let Some(((returned, called), loads)) = instructions
+            .split_last()
+            .and_then(|(last, rest)| Some((last, rest.split_last()?)))
+            .map(|(last, (call, loads))| ((last, call), loads))
+        else {
+            return false;
+        };
+        let takes_in = sig.parameters_required.iter().flatten().any(|token| {
+            self.resolver.raw_name(*token).as_deref()
+                == Some("System.Runtime.InteropServices.InAttribute")
+        });
+        let rustlyn_metadata::body::Value::Token(target) = called.value else {
+            return false;
+        };
+        takes_in
+            && returned.name == "ret"
+            && matches!(called.name, "call" | "callvirt")
+            && loads.iter().all(|load| load.name.starts_with("ldarg"))
+            && loads.len() == sig.parameters.len() + usize::from(sig.instance)
+            && self
+                .explicit_implementation(type_row, method_row, &Generics::default())
+                .zip(self.resolver.method_ref(target))
+                .is_some_and(|((_, member), target)| target.name == member)
+    }
+
+    /// Whether a method overrides one of a base class with a more derived
+    /// return type, which takes a slot of its own and a `MethodImpl`.
+    fn is_covariant_override(&self, type_row: u32, method_row: u32) -> bool {
+        self.resolver
+            .method_impls_of(type_row)
+            .into_iter()
+            .filter(|(body, _)| *body == Token::new(table::METHOD_DEF, method_row))
+            .any(|(_, declaration)| {
+                let declaring = match declaration.table() {
+                    table::METHOD_DEF => self
+                        .resolver
+                        .method_owner(declaration.row())
+                        .map(|owner| self.resolver.declared_type_sig(owner)),
+                    table::MEMBER_REF => self
+                        .resolver
+                        .assembly
+                        .row(declaration)
+                        .map(|row| self.resolver.token_sig(row.token(0))),
+                    _ => None,
+                };
+                declaring.is_some_and(|ty| !self.resolver.is_interface(&ty))
+            })
+    }
+
+    /// The modifiers of a virtual method, a covariant override's included.
+    fn virtual_modifiers(
+        &self,
+        method_row: u32,
+        flags: u32,
+        kind: Kind,
+        is_finalizer: bool,
+    ) -> String {
+        const NEW_SLOT: u32 = 0x0100;
+        let overrides = flags & NEW_SLOT != 0
+            && kind == Kind::Class
+            && !is_finalizer
+            && self
+                .resolver
+                .method_owner(method_row)
+                .is_some_and(|owner| self.is_covariant_override(owner, method_row));
+        let flags = if overrides { flags & !NEW_SLOT } else { flags };
+        virtual_modifiers(flags, kind, is_finalizer)
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1834,7 +2170,6 @@ impl<'a> Writer<'a> {
         let heaps = self.resolver.assembly.heaps();
         let name = heaps.string(method.number(3)).to_string();
         let flags = method.number(2);
-        let impl_flags = method.number(1);
         let Some(sig) = self.resolver.method_sig_at(method.number(4)) else {
             return;
         };
@@ -1843,7 +2178,22 @@ impl<'a> Writer<'a> {
             method_params: self.resolver.generic_param_names(true, method_row),
         };
         let method_token = Token::new(table::METHOD_DEF, method_row);
-        self.attributes(method_token, &generics);
+        let block = name
+            .starts_with("op_")
+            .then(|| self.extension_block(type_row, &name, &sig, &generics))
+            .flatten();
+        if let Some(block) = &block {
+            self.line(&format!(
+                "{}{}",
+                block.header,
+                self.constraints(true, method_row, &generics)
+            ));
+            self.line("{");
+            self.indent += 1;
+        }
+        for text in self.method_attributes(method_row, &generics) {
+            self.line(&text);
+        }
         let written = if name == ".ctor" || name == ".cctor" {
             type_name.to_owned()
         } else {
@@ -1858,17 +2208,15 @@ impl<'a> Writer<'a> {
             header.push_str(member_visibility(flags & 0x7));
             header.push(' ');
         }
-        if is_static {
+        let on_receiver = block.as_ref().is_some_and(|block| block.on_receiver);
+        if is_static && !on_receiver {
             header.push_str("static ");
         }
         if explicit.is_none() {
-            header.push_str(&virtual_modifiers(flags, kind, name == "Finalize"));
+            header.push_str(&self.virtual_modifiers(method_row, flags, kind, name == "Finalize"));
         }
         if method.number(0) == 0 && flags & 0x2000 != 0 {
             header.push_str("extern ");
-        }
-        if impl_flags & 0x0020 != 0 && name != ".ctor" && name != ".cctor" {
-            header.push_str("/* synchronized */ ");
         }
         if is_unsafe_type(&sig.returns)
             || sig.parameters.iter().any(is_unsafe_type)
@@ -1887,7 +2235,7 @@ impl<'a> Writer<'a> {
             header.push_str("readonly ");
         }
 
-        let params = self.parameters(method_row, &sig, &generics);
+        let params = self.parameters_after(method_row, &sig, &generics, usize::from(on_receiver));
         let return_row = self.return_param(method_row);
         let mut return_annotations = return_row
             .map(|token| self.annotations_of(token, Some(method_row), type_row))
@@ -1917,17 +2265,27 @@ impl<'a> Writer<'a> {
             header = format!("static {unsafe_}{type_name}()");
         } else if name == "Finalize" && sig.parameters.is_empty() && flags & 0x0040 != 0 {
             header = format!("~{type_name}()");
-        } else if let Some(operator) = name.strip_prefix("op_")
-            && is_static
-            && let Some(symbol) = operator_symbol(operator)
+        } else if let Some(operator) = explicit
+            .as_ref()
+            .map_or(name.as_str(), |(_, member)| member)
+            .strip_prefix("op_")
+            && (is_static || operator.ends_with("Assignment"))
+            && let Some((checked, symbol)) = operator_symbol(operator)
         {
-            match operator {
-                "Implicit" | "Explicit" => {
-                    let _ = write!(header, "{symbol} operator {returns}({params})");
-                }
-                _ => {
-                    let _ = write!(header, "{returns} operator {symbol}({params})");
-                }
+            let interface = explicit
+                .as_ref()
+                .map_or(String::new(), |(interface, _)| format!("{interface}."));
+            let checked = if checked { "checked " } else { "" };
+            if matches!(symbol, "implicit" | "explicit") {
+                let _ = write!(
+                    header,
+                    "{symbol} {interface}operator {checked}{returns}({params})"
+                );
+            } else {
+                let _ = write!(
+                    header,
+                    "{returns} {interface}operator {checked}{symbol}({params})"
+                );
             }
         } else {
             let shown = match &explicit {
@@ -1942,7 +2300,7 @@ impl<'a> Writer<'a> {
         }
         // An override or an explicit implementation takes its constraints
         // from the method it implements, and may not say them again.
-        if !(header.contains("override ") || explicit.is_some()) {
+        if !(header.contains("override ") || explicit.is_some() || block.is_some()) {
             header.push_str(&self.constraints(true, method_row, &generics));
         }
 
@@ -2034,6 +2392,96 @@ impl<'a> Writer<'a> {
                 self.line("}");
             }
         }
+        if block.is_some() {
+            self.indent -= 1;
+            self.line("}");
+        }
+    }
+
+    /// The C# 14 extension block an operator of a static class was written
+    /// in: a class cannot declare an operator of other types by itself.
+    ///
+    /// The skeleton of the operator stands in a `<G>$…` type nested in the
+    /// class, marked with the `<M>$…` type whose `<Extension>$` method takes
+    /// the block's receiver.
+    fn extension_block(
+        &self,
+        type_row: u32,
+        name: &str,
+        sig: &MethodSig,
+        generics: &Generics,
+    ) -> Option<ExtensionBlock> {
+        const MARKER: &str = "System.Runtime.CompilerServices.ExtensionMarkerAttribute";
+        let heaps = self.resolver.assembly.heaps();
+        let type_name = |row: u32| {
+            let types = self.resolver.assembly.table(table::TYPE_DEF);
+            types.row(row).map(|row| heaps.string(row.number(1)))
+        };
+        // The block's type parameters are the first of the method's.
+        let of_method: Vec<TypeSig> = (0..generics.method_params.len())
+            .map(|at| TypeSig::MVar(at as u32))
+            .collect();
+        for group in self.nested_of(type_row) {
+            if !type_name(group).is_some_and(|name| name.starts_with("<G>$")) {
+                continue;
+            }
+            for (skeleton_row, skeleton) in self.resolver.methods_of(group) {
+                if heaps.string(skeleton.number(3)) != name {
+                    continue;
+                }
+                let Some(shape) = self.resolver.method_sig_at(skeleton.number(4)) else {
+                    continue;
+                };
+                let on_receiver = usize::from(shape.instance);
+                let matches = shape.parameters.len() + on_receiver == sig.parameters.len()
+                    && shape
+                        .parameters
+                        .iter()
+                        .zip(&sig.parameters[on_receiver..])
+                        .all(|(a, b)| crate::stack::substitute_with(a, &of_method, &[]) == *b);
+                if !matches {
+                    continue;
+                }
+                let marker = self
+                    .resolver
+                    .attribute_rows(Token::new(table::METHOD_DEF, skeleton_row))
+                    .into_iter()
+                    .find(|(name, ..)| name == MARKER)
+                    .and_then(|(_, _, blob)| attribute_string(blob))?;
+                let marker = self
+                    .nested_of(group)
+                    .into_iter()
+                    .find(|row| type_name(*row) == Some(marker.as_str()))?;
+                let (receiver_row, receiver) = self
+                    .resolver
+                    .methods_of(marker)
+                    .into_iter()
+                    .find(|(_, method)| heaps.string(method.number(3)) == "<Extension>$")?;
+                let mut receiver = self.resolver.method_sig_at(receiver.number(4))?;
+                for ty in &mut receiver.parameters {
+                    *ty = crate::stack::substitute_with(ty, &of_method, &[]);
+                }
+                let mut shown = self.parameters(receiver_row, &receiver, generics);
+                // The receiver of static members alone needs no name.
+                if self
+                    .resolver
+                    .params_of(receiver_row)
+                    .iter()
+                    .all(|(_, _, name)| name.is_empty())
+                    && let Some((ty, _)) = shown.rsplit_once(' ')
+                {
+                    shown = ty.to_string();
+                }
+                return Some(ExtensionBlock {
+                    header: format!(
+                        "extension{}({shown})",
+                        self.type_params(&generics.method_params),
+                    ),
+                    on_receiver: shape.instance,
+                });
+            }
+        }
+        None
     }
 
     /// `IFoo.Bar` when the method implements an interface member explicitly.
@@ -2089,6 +2537,12 @@ impl<'a> Writer<'a> {
             return Vec::new();
         };
         let properties = self.resolver.assembly.table(table::PROPERTY);
+        let fields: HashSet<&str> = self
+            .resolver
+            .fields_of(type_row)
+            .into_iter()
+            .map(|(_, field)| heaps.string(field.number(1)))
+            .collect();
         let mut out = Vec::new();
         for number in start..end {
             let Some(row) = properties.row(number) else {
@@ -2122,8 +2576,13 @@ impl<'a> Writer<'a> {
                 // so it is written back.
                 None => setter.and_then(|row| auto_setter_backing(self.resolver, row)),
             };
+            // One of the accessors has a body of its own, and names the
+            // backing field `field`.
+            let field_keyword = Some(format!("<{name}>k__BackingField"))
+                .filter(|field| auto_backing.is_none() && fields.contains(field.as_str()));
             out.push(PropertyInfo {
                 token,
+                field_keyword,
                 name,
                 sig,
                 getter,
@@ -2183,13 +2642,35 @@ impl<'a> Writer<'a> {
             header.push_str("static ");
         }
         if explicit.is_none() {
-            header.push_str(&virtual_modifiers(flags, kind, false));
+            header.push_str(&self.virtual_modifiers(accessor_row, flags, kind, false));
         }
         if self.resolver.has_attribute(
             property.token,
             "System.Runtime.CompilerServices.RequiredMemberAttribute",
         ) {
             header.push_str("required ");
+        }
+        // An accessor of a struct that changes nothing is `readonly`; an
+        // automatic getter is one without saying.
+        let is_readonly = |row: u32| {
+            kind == Kind::Struct
+                && property.auto_backing.is_none()
+                && self.resolver.has_attribute(
+                    Token::new(table::METHOD_DEF, row),
+                    "System.Runtime.CompilerServices.IsReadOnlyAttribute",
+                )
+        };
+        let all_readonly = [property.getter, property.setter]
+            .into_iter()
+            .flatten()
+            .all(is_readonly);
+        let readonly_accessors: Vec<u32> = [property.getter, property.setter]
+            .into_iter()
+            .flatten()
+            .filter(|row| !all_readonly && is_readonly(*row))
+            .collect();
+        if all_readonly {
+            header.push_str("readonly ");
         }
         // The accessors' bodies, which say whether the property is unsafe.
         let mut bodies: Vec<(u32, Option<Decompiled>)> = [property.getter, property.setter]
@@ -2260,16 +2741,11 @@ impl<'a> Writer<'a> {
                     accessors.push_str(member_visibility(setter_flags & 0x7));
                     accessors.push(' ');
                 }
-                let is_init = self
-                    .resolver
-                    .method_sig_at(setter_row.map_or(0, |row| row.number(4)))
-                    .is_some_and(|sig| {
-                        sig.returns_required.iter().any(|token| {
-                            self.resolver.raw_name(*token).as_deref()
-                                == Some("System.Runtime.CompilerServices.IsExternalInit")
-                        })
-                    });
-                accessors.push_str(if is_init { "init; " } else { "set; " });
+                accessors.push_str(if self.is_init(setter) {
+                    "init; "
+                } else {
+                    "set; "
+                });
             }
             accessors.push('}');
             header.push_str(&accessors);
@@ -2307,7 +2783,11 @@ impl<'a> Writer<'a> {
                     accessors.push_str(member_visibility(accessor_flags & 0x7));
                     accessors.push(' ');
                 }
-                accessors.push_str(label);
+                accessors.push_str(if label == "set" && self.is_init(row) {
+                    "init"
+                } else {
+                    label
+                });
                 accessors.push_str("; ");
             }
             accessors.push('}');
@@ -2331,17 +2811,16 @@ impl<'a> Writer<'a> {
                 line.push_str(member_visibility(accessor_flags & 0x7));
                 line.push(' ');
             }
-            let is_init = label == "set"
-                && self
-                    .resolver
-                    .method_sig_at(method.number(4))
-                    .is_some_and(|sig| {
-                        sig.returns_required.iter().any(|token| {
-                            self.resolver.raw_name(*token).as_deref()
-                                == Some("System.Runtime.CompilerServices.IsExternalInit")
-                        })
-                    });
-            line.push_str(if is_init { "init" } else { label });
+            if readonly_accessors.contains(&row)
+                && auto_getter_backing(self.resolver, row).is_none()
+            {
+                line.push_str("readonly ");
+            }
+            line.push_str(if label == "set" && self.is_init(row) {
+                "init"
+            } else {
+                label
+            });
             let body = bodies
                 .iter()
                 .position(|(at, _)| *at == row)
@@ -2351,10 +2830,22 @@ impl<'a> Writer<'a> {
                     line.push(';');
                     self.line(&line);
                 }
+                // The accessor that only reads or writes `field`.
+                Some(_)
+                    if property.field_keyword.is_some()
+                        && (auto_getter_backing(self.resolver, row) == property.field_keyword
+                            || auto_setter_backing(self.resolver, row)
+                                == property.field_keyword) =>
+                {
+                    line.push(';');
+                    self.line(&line);
+                }
                 Some(body) => {
                     self.line(&line);
                     self.line("{");
-                    let text = body.printer().body(&body.stmts, self.indent + 1);
+                    let mut printer = body.printer();
+                    printer.field_keyword.clone_from(&property.field_keyword);
+                    let text = printer.body(&body.stmts, self.indent + 1);
                     self.out.push_str(&text);
                     self.line("}");
                 }
@@ -2362,7 +2853,31 @@ impl<'a> Writer<'a> {
         }
         self.indent -= 1;
         self.line("}");
+        if let Some(initializer) = property
+            .field_keyword
+            .as_ref()
+            .and_then(|field| initializers.get(field))
+        {
+            // Past the closing brace, on its line.
+            self.out.truncate(self.out.trim_end().len());
+            let _ = writeln!(self.out, " = {initializer};");
+        }
         let _ = heaps;
+    }
+
+    /// Whether a setter is an `init` accessor.
+    fn is_init(&self, method_row: u32) -> bool {
+        self.resolver
+            .assembly
+            .table(table::METHOD_DEF)
+            .row(method_row)
+            .and_then(|method| self.resolver.method_sig_at(method.number(4)))
+            .is_some_and(|sig| {
+                sig.returns_required.iter().any(|token| {
+                    self.resolver.raw_name(*token).as_deref()
+                        == Some("System.Runtime.CompilerServices.IsExternalInit")
+                })
+            })
     }
 
     /// Whether an `add` accessor is the one the compiler writes for a
@@ -2426,7 +2941,14 @@ impl<'a> Writer<'a> {
         out
     }
 
-    fn event(&mut self, event: &EventInfo, generics: &Generics, kind: Kind, filter: Option<&str>) {
+    fn event(
+        &mut self,
+        event: &EventInfo,
+        generics: &Generics,
+        kind: Kind,
+        initializers: &BTreeMap<String, String>,
+        filter: Option<&str>,
+    ) {
         let Some(accessor_row) = event.add.or(event.remove) else {
             return;
         };
@@ -2455,7 +2977,7 @@ impl<'a> Writer<'a> {
             header.push_str("static ");
         }
         if explicit.is_none() {
-            header.push_str(&virtual_modifiers(flags, kind, false));
+            header.push_str(&self.virtual_modifiers(accessor_row, flags, kind, false));
         }
         // An explicit implementation is named by the interface, and has its
         // accessors written out.
@@ -2474,7 +2996,14 @@ impl<'a> Writer<'a> {
             ) || event
                 .add
                 .is_some_and(|row| self.is_field_like_add(row, &event.name)));
-        if generated || kind == Kind::Interface {
+        let has_bodies = [event.add, event.remove].into_iter().flatten().any(|row| {
+            let methods = self.resolver.assembly.table(table::METHOD_DEF);
+            methods.row(row).is_some_and(|method| method.number(0) != 0)
+        });
+        if generated || (kind == Kind::Interface && !has_bodies) {
+            if let Some(initializer) = initializers.get(&event.name) {
+                let _ = write!(header, " = {initializer}");
+            }
             header.push(';');
             self.line(&header);
             return;
@@ -2535,6 +3064,8 @@ struct PropertyInfo {
     setter: Option<u32>,
     /// The backing field, when both accessors are the trivial ones.
     auto_backing: Option<String>,
+    /// The backing field of a property written with the `field` keyword.
+    field_keyword: Option<String>,
 }
 
 struct EventInfo {
@@ -2543,6 +3074,16 @@ struct EventInfo {
     ty: TypeSig,
     add: Option<u32>,
     remove: Option<u32>,
+}
+
+/// Whether the text of an initializer calls something other than a
+/// constructor without arguments, whose running before or after another
+/// initializer could be told.
+fn initializer_calls(text: &str) -> bool {
+    text.contains('(')
+        && !text.contains("=>")
+        && !(text.starts_with("new ") && text.ends_with("()") && text.matches('(').count() == 1)
+        && !text.starts_with("default(")
 }
 
 /// The backing field a trivial getter reads: `ldarg.0; ldfld F; ret`.
@@ -2813,8 +3354,35 @@ fn virtual_modifiers(flags: u32, kind: Kind, is_finalizer: bool) -> String {
     out
 }
 
-fn operator_symbol(name: &str) -> Option<&'static str> {
-    Some(match name {
+/// The C# 14 block an extension operator is written in.
+struct ExtensionBlock {
+    /// `extension<T>(ref Box<T> self)`
+    header: String,
+    /// Whether the operator changes the block's receiver, `+=` and the like,
+    /// which its method takes as the first parameter.
+    on_receiver: bool,
+}
+
+/// The symbol an operator is declared by, given its metadata name without
+/// `op_`, and whether it is the `checked` one of the two.
+fn operator_symbol(name: &str) -> Option<(bool, &'static str)> {
+    if let Some(checked) = name.strip_prefix("Checked") {
+        return operator_symbol(checked).map(|(_, symbol)| (true, symbol));
+    }
+    let symbol = match name {
+        "AdditionAssignment" => "+=",
+        "SubtractionAssignment" => "-=",
+        "MultiplicationAssignment" => "*=",
+        "DivisionAssignment" => "/=",
+        "ModulusAssignment" => "%=",
+        "BitwiseAndAssignment" => "&=",
+        "BitwiseOrAssignment" => "|=",
+        "ExclusiveOrAssignment" => "^=",
+        "LeftShiftAssignment" => "<<=",
+        "RightShiftAssignment" => ">>=",
+        "UnsignedRightShiftAssignment" => ">>>=",
+        "IncrementAssignment" => "++",
+        "DecrementAssignment" => "--",
         "Addition" => "+",
         "Subtraction" => "-",
         "Multiply" => "*",
@@ -2843,7 +3411,60 @@ fn operator_symbol(name: &str) -> Option<&'static str> {
         "Implicit" => "implicit",
         "Explicit" => "explicit",
         _ => return None,
-    })
+    };
+    Some((false, symbol))
+}
+
+/// What stands around the types of a lifted method: its attributes, and its
+/// parameters' modifiers and defaults.
+pub(crate) fn declared_of(
+    resolver: Resolver<'_>,
+    method_row: u32,
+    generics: &Generics,
+) -> crate::ir::Declared {
+    let writer = Writer {
+        resolver,
+        ..Writer::new(resolver.assembly, resolver.index, Options::default())
+    };
+    let count = resolver
+        .assembly
+        .table(table::METHOD_DEF)
+        .row(method_row)
+        .and_then(|method| resolver.method_sig_at(method.number(4)))
+        .map(|sig| sig.parameters)
+        .unwrap_or_default();
+    let rows = resolver.param_rows(method_row);
+    let params = count
+        .iter()
+        .enumerate()
+        .map(|(at, ty)| {
+            let Some((row, _, flags, _)) = rows
+                .iter()
+                .find(|(_, sequence, ..)| *sequence as usize == at + 1)
+            else {
+                return crate::ir::DeclaredParam::default();
+            };
+            let token = Token::new(table::PARAM, *row);
+            crate::ir::DeclaredParam {
+                attributes: writer.param_attributes(Some(token), generics),
+                is_in: flags & 0x0003 == 0x0001 && matches!(ty, TypeSig::ByRef(_)),
+                is_params: resolver.has_attribute(token, "System.ParamArrayAttribute"),
+                value: writer.param_default(Some(token), *flags, ty, generics),
+            }
+        })
+        .collect();
+    crate::ir::Declared {
+        attributes: writer.method_attributes(method_row, generics),
+        params,
+        is_static: false,
+        is_async: resolver.has_attribute(
+            Token::new(table::METHOD_DEF, method_row),
+            "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
+        ) || resolver.has_attribute(
+            Token::new(table::METHOD_DEF, method_row),
+            "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute",
+        ),
+    }
 }
 
 /// A constant as C# writes it.

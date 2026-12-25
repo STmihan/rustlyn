@@ -118,6 +118,8 @@ impl Cmp {
 pub enum UnOp {
     /// `-x`
     Neg,
+    /// `+x` where the operator is the type's own.
+    Plus,
     /// `~x`
     BitNot,
     /// `!x`
@@ -263,6 +265,7 @@ pub enum Expr {
         /// Which parameters are `out`: the rest of those by reference are
         /// `ref`.
         outs: Vec<bool>,
+        declared: Box<Declared>,
         body: Box<Body>,
     },
     /// `ldftn M`: the address of a method, on its way into a delegate.
@@ -276,6 +279,32 @@ pub enum Expr {
     StackAlloc(TypeSig, Box<Expr>),
     /// Raw text, for whatever the decompiler had to give up on.
     Raw(String),
+}
+
+/// What the metadata of a lambda or a local function says of it beside its
+/// types, as C# writes it.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Declared {
+    /// Its attributes, those of its result included: `[return: Tag]`.
+    pub attributes: Vec<String>,
+    /// What stands around each parameter.
+    pub params: Vec<DeclaredParam>,
+    /// Whether a local function is `static`, as far as can be told.
+    pub is_static: bool,
+    /// Whether it was compiled into an async state machine: `async` is said
+    /// though nothing is awaited.
+    pub is_async: bool,
+}
+
+/// What stands around a parameter's type and name.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct DeclaredParam {
+    /// Its attributes, each with a space after it.
+    pub attributes: String,
+    pub is_in: bool,
+    pub is_params: bool,
+    /// ` = 5`
+    pub value: String,
 }
 
 /// One piece of an interpolated string.
@@ -342,7 +371,10 @@ impl Expr {
             | Self::TypeOf(_)
             | Self::SizeOf(_) => true,
             Self::Field { receiver, .. } => receiver.as_ref().is_none_or(|inner| inner.is_pure()),
-            Self::Unary(UnOp::AddressOf | UnOp::Neg | UnOp::BitNot | UnOp::Not, inner)
+            Self::Unary(
+                UnOp::AddressOf | UnOp::Neg | UnOp::Plus | UnOp::BitNot | UnOp::Not,
+                inner,
+            )
             | Self::Box(_, inner)
             | Self::Cast(_, inner)
             | Self::As(_, inner)
@@ -836,6 +868,7 @@ pub enum Stmt {
         params: Vec<u16>,
         /// Which of the parameters are `out`.
         outs: Vec<bool>,
+        declared: Box<Declared>,
         returns: TypeSig,
         /// The `where` clauses of its own type parameters.
         constraints: String,

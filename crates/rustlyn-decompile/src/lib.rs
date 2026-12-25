@@ -20,6 +20,7 @@
 //! 4. [`print`] names the locals, decides where each is declared, and
 //!    writes the text; [`members`] does the same for the declarations.
 
+pub mod assigned;
 pub mod closures;
 pub mod data;
 pub mod fit;
@@ -372,6 +373,9 @@ pub fn decompile_body<'a>(
     }
     join_final_branches(&mut stmts);
     hoist_local_functions(&mut stmts);
+    if options.depth == 0 {
+        note_named_types(resolver, options, method_row, &stmts);
+    }
     let is_async = resolver.has_attribute(
         Token::new(table::METHOD_DEF, method_row),
         "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
@@ -389,6 +393,33 @@ pub fn decompile_body<'a>(
         is_async,
         base_call_is_trivial,
     })
+}
+
+/// Notes each nested type a body names: one the compiler made may otherwise
+/// be left out as folded away.
+fn note_named_types(resolver: Resolver<'_>, options: &Options, method_row: u32, stmts: &[Stmt]) {
+    let mut consumed = options.consumed.borrow_mut();
+    let mut note = |ty: &TypeSig| {
+        let token = match ty {
+            TypeSig::Class(token) | TypeSig::ValueType(token) => *token,
+            TypeSig::Generic { definition, .. } => match definition.as_ref() {
+                TypeSig::Class(token) | TypeSig::ValueType(token) => *token,
+                _ => return,
+            },
+            _ => return,
+        };
+        if token.table() == table::TYPE_DEF && resolver.enclosing_type(token.row()).is_some() {
+            consumed.named.insert((token.row(), method_row));
+        }
+    };
+    for stmt in stmts {
+        stmt.walk_exprs(&mut |expr| match expr {
+            ir::Expr::Field { field, .. } => note(&field.declaring),
+            ir::Expr::New { ctor, .. } => note(&ctor.declaring),
+            ir::Expr::TypeOf(ty) => note(ty),
+            _ => {}
+        });
+    }
 }
 
 /// A local function a pass moved into a block, with the statements it

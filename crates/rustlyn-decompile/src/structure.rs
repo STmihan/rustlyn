@@ -951,6 +951,7 @@ impl Structurer<'_, '_> {
                             id: u32::MAX,
                             params: Vec::new(),
                             outs: Vec::new(),
+                            declared: Box::default(),
                             body: Box::new(crate::ir::Body::Block({
                                 let mut all = filter_stmts;
                                 all.push(Stmt::Return(Some(result)));
