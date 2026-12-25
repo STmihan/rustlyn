@@ -871,8 +871,15 @@ impl BodyBinder<'_> {
         // same thing, and a static member is reached through the type. What
         // was written stays, as the type it names — a static member of a
         // generic type still needs it to know which construction — but
-        // nothing is evaluated for it.
-        let receiver = receiver.map(|receiver| self.as_type_where_static(member, receiver));
+        // nothing is evaluated for it. Of a group with both kinds of methods
+        // the conversion says which kind is meant.
+        let receiver = if self.kind_of(member) == SymbolKind::Method
+            && self.is_mixed_group(&self.compilation_member_group(member))
+        {
+            receiver
+        } else {
+            receiver.map(|receiver| self.as_type_where_static(member, receiver))
+        };
         let member = match &receiver {
             Some(base) if matches!(base.kind, BoundExpressionKind::Base) => {
                 self.base_override(member, &base.ty)
@@ -996,6 +1003,78 @@ impl BodyBinder<'_> {
             .into_iter()
             .filter(|candidate| symbols.get(*candidate).kind == SymbolKind::Method)
             .collect()
+    }
+
+    /// A method group without the methods it cannot mean where it is written
+    /// (C# 7.3): `wanted` says whether only its static methods are reached
+    /// (`Some(true)`, through a type or without a `this`), only its instance
+    /// ones (`Some(false)`, through a value), or either. Where none is of the
+    /// kind wanted the group stays as it is, and converting it is an error.
+    fn group_reached_from(
+        &self,
+        group: BoundExpression,
+        wanted: impl FnOnce() -> Option<bool>,
+    ) -> BoundExpression {
+        let (ty, span) = (group.ty, group.span);
+        let kind = match group.kind {
+            BoundExpressionKind::MethodGroup {
+                receiver,
+                mut candidates,
+            } => {
+                if self.is_mixed_group(&candidates)
+                    && let Some(wanted) = wanted()
+                {
+                    candidates.retain(|method| self.is_static(*method) == wanted);
+                }
+                BoundExpressionKind::MethodGroup {
+                    receiver,
+                    candidates,
+                }
+            }
+            kind => kind,
+        };
+        BoundExpression::new(kind, ty, span)
+    }
+
+    /// Whether some of the methods are static and some are not.
+    fn is_mixed_group(&self, methods: &[SymbolId]) -> bool {
+        methods.iter().any(|method| self.is_static(*method))
+            && methods.iter().any(|method| !self.is_static(*method))
+    }
+
+    /// The receiver of a method group written as a name alone, which says
+    /// what its methods are seen through: `this` where one of them is an
+    /// instance method, as [`Self::implicit_receiver`] otherwise. Which one is
+    /// meant a conversion says, and where that is a static one there is no
+    /// receiver after all (see `convert_method_group`) — nor does a lambda
+    /// around the group capture `this` for it.
+    fn implicit_group_receiver(
+        &mut self,
+        candidates: &[SymbolId],
+        span: TextSpan,
+    ) -> Option<Box<BoundExpression>> {
+        if !self.is_mixed_group(candidates) {
+            return self.implicit_receiver(*candidates.first()?, span);
+        }
+        Some(Box::new(BoundExpression::new(
+            BoundExpressionKind::This,
+            self.this_type(),
+            span,
+        )))
+    }
+
+    /// Whether code runs before there is a `this` to read: the initializer of
+    /// a field or a property, and what a constructor hands to another.
+    fn precedes_this(&self, node: &SyntaxNode) -> bool {
+        self.in_initializer
+            || node.ancestors().any(|ancestor| {
+                matches!(
+                    ancestor.kind(),
+                    SyntaxKind::BaseConstructorInitializer
+                        | SyntaxKind::ThisConstructorInitializer
+                        | SyntaxKind::PrimaryConstructorBaseType
+                )
+            })
     }
 
     /// A bare name: a local, a parameter, a member of the enclosing type, or a
@@ -1176,6 +1255,20 @@ impl BodyBinder<'_> {
                 self.report_object_required(found, span);
             }
             self.check_accessible(found, &name, span);
+            if self.kind_of(found) == SymbolKind::Method {
+                let group = self.member_access(found, None, ty, span);
+                let mut group = self.group_reached_from(group, || {
+                    (self.static_context() || self.precedes_this(node)).then_some(true)
+                });
+                if let BoundExpressionKind::MethodGroup {
+                    receiver,
+                    candidates,
+                } = &mut group.kind
+                {
+                    *receiver = self.implicit_group_receiver(candidates, span);
+                }
+                return group;
+            }
             let receiver = self.implicit_receiver(found, span);
             return self.member_access(found, receiver, ty, span);
         }
@@ -1829,6 +1922,7 @@ impl BodyBinder<'_> {
             _ => Some(Box::new(receiver)),
         };
         let access = self.member_access(found, receiver, ty, span);
+        let access = self.group_reached_from(access, || (!color_color).then_some(!value_receiver));
         // `value.M` names the extension methods of that name as well as the
         // instance ones, which a conversion to a delegate and a natural
         // type turn to where no instance method serves (§12.8.10.3).

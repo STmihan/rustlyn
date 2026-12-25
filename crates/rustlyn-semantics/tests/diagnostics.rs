@@ -3727,3 +3727,22 @@ fn a_guard_that_does_not_convert_to_bool_is_an_error() {
         ]
     );
 }
+
+#[test]
+fn a_delegate_of_an_instance_method_needs_an_instance() {
+    let source = "using System;
+class C {
+    void J(int i) { }
+    void K(int i) { }
+    static void K(string s) { }
+    static void S() { Action<int> a = J; }
+    static void T() { Action<int> a = C.J; Action<string> b = K; Action<string> c = C.K; }
+    void U(C other) { Action<int> a = J, b = K, c = other.K; Action<string> d = K; }
+}";
+    let needed = |group: &str| {
+        format!(
+            "CS0120 '{group}': An object reference is required for the non-static field, method, or property 'C.J(int)'"
+        )
+    };
+    assert_eq!(diagnose(source), [needed("J"), needed("C.J")]);
+}

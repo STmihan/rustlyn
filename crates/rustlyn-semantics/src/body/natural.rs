@@ -820,6 +820,12 @@ impl BodyBinder<'_> {
                 kind: BoundExpressionKind::TypeExpression(_),
                 ..
             }) => Some(true),
+            // The `this` a name alone stands on was not written.
+            Some(BoundExpression {
+                kind: BoundExpressionKind::This,
+                span,
+                ..
+            }) if *span == group.span => None,
             Some(_) => Some(false),
             None if self.static_context() => Some(true),
             None => None,

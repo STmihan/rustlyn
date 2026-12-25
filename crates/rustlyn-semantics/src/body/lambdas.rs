@@ -443,19 +443,53 @@ impl BodyBinder<'_> {
                 return BoundExpression::error(span);
             }
         }
-        // `base.F` names the base's method itself, not whatever overrides it.
-        let virtual_dispatch = receiver
-            .as_ref()
-            .is_some_and(|receiver| !matches!(receiver.kind, BoundExpressionKind::Base))
-            && self.is_virtual_call(method, None);
+        // An instance method needs an instance: `C.M`, an `M` in a static
+        // member and an outer type's `M` name none.
+        let has_an_instance = match self.syntax_at(span).map(|group| group.kind()) {
+            Some(SyntaxKind::SimpleMemberAccessExpression) => receiver
+                .as_ref()
+                .is_some_and(|on| !matches!(on.kind, BoundExpressionKind::TypeExpression(_))),
+            Some(SyntaxKind::IdentifierName | SyntaxKind::GenericName) => {
+                !self.static_context()
+                    && symbols.get(method).container.is_none_or(|container| {
+                        self.this_type().symbol().is_none_or(|this| {
+                            self.binder.derives_from_definition(this, container, 0)
+                        })
+                    })
+            }
+            _ => true,
+        };
+        if self.needs_this(method) && !has_an_instance {
+            self.report_object_required(method, span);
+            return BoundExpression::error(span);
+        }
         // A method group written with nothing in front of it still needs the
         // receiver the delegate will be closed over: `Func<int, int> step =
         // Twice;` inside an instance method names an instance method, and a
         // delegate to one may not be made over a null.
         let receiver = match receiver {
-            Some(receiver) => Some(Box::new(self.receiver_through(*receiver, through))),
+            Some(receiver)
+                if self.is_static(method)
+                    && !from_extensions
+                    && !matches!(receiver.kind, BoundExpressionKind::TypeExpression(_)) =>
+            {
+                // The group stood on a value because another of its methods is
+                // an instance one; this one has no receiver but the type.
+                self.static_group_receiver(method, &receiver.ty, span)
+            }
+            Some(receiver) => {
+                if matches!(receiver.kind, BoundExpressionKind::This) {
+                    self.note_this_capture();
+                }
+                Some(Box::new(self.receiver_through(*receiver, through)))
+            }
             None => self.implicit_receiver(method, span),
         };
+        // `base.F` names the base's method itself, not whatever overrides it.
+        let virtual_dispatch = receiver
+            .as_ref()
+            .is_some_and(|receiver| !matches!(receiver.kind, BoundExpressionKind::Base))
+            && self.is_virtual_call(method, None);
         // The overload the delegate chose is what the group's name means
         // now, to an editor asking too: `del = Cubic.Out` for a three-
         // argument delegate is `Out(float, float, float)`, not the first
@@ -498,6 +532,33 @@ impl BodyBinder<'_> {
             target.clone(),
             span,
         )
+    }
+
+    /// What a static method of a group that stands on a value of type `on` is
+    /// reached through: the construction of a generic type that `on` is or
+    /// derives from, and nothing for any other.
+    fn static_group_receiver(
+        &self,
+        method: SymbolId,
+        on: &Type,
+        span: TextSpan,
+    ) -> Option<Box<BoundExpression>> {
+        let symbols = self.binder.compilation().symbols();
+        let container = symbols.get(method).container.filter(|container| {
+            symbols
+                .get(*container)
+                .as_named_type()
+                .is_some_and(|detail| !detail.type_parameters.is_empty())
+        })?;
+        let ty = self
+            .binder
+            .constructed_from(on, container)
+            .unwrap_or_else(|| self.binder.self_type(container));
+        Some(Box::new(BoundExpression::new(
+            BoundExpressionKind::TypeExpression(container),
+            ty,
+            span,
+        )))
     }
 
     /// `&M` given to a function pointer: the static method of the group

@@ -32907,3 +32907,126 @@ static class P
          [bool][bool][bool][bool]none five over 6\n",
     );
 }
+
+/// A method group may hold an instance method and a static one. The conversion
+/// to a delegate says which is meant, and only the instance one is closed over
+/// `this` — which a lambda around the group then has no need to capture. The
+/// output is `csc`'s.
+#[test]
+fn a_static_method_beside_an_instance_one_of_its_name_is_no_delegate_on_this() {
+    check(
+        "StaticMethodsOfMixedGroups",
+        r#"
+using System;
+using System.Linq;
+class Generic<T>
+{
+    protected void V(int a) { }
+    protected static void V(object o) => Console.WriteLine(typeof(T).Name + " static " + o);
+    protected static void W(int a) { }
+    protected void W(object o) => Console.WriteLine(typeof(T).Name + " instance " + o + (this != null));
+}
+class Derived : Generic<string>
+{
+    static Action<object> held = V;
+    Action<object> kept = V;
+    static readonly Derived self = new Derived();
+    public static void Static() { Action<object> a = V; a(1); held(2); self.kept(3); }
+    public void Instance()
+    {
+        Action<object> a = V, b = W, c = this.W, d = Derived.V;
+        a(4); b(5); c(6); d(7);
+    }
+}
+class Base
+{
+    public void X(string s) => Console.WriteLine("instance " + s);
+    public static void X(object o) => Console.WriteLine("static " + o);
+    public static Action<string> InStatic() => X;
+    public Action<string> InInstance() => X;
+    public Action<string> OnThis() => this.X;
+    public static Action<string> OnType() => Base.X;
+    public Func<Action<string>> InLambda() => () => X;
+    public Func<Action<object>> StaticInLambda() => () => X;
+}
+class Virtual
+{
+    public static string F(object o) => "static";
+    public virtual string F(string s) => "Virtual";
+    public Func<string, string> G() => F;
+}
+class Overriding : Virtual
+{
+    public override string F(string s) => "Overriding";
+}
+struct Value
+{
+    public void F(int a) { }
+    public static int F(object a) => 1;
+    // A lambda of a struct cannot read `this`, and has no need to.
+    public Func<Func<object, int>> G() => () => F;
+}
+class Named
+{
+    Named() : this(First) { }
+    Named(Func<object, int> f) { Console.WriteLine(f(null)); }
+    int First(int a) => 0;
+    static int First(object a) => 8;
+    static void Two(int a, Func<object, int> f) => Console.WriteLine(f(null) + a);
+    static Named Color => new Named(First);
+    void Run() { Two(f: First, a: 1); Console.WriteLine(new[] { "" }.Select(First).Sum()); }
+    public static void Test() => new Named().Run();
+}
+class Color
+{
+    public string M(int i) => "instance";
+    public static string M(string s) => "static";
+}
+class Holder
+{
+    Color Color { get; } = new Color();
+    public void Run()
+    {
+        Func<string, string> a = Color.M;
+        Func<int, string> b = Color.M;
+        Console.WriteLine(a("") + " " + b(1));
+    }
+}
+static class P
+{
+    static void Main()
+    {
+        Derived.Static();
+        new Derived().Instance();
+        var b = new Base();
+        Base.InStatic()("a"); b.InInstance()("b"); b.OnThis()("c"); Base.OnType()("d"); b.InLambda()()("e");
+        var held = b.StaticInLambda();
+        held()("f");
+        Console.WriteLine(held.Target == b);
+        Console.WriteLine(new Overriding().G()("") + " " + new Value().G()()(1));
+        Named.Test();
+        new Holder().Run();
+    }
+}
+"#,
+        "String static 1\n\
+         String static 2\n\
+         String static 3\n\
+         String static 4\n\
+         String instance 5True\n\
+         String instance 6True\n\
+         String static 7\n\
+         static a\n\
+         instance b\n\
+         instance c\n\
+         static d\n\
+         instance e\n\
+         static f\n\
+         False\n\
+         Overriding 1\n\
+         8\n\
+         9\n\
+         8\n\
+         static instance\n",
+    );
+}
