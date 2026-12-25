@@ -55,6 +55,13 @@ const DEFERRED_REINDEX_DELAY: Duration = Duration::from_secs(12);
 /// Push-diagnostics debounce after `didChange` for clients without pull diagnostics.
 const PUSH_DIAG_DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// How long the threads may take to end once the client is gone. What a
+/// thread is in the middle of on a large project — a compile, a snapshot of
+/// hundreds of megabytes — takes many seconds, which an editor does not wait
+/// before it kills the server; the process ending under it does no harm,
+/// since every file is written beside its place and renamed into it.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
 const PROGRESS_TOKEN: &str = "rustlyn/workspaceLoad";
 
 /// Request scheduling lane.
@@ -363,8 +370,9 @@ pub fn run_event_loop(
     for token in in_flight.values() {
         token.store(true, Ordering::Release);
     }
+    let deadline = Instant::now() + EXIT_GRACE;
     if let Some(ref mut gh) = genhost {
-        gh.shutdown();
+        gh.shutdown_by(deadline);
     }
     let _ = compile_tx.send(CompileCommand::Shutdown);
     drop(interactive_tx);
@@ -374,10 +382,20 @@ pub fn run_event_loop(
     drop(outbox_tx);
     drop(outbox_rx);
 
-    for handle in worker_handles {
-        let _ = handle.join();
+    for handle in worker_handles.into_iter().chain([compiler_handle]) {
+        join_by(handle, deadline);
     }
-    let _ = compiler_handle.join();
+}
+
+/// Joins `thread` if it ends by `deadline`, and leaves it running otherwise.
+pub(crate) fn join_by(thread: std::thread::JoinHandle<()>, deadline: Instant) {
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = thread.join();
 }
 
 /// Lane 1a worker loop: dedicated exclusively to interactive user-facing requests.
@@ -1253,6 +1271,19 @@ mod tests {
                 "expected HeavyHigh lane for {method}"
             );
         }
+    }
+
+    #[test]
+    fn a_thread_that_does_not_end_is_left() {
+        let (tx, rx) = crossbeam_channel::unbounded::<()>();
+        let busy = std::thread::spawn(move || {
+            let _ = rx.recv();
+        });
+        let started = Instant::now();
+        join_by(busy, started + Duration::from_millis(30));
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(tx);
+        join_by(std::thread::spawn(|| {}), Instant::now() + EXIT_GRACE);
     }
 
     #[test]

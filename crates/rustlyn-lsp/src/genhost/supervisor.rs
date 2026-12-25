@@ -482,6 +482,16 @@ impl GenHostHandle {
         let _ = self.tx.send(GenHostCommand::Shutdown);
     }
 
+    /// Stops the supervisor, waiting for it no longer than `deadline`. A
+    /// child left in the middle of a run ends by itself: what it reads its
+    /// requests from closes with this process.
+    pub fn shutdown_by(&mut self, deadline: Instant) {
+        self.signal_shutdown();
+        if let Some(handle) = self.thread.take() {
+            crate::scheduler::join_by(handle, deadline);
+        }
+    }
+
     /// Stops the supervisor and shuts down any running `rustlyn-genhost` child.
     pub fn shutdown(&mut self) {
         let _ = self.tx.send(GenHostCommand::Shutdown);

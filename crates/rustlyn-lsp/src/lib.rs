@@ -131,7 +131,10 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
         legend,
     ));
 
-    scheduler::run_event_loop(connection, state, genhost_setup);
+    scheduler::run_event_loop(connection, state.clone(), genhost_setup);
+    // Not dropped: letting go of a large project's symbols one by one takes
+    // seconds, and the process that ends now lets go of them all at once.
+    std::mem::forget(state);
     Ok(())
 }
 
