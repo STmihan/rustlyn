@@ -32635,3 +32635,30 @@ class P {
          local d Optional, HasDefault [OptionalAttribute]  True\n",
     );
 }
+
+/// A negative `int`, `short` or `sbyte` cast to `ulong` keeps its sign
+/// bits, a constant, a variable, an enum and a nullable alike. The output
+/// is `csc`'s.
+#[test]
+fn a_signed_integer_becomes_a_ulong_by_its_sign() {
+    check(
+        "SignedToUlong",
+        r#"
+using System;
+enum E { Low = -2 } enum U : ulong { None }
+class P { static T Id<T>(T t) => t; static void Main() {
+  int i = -2; short s = -3; sbyte b = -4; long l = -5; nint n = -6; int? m = -7;
+  Console.WriteLine((ulong)i + " " + (ulong)s + " " + (ulong)b + " " + (ulong)l + " " + (ulong)n + " " + (ulong?)m);
+  Console.WriteLine(unchecked((ulong)(-2)) + " " + Id(unchecked((ulong)(sbyte)-1)) + " " + (ulong)Id(E.Low) + " " + (ulong)(U)i);
+  uint u = 4000000000; char c = (char)65535; byte y = 200; double d = 1.5; Console.WriteLine((ulong)u + " " + (ulong)c + " " + (ulong)y + " " + (ulong)d);
+  ulong sum = 1; unchecked { sum += (ulong)i; sum ^= (ulong)s; } Console.WriteLine(sum);
+  try { Console.WriteLine(checked((ulong)i)); } catch (OverflowException) { Console.WriteLine("overflow"); }
+} }
+"#,
+        "18446744073709551614 18446744073709551613 18446744073709551612 18446744073709551611 18446744073709551610 18446744073709551609\n\
+         18446744073709551614 18446744073709551615 18446744073709551614 18446744073709551614\n\
+         4000000000 65535 200 1\n\
+         2\n\
+         overflow\n",
+    );
+}

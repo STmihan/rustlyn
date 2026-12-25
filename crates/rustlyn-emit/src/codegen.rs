@@ -8902,6 +8902,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     Some(SpecialType::Int64 | SpecialType::UInt64) if source_unsigned => {
                         self.stream.emit(Instruction::ConvertU8);
                     }
+                    Some(SpecialType::UInt64) => self.stream.emit(Instruction::ConvertI8),
                     Some(SpecialType::Single | SpecialType::Double) if source_unsigned => {
                         self.stream.emit(Instruction::ConvertRUnsigned);
                         self.convert_number(target);
@@ -8933,6 +8934,15 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             match (source, destination) {
                 (Some(SpecialType::UInt32), Some(SpecialType::Int64 | SpecialType::UInt64)) => {
                     self.stream.emit(Instruction::ConvertU8);
+                    return Ok(());
+                }
+                // A signed integer widens by its sign whatever it becomes:
+                // `(ulong)(-2)` is `ulong.MaxValue - 1`.
+                (
+                    Some(SpecialType::SByte | SpecialType::Int16 | SpecialType::Int32),
+                    Some(SpecialType::UInt64),
+                ) => {
+                    self.stream.emit(Instruction::ConvertI8);
                     return Ok(());
                 }
                 (
