@@ -570,7 +570,9 @@ mod tests {
         };
         cache.store(&key, print, Counted("built once".into()));
 
-        write(&file, "class B {}");
+        // Of another length: a file is known by its time and its length, and
+        // two writes this close may get the same time.
+        write(&file, "class Changed {}");
         assert!(matches!(
             cache.lookup::<Counted>(&key, &file).expect("lookup"),
             Lookup::Miss(..)
