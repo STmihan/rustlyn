@@ -11,6 +11,7 @@ use crate::bound::{
     BoundPattern, BoundPatternKind, BoundRecursivePattern, BoundSwitchArm, BoundSwitchLabel,
     ConstantValue, LocalId,
 };
+use crate::checks::contains_error;
 use crate::conversions::BinaryOperator;
 use crate::corlib::SpecialType;
 use crate::symbol::{Modifiers, SymbolId, SymbolKind, TypeKind};
@@ -1641,8 +1642,14 @@ impl BodyBinder<'_> {
         // say.
         let mut ty = target.cloned().unwrap_or(Type::Error);
         if target.is_none() {
+            // A tuple of values without types, `([], null)`, has none itself
+            // and takes another arm's.
+            let has_a_type = |arm: &BoundSwitchArm| {
+                !matches!(arm.value.ty, Type::Null) && !contains_error(&arm.value.ty)
+            };
+            let settled = arms.iter().any(has_a_type);
             for arm in &arms {
-                if arm.value.ty.is_error() {
+                if arm.value.ty.is_error() || (settled && contains_error(&arm.value.ty)) {
                     continue;
                 }
                 // Once an arm is `dynamic` the arms are: every type converts
@@ -1670,13 +1677,17 @@ impl BodyBinder<'_> {
             // operatorToken` is an `ExpressionSyntax` beside a `SyntaxToken`
             // — so the arms cannot say what this is (§12.6.3.15), and it
             // waits for what it is given to, as one with typeless arms does.
+            // Nor does a type that converts to an arm's in turn say it, as
+            // for a conditional: neither of the two is the better one.
             let agreed = arms.iter().all(|arm| {
                 arm.value.ty.is_error()
                     || matches!(arm.value.ty, Type::Null)
                     || typeless(&arm.value)
-                    || arm.value.ty == ty
-                    || self.binder.converts_implicitly(&arm.value.ty, &ty)
-                    || self.constant_fits(&arm.value, &ty)
+                    || matches!(ty, Type::Dynamic)
+                    || self.identical(&arm.value.ty, &ty)
+                    || (self.branch_reaches(&arm.value, &ty)
+                        && (contains_error(&arm.value.ty)
+                            || !self.binder.converts_implicitly(&ty, &arm.value.ty)))
             });
             if !agreed && !ty.is_error() {
                 self.branch_types.insert(

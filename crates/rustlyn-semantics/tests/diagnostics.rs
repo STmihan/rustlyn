@@ -3746,3 +3746,36 @@ class C {
     };
     assert_eq!(diagnose(source), [needed("J"), needed("C.J")]);
 }
+
+#[test]
+fn a_conditional_whose_branches_convert_to_each_other_has_no_type_of_its_own() {
+    let source = "struct A { public static implicit operator A(B b) => default; }
+struct B { public static implicit operator B(A a) => default; }
+class C { void M(bool f, A a, B b) { var v = f ? a : b; B x = f ? a : b; int? n = f ? null : 1; } }";
+    let ambiguous = "CS0172 'f ? a : b': Type of conditional expression cannot be determined because 'A' and 'B' implicitly convert to one another";
+    let newer = |branches: &str, first: &str, second: &str| {
+        format!(
+            "CS8957 '{branches}': Conditional expression is not valid in language version 8.0 because a common type was not found between '{first}' and '{second}'. To use a target-typed conversion, upgrade to language version 9.0 or greater."
+        )
+    };
+    assert_eq!(diagnose_as(LanguageVersion::CSharp9, source), [ambiguous]);
+    assert_eq!(
+        diagnose_as(LanguageVersion::CSharp8, source),
+        [
+            ambiguous.to_string(),
+            newer("f ? a : b", "A", "B"),
+            newer("f ? null : 1", "<null>", "int"),
+        ]
+    );
+}
+
+#[test]
+fn a_switch_whose_arms_convert_to_each_other_has_no_type_of_its_own() {
+    let source = "struct A { public static implicit operator A(B b) => default; }
+struct B { public static implicit operator B(A a) => default; }
+class C { void M(int i, A a, B b) { var v = i switch { 0 => a, _ => b }; B x = i switch { 0 => a, _ => b }; } }";
+    assert_eq!(
+        diagnose(source),
+        ["CS8506 'switch': No best type was found for the switch expression."]
+    );
+}

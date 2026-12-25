@@ -113,6 +113,18 @@ impl BodyBinder<'_> {
                 let first = self.bind_expression(first);
                 let second = self.bind_expression(second);
                 let shown = self.described(&first).zip(self.described(&second));
+                let has_a_type = |branch: &BoundExpression| {
+                    !typeless(branch) && !matches!(branch.ty, Type::Null)
+                };
+                let code = if has_a_type(&first)
+                    && has_a_type(&second)
+                    && self.branch_reaches(&first, &second.ty)
+                    && self.branch_reaches(&second, &first.ty)
+                {
+                    ErrorCode::ErrAmbigQM
+                } else {
+                    ErrorCode::ErrInvalidQM
+                };
                 let found = self.body.diagnostics.split_off(floor.2);
                 self.unwind_speculation(floor);
                 if found.iter().any(|(_, diagnostic)| diagnostic.is_error()) {
@@ -122,7 +134,7 @@ impl BodyBinder<'_> {
                         }
                     }
                 } else if let Some((first, second)) = shown {
-                    self.report(ErrorCode::ErrInvalidQM, at, &[&first, &second]);
+                    self.report(code, at, &[&first, &second]);
                 }
             }
             _ => return value,
@@ -169,8 +181,12 @@ impl BodyBinder<'_> {
             BoundExpressionKind::UnboundCollection(_) => {
                 self.collection_element(ty).is_some() || matches!(ty, Type::Array { .. })
             }
+            // One that waits for a type itself is of the type all its own
+            // branches reach, as far as their types say.
             BoundExpressionKind::UnboundConditional(_) | BoundExpressionKind::UnboundSwitch(_) => {
-                false
+                self.branch_types_of(value)
+                    .iter()
+                    .all(|branch| !branch.is_error() && self.binder.converts_implicitly(branch, ty))
             }
             _ => true,
         }

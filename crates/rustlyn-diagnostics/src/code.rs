@@ -164,6 +164,8 @@ error_codes! {
     ErrAbstractHasBody = 500, Error, "'{0}' cannot declare a body because it is marked abstract";
     ErrReturnExpected = 161, Error, "'{0}': not all code paths return a value";
     ErrValueCantBeNull = 37, Error, "Cannot convert null to '{0}' because it is a non-nullable value type";
+    ErrAmbigQM = 172, Error, "Type of conditional expression cannot be determined because '{0}' and '{1}' implicitly convert to one another";
+    ErrNoImplicitConvTargetTypedConditional = 8957, Error, "Conditional expression is not valid in language version {0} because a common type was not found between '{1}' and '{2}'. To use a target-typed conversion, upgrade to language version {3} or greater.";
     ErrInvalidQM = 173, Error, "Type of conditional expression cannot be determined because there is no implicit conversion between '{0}' and '{1}'";
     ErrTypeVarCantBeNull = 403, Error, "Cannot convert null to type parameter '{0}' because it could be a non-nullable value type. Consider using 'default({0})' instead.";
     ErrCantConvAnonMethReturns = 1662, Error, "Cannot convert {0} to intended delegate type because some of the return types in the block are not implicitly convertible to the delegate return type";

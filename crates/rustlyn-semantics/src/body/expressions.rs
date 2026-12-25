@@ -2,7 +2,7 @@
 //! interpolated strings, conditionals and `await`.
 
 use rustlyn_diagnostics::ErrorCode;
-use rustlyn_syntax::{SyntaxKind, SyntaxNode, TokenValue};
+use rustlyn_syntax::{LanguageVersion, SyntaxKind, SyntaxNode, TokenValue};
 use rustlyn_text::TextSpan;
 
 use super::{BodyBinder, binary_operator, compound_operator, identifier_text, typeless};
@@ -11,6 +11,7 @@ use crate::bound::{
     BoundAwaiting, BoundExpression, BoundExpressionKind, BoundPattern, BoundPatternKind,
     BoundSwitchArm, ConstantValue, DynamicUnary, IncrementOperator, UnaryOperator,
 };
+use crate::checks::contains_error;
 use crate::corlib::SpecialType;
 use crate::decimal::{Decimal, DecimalError};
 use crate::symbol::{Modifiers, RefKind, SymbolKind};
@@ -88,12 +89,34 @@ impl BodyBinder<'_> {
         let condition = self.bind_condition(condition_node.as_ref());
         if let Some(target) = target {
             // Each branch has to reach what the whole is given to.
+            let version = self.language_version();
+            let has_targets = version.at_least(LanguageVersion::CSharp9);
+            let before = self.speculation_floor().2;
             let consequence = self.bind_expression(&first);
+            let first_shown = (!has_targets).then(|| self.described(&consequence));
             self.check_assignable(&first, &consequence, target);
             let consequence = self.convert(consequence, target);
             let alternative = self.bind_expression(&second);
+            let second_shown = (!has_targets).then(|| self.described(&alternative));
             self.check_assignable(&second, &alternative, target);
             let alternative = self.convert(alternative, target);
+            // Where they do, C# 9 is the first to ask them.
+            if let (Some(Some(first)), Some(Some(second))) = (first_shown, second_shown)
+                && !self.body.diagnostics[before..]
+                    .iter()
+                    .any(|(_, diagnostic)| diagnostic.is_error())
+            {
+                self.report(
+                    ErrorCode::ErrNoImplicitConvTargetTypedConditional,
+                    span,
+                    &[
+                        &version.to_string(),
+                        &first,
+                        &second,
+                        &LanguageVersion::CSharp9.to_string(),
+                    ],
+                );
+            }
             return at(
                 BoundExpressionKind::Conditional {
                     condition: Box::new(condition),
@@ -210,38 +233,19 @@ impl BodyBinder<'_> {
             {
                 alternative.ty.clone()
             }
-            _ if self
-                .binder
-                .converts_implicitly(&alternative.ty, &consequence.ty) =>
-            {
-                consequence.ty.clone()
-            }
-            // A constant reaches types nothing else does: the `0` in
-            // `Private | (isStatic ? Static : 0)` is a value of the enum on
-            // the other side, and the whole thing is that enum (§10.2.4).
-            _ if self.constant_fits(&alternative, &consequence.ty) => consequence.ty.clone(),
-            _ if self.constant_fits(&consequence, &alternative.ty) => alternative.ty.clone(),
-            _ if self
-                .binder
-                .converts_implicitly(&consequence.ty, &alternative.ty) =>
-            {
-                alternative.ty.clone()
-            }
-            _ if consequence.ty.is_error()
-                || alternative.ty.is_error()
-                || typeless(&consequence)
-                || typeless(&alternative) =>
-            {
-                alternative.ty.clone()
-            }
-            // Neither branch's type takes the other — `simple ? new
-            // Simple(...) : new Complex(...)` — so the conditional is typed
-            // by what it is given to (§12.18), and waits for that.
-            _ => {
-                self.branch_types
-                    .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
-                return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
-            }
+            _ if consequence.ty.is_error() || alternative.ty.is_error() => consequence.ty.clone(),
+            _ => match self.settled_by_branches(&consequence, &alternative) {
+                Some(ty) => ty,
+                // Neither branch's type takes the other — `simple ? new
+                // Simple(...) : new Complex(...)` — or each takes the other,
+                // so the conditional is typed by what it is given to
+                // (§12.18), and waits for that.
+                None => {
+                    self.branch_types
+                        .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
+                    return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+                }
+            },
         };
         // `(1, null)` has no type either, and two of them no more.
         if holds_a_null(&ty) {
@@ -283,6 +287,65 @@ impl BodyBinder<'_> {
             },
             ty,
         )
+    }
+
+    /// The type two branches with types of their own give a conditional
+    /// (§12.18): that of the one the other converts to. Where each converts
+    /// to the other's, as a constant may, the types alone decide: `f ? b :
+    /// 1` on a `byte` is an `int`. `None` where that settles nothing either,
+    /// as for two structs with a conversion each to the other: picking one
+    /// would convert the other there and back.
+    fn settled_by_branches(
+        &self,
+        consequence: &BoundExpression,
+        alternative: &BoundExpression,
+    ) -> Option<Type> {
+        let (first, second) = (&consequence.ty, &alternative.ty);
+        match (contains_error(first), contains_error(second)) {
+            // `f ? pair : ([], null)`: a tuple of values without types has
+            // none itself, and takes the other's.
+            (false, true) => {
+                return self
+                    .branch_reaches(alternative, first)
+                    .then(|| first.clone());
+            }
+            (true, false) => {
+                return self
+                    .branch_reaches(consequence, second)
+                    .then(|| second.clone());
+            }
+            // Neither has a type, unless what is wrong was reported.
+            (true, true) => {
+                return (!holds_a_typeless(consequence) && !holds_a_typeless(alternative))
+                    .then(|| first.clone());
+            }
+            (false, false) => {}
+        }
+        match (
+            self.branch_reaches(alternative, first),
+            self.branch_reaches(consequence, second),
+        ) {
+            (true, false) => Some(first.clone()),
+            (false, true) => Some(second.clone()),
+            (true, true) if self.identical(first, second) => Some(first.clone()),
+            (true, true) => match (
+                self.binder.converts_implicitly(second, first),
+                self.binder.converts_implicitly(first, second),
+            ) {
+                (true, false) => Some(first.clone()),
+                (false, true) => Some(second.clone()),
+                _ => None,
+            },
+            (false, false) => None,
+        }
+    }
+
+    /// Whether a branch converts to the type of the other. A constant
+    /// reaches types nothing else does: the `0` in `Private | (isStatic ?
+    /// Static : 0)` is a value of the enum on the other side, and the whole
+    /// thing is that enum (§10.2.4).
+    pub(super) fn branch_reaches(&self, branch: &BoundExpression, ty: &Type) -> bool {
+        self.binder.converts_implicitly(&branch.ty, ty) || self.constant_fits(branch, ty)
     }
 
     /// Binds what should be a `bool`, reporting it if it is not.
@@ -2297,6 +2360,12 @@ fn lone_surrogate(text: &str) -> Option<u16> {
 /// has none: what `flag ? null : holder.Close` is left as.
 fn lacks_a_type(value: &BoundExpression) -> bool {
     typeless(value) || value.ty.is_error() && branches_of(value).any(lacks_a_type)
+}
+
+/// Whether a value is a tuple with an element that has no type of its own.
+fn holds_a_typeless(value: &BoundExpression) -> bool {
+    matches!(&value.kind, BoundExpressionKind::TupleCreation(elements)
+        if elements.iter().any(|element| typeless(element) || holds_a_typeless(element)))
 }
 
 /// Whether a value is a method group, or has one among its branches.

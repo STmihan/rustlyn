@@ -33030,3 +33030,60 @@ static class P
          static instance\n",
     );
 }
+
+/// Where the types of two branches convert to each other neither is the type of
+/// the whole, and each branch converts to what the whole is given to (C# 9):
+/// `Vector3 v = flag ? vector2 : vector3` keeps the `z` of its `vector3`. The
+/// output is `csc`'s.
+#[test]
+fn branches_that_convert_to_each_other_convert_to_the_target() {
+    check(
+        "BranchesThatConvertToEachOther",
+        r#"
+using System;
+using System.Collections.Generic;
+struct Small { public int X; public static implicit operator Small(Big b) => new Small { X = b.X }; }
+struct Big { public int X, Y; public static implicit operator Big(Small s) => new Big { X = s.X }; }
+static class P
+{
+    static Big Kept { get; set; }
+    static Big Id(Big b) => b;
+    static Big Pick(bool f, Small s, Big b) => f ? s : b;
+    static Big Arm(int i, Small s, Big b) => i switch { 0 => s, 1 => b, _ => s };
+    static string Name<T>(T value) => typeof(T).Name;
+    static void Main()
+    {
+        bool yes = DateTime.Now.Year > 0;
+        var s = new Small { X = 1 };
+        var b = new Big { X = 1, Y = 2 };
+        Kept = yes ? b : s;
+        Big[] array = { yes ? b : s };
+        Func<Big> lambda = () => yes ? b : s;
+        Big? nullable = yes ? b : s;
+        var list = new List<Big> { yes ? b : s };
+        var (first, _) = ((Big)(yes ? b : s), 0);
+        Console.WriteLine($"{Pick(false, s, b).Y} {Kept.Y} {Id(yes ? b : s).Y} {array[0].Y} {lambda().Y} {nullable.Value.Y} {list[0].Y} {first.Y}");
+        Console.WriteLine($"{Pick(true, s, b).Y} {Arm(0, s, b).Y} {Arm(1, s, b).Y} {Arm(2, s, b).Y}");
+        // The outer one has the type of its only branch with a type.
+        Big nested = yes ? (yes ? b : s) : s;
+        Console.WriteLine(nested.Y);
+        byte one = 1; short two = 2; int? maybe = 3;
+        Console.WriteLine($"{Name(yes ? one : 1)} {Name(yes ? 1 : one)} {Name(yes ? two : 1)} {Name(yes ? one : two)} {Name(yes ? DayOfWeek.Friday : 0)}");
+        Console.WriteLine($"{Name(two switch { 2 => one, _ => 1 })} {Name(yes ? maybe : yes ? null : 2)}");
+        // A tuple of values without types has none itself.
+        (List<int> Items, string Text) pair = (new List<int> { 1 }, "typed");
+        var (items, text) = yes ? pair : ([], null);
+        var (others, _) = one switch { 0 => ([], null), 1 => ([1, 2], null), _ => pair };
+        (List<int>, string) both = yes ? ([], "both") : ([1], "");
+        Console.WriteLine($"{items.Count} {text} {others.Count} {both.Item1.Count} {both.Item2}");
+    }
+}
+"#,
+        "2 2 2 2 2 2 2 2\n\
+         0 0 2 0\n\
+         0\n\
+         Int32 Int32 Int32 Int16 DayOfWeek\n\
+         Int32 Nullable`1\n\
+         1 typed 2 0 both\n",
+    );
+}
