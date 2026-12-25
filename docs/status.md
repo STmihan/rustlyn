@@ -36,7 +36,7 @@ the binder sweep answers it on the same sources: the 2,242 files of the Roslyn
 compiler itself (`Compilers/Core/Portable` with `Core/AnalyzerDriver`,
 `Compilers/CSharp/Portable` with `CSharp/CSharpAnalyzerDriver`, and
 `src/Dependencies`) bind against a real `Microsoft.NETCore.App` 10.0 in about half a
-minute, and against .NET 11 rc1 (the version Roslyn itself targets) **none of them
+minute, and against .NET 11 (the version Roslyn itself targets) **none of them
 produces a single diagnostic**. Against .NET 10 a few calls to API that does not exist
 there remain (such as `LayoutKind.Extended`): a runtime version issue, not a binder
 gap. A histogram of what actually breaks is a better plan than a list of missing
@@ -93,7 +93,7 @@ The corpus has 61,228 method bodies (state machines counted separately), and
 **99.99% of them compile to IL**: 2 do not (the run takes about a minute; `--dump path`
 writes each failed body with its reason). Both are async enumerables: an `async`
 iterator returning `IAsyncEnumerable<T>`, and an `async` lambda whose variable is
-captured by a lambda inside it. The corpus is built against .NET 11 rc1, the version
+captured by a lambda inside it. The corpus is built against .NET 11, the version
 Roslyn targets (.NET 10 lacks `LayoutKind.Extended` and a couple of neighbouring APIs).
 
 ### Roslyn compiled by Rustlyn
@@ -336,7 +336,11 @@ listing.
   `DisposeAsync` into `await using` and `await foreach`; async iterators; pinned
   references into `fixed (char* p = s)`; `p + i * sizeof(T)` into `p[i]`; attributes
   with arguments (`[Header("Movement")]`, `[Range(0f, 1f)]`, `typeof`, enums);
-  `required`, `static abstract`, `>>>`, `new T()`, `const decimal`.
+  `required`, `static abstract`, `>>>`, `new T()`, `const decimal`, `volatile` fields
+  (`modreq(IsVolatile)`), `[DecimalConstant]` optional parameter defaults, C# 14
+  extension block metadata hiding (`<G>$`/`<M>$`), generic method-group delegate caches
+  (`<M>O__`), and reflection lookups for expression-tree `GetMethodFromHandle` /
+  `GetFieldFromHandle`.
 * A type with its own `==` (like `UnityEngine.Object`) gets reference comparisons as
   `(object)a == b` and `x is null`; a name present in two used namespaces (`Object` in
   `System` and `UnityEngine`) is written in full, and only the needed `using`s remain.
@@ -393,6 +397,16 @@ no vtable and cannot be loaded as a reference; its methods are called by address
 (`ldloca`, `call`), not `callvirt`. The synthesized corlib did not show this because its
 enumerator was a class; the CLR accepted the wrong IL and crashed with a segfault rather
 than an exception.
+
+### Language server and source generator sidecar
+
+`rustlyn-lsp` exposes `rustlyn-ide` over LSP 3.17/3.18 (`--stdio`) with a multi-lane
+scheduler, push and pull diagnostics, range/full semantic tokens, navigation, completion,
+refactorings, formatting, and read-only virtual documents (`rustlyn-decompiled://` and
+`rustlyn-generated://`). When `tools/genhost` (`rustlyn-genhost`, a .NET 8 sidecar
+using `Microsoft.CodeAnalysis.CSharp`) is available, `rustlyn-lsp` executes real Roslyn
+source generators for Unity and .NET SDK workspaces with `.rustlyn-stamp` caching and
+idle auto-unload. See [lsp.md](lsp.md) and [tools/genhost/README.md](../tools/genhost/README.md).
 
 ### Diagnostics
 

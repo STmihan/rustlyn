@@ -617,5 +617,8 @@ println!("{}", report.text());
   editor and `csc` count them.
 - Morpeh-style ECS stashes are recognised by `value::ecs` and `reach`. Other ECS frameworks
   need their own provider.
-- Unity source generators are not run, so members they add are invisible
-  unless the host's `Symbols` knows about them.
+- `rustlyn-analyzer` itself does not run Unity source generators, so members
+  they add are visible only when present in Unity's on-disk output
+  (`Temp/GeneratedCode` / `-generatedfilesout:`), supplied via `Folder` or
+  `rustlyn-lsp`'s [`tools/genhost`](../tools/genhost/README.md) sidecar, or
+  provided by the host's `Symbols`.

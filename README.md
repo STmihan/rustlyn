@@ -29,10 +29,13 @@ running Unity editor.
   main-thread API reached from a background thread) and failability. An error is
   reported only where it is certain: on real code a false one costs more than a missed
   one.
-* **Editor services.** `rustlyn-ide` arranges the analysis in cached layers for an
+* **Editor services & LSP.** `rustlyn-ide` arranges the analysis in cached layers for an
   editor: colouring, outline, project index, go to definition, references, completion,
   rename, code actions, formatting and more. It loads `.sln`/`.csproj` and Unity
-  projects, and `rustlyn-ffi` exposes it through a C ABI.
+  projects (on macOS, Linux, and Windows). `rustlyn-lsp` exposes it as an LSP 3.17/3.18
+  language server (with an optional out-of-process Roslyn source generator host,
+  `tools/genhost`), and `rustlyn-ffi` exposes it through a C ABI. See
+  [docs/editor.md](docs/editor.md) and [docs/lsp.md](docs/lsp.md).
 * **Reading assemblies.** A metadata reader, an IL disassembler and a decompiler
   (`rustlyn-decompile`). The decompiler turns assemblies back into readable C#,
   reconstructing lambdas, iterators and `async` state machines.
@@ -119,6 +122,15 @@ Ask a project what an editor would ask, with timings:
 find src -name '*.cs' | cargo run --release -p rustlyn-ide --example semantic -- <project root>
 ```
 
+Run the C# language server over stdio (optionally building the Roslyn source generator
+sidecar):
+
+```sh
+cargo build --release -p rustlyn-lsp
+dotnet build tools/genhost -c Release   # optional: real Roslyn source generators
+target/release/rustlyn-lsp --stdio
+```
+
 As a library:
 
 ```rust
@@ -148,6 +160,7 @@ More entry points are listed in [docs/development.md](docs/development.md#exampl
 | [`rustlyn-metadata`](crates/rustlyn-metadata) | Reading ECMA-335 metadata out of a .NET assembly |
 | [`rustlyn-decompile`](crates/rustlyn-decompile) | Turning a .NET assembly back into readable C# |
 | [`rustlyn-ide`](crates/rustlyn-ide) | The editor-facing side: open, colour, outline, index and decompile, each layer cached |
+| [`rustlyn-lsp`](crates/rustlyn-lsp) | Language Server Protocol (LSP 3.17/3.18) server over `rustlyn-ide`, with `tools/genhost` integration |
 | [`rustlyn-analyzer`](crates/rustlyn-analyzer) | Whole-project analyses: blast radius, value graph, failability, Unity assets, NuGet |
 | [`rustlyn-ffi`](crates/rustlyn-ffi) | The C ABI over `rustlyn-ide`, for an editor not written in Rust |
 
@@ -156,8 +169,9 @@ More entry points are listed in [docs/development.md](docs/development.md#exampl
 * [docs/analyzer.md](docs/analyzer.md): the whole-project analyses and their command-line tools
 * [docs/status.md](docs/status.md): what works, in detail, and how it is validated
 * [docs/architecture.md](docs/architecture.md): the pipeline and design decisions
-* [docs/performance.md](docs/performance.md): benchmark against `csc`
+* [docs/performance.md](docs/performance.md): benchmark against `csc` and large-project IDE optimizations
 * [docs/editor.md](docs/editor.md): editor services and the C ABI
+* [docs/lsp.md](docs/lsp.md): the `rustlyn-lsp` language server and `tools/genhost` Roslyn generator sidecar
 * [docs/differences-from-roslyn.md](docs/differences-from-roslyn.md): known differences
 * [docs/roadmap.md](docs/roadmap.md): what's next and past milestones
 * [docs/development.md](docs/development.md): building, testing and the `tools/` harnesses
@@ -165,9 +179,10 @@ More entry points are listed in [docs/development.md](docs/development.md#exampl
 ## Development
 
 ```sh
-cargo test --no-fail-fast
+cargo test --all-features --no-fail-fast
 crates/rustlyn-ffi/tests/run.sh   # the C header against the real library
-cargo clippy --all-targets
+dotnet build tools/genhost -c Release
+cargo clippy --all-targets --all-features
 cargo fmt --all
 ```
 
