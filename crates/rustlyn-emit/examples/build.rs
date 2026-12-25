@@ -24,8 +24,23 @@
 use std::path::PathBuf;
 
 use rustlyn_semantics::{Compilation, CompilationOptions};
-use rustlyn_syntax::{LanguageVersion, ParseOptions, parse_with};
+use rustlyn_syntax::parse_with;
 use rustlyn_text::SourceText;
+
+#[path = "../../rustlyn-semantics/examples/arguments/mod.rs"]
+mod arguments;
+
+use arguments::Arguments;
+
+/// The options of this example alone, with how many values follow each.
+const OWN: &[(&str, usize)] = &[
+    ("--source", 1),
+    ("--references", 1),
+    ("--reference", 1),
+    ("--library", 0),
+    ("--main", 1),
+    ("--path", 2),
+];
 
 fn main() -> std::process::ExitCode {
     // Parsing recurses as deep as the source nests, and the files are parsed
@@ -39,7 +54,8 @@ fn run() -> std::process::ExitCode {
     let mut args = std::env::args().skip(1);
     let (Some(path), directory) = (args.next(), args.next()) else {
         eprintln!(
-            "usage: build <file.cs> [output directory] [--source <file.cs>]... [--references <dir>] [--reference [alias,...=]<file.dll>]... [--library] [--define A;B]... [--langversion <version>] [--main <type>] [--checked] [--optimize] [--unsafe] [--nullable <enable|annotations|warnings|disable>] [--path <k> <path>]..."
+            "usage: build <file.cs> [output directory] [--source <file.cs>]... [--references <dir>] [--reference [alias,...=]<file.dll>]... [--library] [--main <type>] [--path <k> <path>]... {}",
+            arguments::USAGE
         );
         return std::process::ExitCode::FAILURE;
     };
@@ -47,28 +63,23 @@ fn run() -> std::process::ExitCode {
     // Without a directory of assemblies the core library is the synthesized
     // one: enough for a program that uses only what the language itself
     // needs, and nothing like enough for one that reads another assembly.
-    let rest: Vec<String> = args.collect();
-    let references = rest
-        .iter()
-        .position(|argument| argument == "--references")
-        .and_then(|at| rest.get(at + 1))
-        .map(PathBuf::from);
+    let read = Arguments::parse(args, OWN)
+        .and_then(|given| Ok((given.parse_options()?, given.compilation_options()?, given)));
+    let (options, common, arguments) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let references = arguments.value("--references").map(PathBuf::from);
     let values = |flag: &str| -> Vec<String> {
-        rest.windows(2)
-            .filter(|pair| pair[0] == flag)
-            .map(|pair| pair[1].clone())
+        arguments
+            .every(flag)
+            .map(|values| values[0].clone())
             .collect()
     };
-    let has = |flag: &str| rest.iter().any(|argument| argument == flag);
-    let mut symbols: Vec<String> = Vec::new();
-    for list in values("--define") {
-        for symbol in list.split([';', ',']).filter(|symbol| !symbol.is_empty()) {
-            if !symbols.iter().any(|known| known == symbol) {
-                symbols.push(symbol.to_string());
-            }
-        }
-    }
-    let library = has("--library");
+    let library = arguments.has("--library");
     // `--reference A,B=lib.dll` names the reference with `extern alias`es,
     // as `csc /r:A=lib.dll` does.
     let files: Vec<(Vec<String>, PathBuf)> = values("--reference")
@@ -81,37 +92,18 @@ fn run() -> std::process::ExitCode {
             _ => (Vec::new(), PathBuf::from(file)),
         })
         .collect();
-    let language_version = match values("--langversion").last().map(|text| text.parse()) {
-        None => LanguageVersion::default(),
-        Some(Ok(version)) => version,
-        Some(Err(error)) => {
-            eprintln!("error: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-    let options = ParseOptions::with_symbols(symbols).with_language_version(language_version);
     let compilation_options = CompilationOptions {
         main_type_name: values("--main").pop(),
-        check_overflow: has("--checked"),
-        optimize: has("--optimize"),
-        allow_unsafe: has("--unsafe"),
-        // `--nullable enable` and `--nullable annotations` annotate; the
-        // warnings alone do nothing to metadata.
-        nullable_annotations: values("--nullable")
-            .last()
-            .is_some_and(|value| matches!(value.as_str(), "enable" | "annotations")),
-        writes_readonly_fields: false,
-        suppressed_warnings: rustlyn_semantics::WarningCodes::parse(&values("--nowarn").join(",")),
+        ..common
     };
     // `--path <k> <path>`: the name source `k` goes by.
     let mut names: Vec<(usize, String)> = Vec::new();
-    for at in 0..rest.len() {
-        if rest[at] == "--path"
-            && let (Some(index), Some(name)) = (rest.get(at + 1), rest.get(at + 2))
-            && let Ok(index) = index.parse()
-        {
-            names.push((index, name.clone()));
-        }
+    for values in arguments.every("--path") {
+        let Ok(index) = values[0].parse() else {
+            eprintln!("error: --path wants a number, not `{}`", values[0]);
+            return std::process::ExitCode::FAILURE;
+        };
+        names.push((index, values[1].clone()));
     }
     let name = PathBuf::from(&path).file_stem().map_or_else(
         || "Program".to_string(),

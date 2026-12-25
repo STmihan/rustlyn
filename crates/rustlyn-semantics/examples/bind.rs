@@ -11,6 +11,9 @@
 //!   cargo run --release -p rustlyn-semantics --example bind -- $FRAMEWORK
 //! ```
 //!
+//! It takes the options of `csc` that decide what is an error: `--define`,
+//! `--nowarn`, `--langversion` and the rest of `arguments`.
+//!
 //! With `--verbose`, the first few of each kind are printed with their file
 //! and position, which is where a histogram stops being enough.
 
@@ -19,31 +22,42 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use rustlyn_semantics::Compilation;
-use rustlyn_syntax::{ParseOptions, parse_with};
+use rustlyn_syntax::parse_with;
 use rustlyn_text::SourceText;
+
+mod arguments;
+
+use arguments::Arguments;
+
+/// The options of this example alone, with how many values follow each.
+const OWN: &[(&str, usize)] = &[
+    ("--verbose", 0),
+    ("--times", 0),
+    ("--only", 1),
+    ("--focus", 1),
+    ("--files", 1),
+    ("--dump", 1),
+];
 
 fn main() {
     let mut arguments = std::env::args().skip(1);
     let Some(framework) = arguments.next().map(PathBuf::from) else {
-        eprintln!("usage: bind <shared framework directory> [--define A;B] [--verbose]");
+        eprintln!(
+            "usage: bind <shared framework directory> {} [--verbose] [--times] [--only <file>] [--focus <text>] [--files <list>] [--dump <list>]",
+            arguments::USAGE
+        );
         std::process::exit(2);
     };
+    let read = Arguments::parse(arguments, OWN)
+        .and_then(|given| Ok((given.parse_options()?, given.compilation_options()?, given)));
+    let (options, compilation_options, arguments) = read.unwrap_or_else(|error| {
+        eprintln!("error: {error}");
+        std::process::exit(2);
+    });
     // The same `/define:` the real build passes: without them a file takes
     // the branch nobody compiles, and what comes back says more about the
     // preprocessor than about the binder.
-    let arguments: Vec<String> = arguments.collect();
-    let verbose = arguments.iter().any(|argument| argument == "--verbose");
-    let mut symbols: Vec<String> = Vec::new();
-    let mut expecting = false;
-    for argument in &arguments {
-        if expecting {
-            symbols.extend(argument.split(';').map(str::to_string));
-            expecting = false;
-        } else if argument == "--define" {
-            expecting = true;
-        }
-    }
-    let options = ParseOptions::with_symbols(symbols);
+    let verbose = arguments.has("--verbose");
 
     let mut references: Vec<_> = std::fs::read_dir(&framework)
         .unwrap_or_else(|error| panic!("{}: {error}", framework.display()))
@@ -79,25 +93,13 @@ fn main() {
     let parse_time = started.elapsed();
 
     let started = std::time::Instant::now();
-    let compilation = Compilation::create_with_references(trees, &images).with_options(
-        rustlyn_semantics::CompilationOptions {
-            // `--nowarn A,B`: what `/nowarn:` turns off.
-            suppressed_warnings: arguments
-                .iter()
-                .position(|argument| argument == "--nowarn")
-                .and_then(|at| arguments.get(at + 1))
-                .map(|list| rustlyn_semantics::WarningCodes::parse(list))
-                .unwrap_or_default(),
-            ..Default::default()
-        },
-    );
+    let compilation =
+        Compilation::create_with_references(trees, &images).with_options(compilation_options);
     let declare_time = started.elapsed();
 
     // `--only <substring>`: bind the bodies of the matching files alone
     // and stop, for profiling one file's binding.
-    if let Some(at) = arguments.iter().position(|argument| argument == "--only")
-        && let Some(needle) = arguments.get(at + 1)
-    {
+    if let Some(needle) = arguments.value("--only") {
         // Repeated, so that a profiler sees the binding rather than the
         // loading of the framework around it.
         let repeat: u32 = std::env::var("RUSTLYN_BIND_REPEAT")
@@ -107,7 +109,7 @@ fn main() {
         let started = std::time::Instant::now();
         for _ in 0..repeat {
             for (tree, path) in paths.iter().enumerate() {
-                if path.contains(needle.as_str()) {
+                if path.contains(needle) {
                     let _ = rustlyn_semantics::SemanticModel::new(&compilation, tree)
                         .body_diagnostics();
                 }
@@ -117,7 +119,7 @@ fn main() {
         return;
     }
     // `--times`: the slowest files to bind, for finding what is slow.
-    if arguments.iter().any(|argument| argument == "--times") {
+    if arguments.has("--times") {
         let mut times: Vec<(std::time::Duration, &str)> = Vec::new();
         for (tree, path) in paths.iter().enumerate() {
             let started = std::time::Instant::now();
@@ -138,11 +140,7 @@ fn main() {
 
     // Which files got through untouched is the number that has to reach a
     // hundred percent; the histogram is what stands in the way.
-    let focus = arguments
-        .iter()
-        .position(|argument| argument == "--focus")
-        .and_then(|at| arguments.get(at + 1))
-        .cloned();
+    let focus = arguments.value("--focus");
     let mut by_code: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
     let mut files: BTreeMap<usize, usize> = BTreeMap::new();
     for entry in &diagnostics {
@@ -180,9 +178,7 @@ fn main() {
     // Every failing file, for diffing two runs against each other: a change
     // that lowers the total while breaking four files is two changes, and the
     // top ten are not enough to see the second one.
-    if let Some(at) = arguments.iter().position(|argument| argument == "--files")
-        && let Some(path) = arguments.get(at + 1)
-    {
+    if let Some(path) = arguments.value("--files") {
         let mut lines: Vec<String> = files
             .iter()
             .map(|(tree, count)| {
@@ -196,9 +192,7 @@ fn main() {
     // Every diagnostic there is, for reading a whole bucket rather than the
     // sample above: a fix for the top message is planned against everything
     // that message covers, not against its first four instances.
-    if let Some(at) = arguments.iter().position(|argument| argument == "--dump")
-        && let Some(path) = arguments.get(at + 1)
-    {
+    if let Some(path) = arguments.value("--dump") {
         let lines: Vec<String> = diagnostics
             .iter()
             .map(|entry| {
