@@ -3052,6 +3052,10 @@ fn mentions_mvar(ty: &TypeSig, at: u32) -> bool {
 /// (explicit implementations) are written their own way, and left alone.
 #[must_use]
 pub fn identifier(name: &str) -> std::borrow::Cow<'_, str> {
+    // What top-level statements are compiled to is where the program starts.
+    if name == "<Main>$" {
+        return std::borrow::Cow::Borrowed("Main");
+    }
     if name.contains('.') || name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return std::borrow::Cow::Borrowed(name);
     }

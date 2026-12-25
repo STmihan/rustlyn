@@ -121,7 +121,7 @@ pub fn put_back(stmts: &mut [Stmt], aside: &[(u32, Body)]) {
                 && let Some(at) = id.checked_sub(SET_ASIDE)
                 && let Some((known, held)) = aside.get(at as usize)
             {
-                *body = Box::new(held.clone());
+                **body = held.clone();
                 *id = *known;
             }
         });
