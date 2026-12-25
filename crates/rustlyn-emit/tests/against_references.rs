@@ -32662,3 +32662,27 @@ class P { static T Id<T>(T t) => t; static void Main() {
          overflow\n",
     );
 }
+
+/// `new int[0] { }` and `new int[] { }` in an expression tree list no
+/// elements, where `new int[0]` says a size. The output is `csc`'s.
+#[test]
+fn an_empty_array_initializer_in_a_tree_is_an_initializer() {
+    check(
+        "TreeEmptyArray",
+        r#"
+using System; using System.Linq.Expressions;
+class P { static int N(params int[] xs) => xs.Length;
+  static void Main() {
+    Expression<Func<int[]>> a = () => new int[0] { }, b = () => new int[] { }, c = () => new int[0], d = () => new int[2] { 1, 2 };
+    Expression<Func<int>> e = () => N(), f = () => N(new int[0]);
+    foreach (var t in new LambdaExpression[] { a, b, c, d, e, f }) Console.WriteLine(t.Body.NodeType + " " + t);
+  } }
+"#,
+        "NewArrayInit () => new [] {}\n\
+         NewArrayInit () => new [] {}\n\
+         NewArrayBounds () => new System.Int32[](0)\n\
+         NewArrayInit () => new [] {1, 2}\n\
+         Call () => N(new [] {})\n\
+         Call () => N(new System.Int32[](0))\n",
+    );
+}

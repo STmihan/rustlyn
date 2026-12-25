@@ -2158,6 +2158,7 @@ impl BodyBinder<'_> {
             _ => initializer.as_ref().map_or(1, initializer_depth),
         };
         let mut sizes: Vec<usize> = Vec::new();
+        let has_initializer = initializer.is_some();
         let written: Vec<SyntaxNode> = initializer
             .map(|list| flatten_initializer(&list, rank, 0, &mut sizes))
             .unwrap_or_default();
@@ -2234,6 +2235,22 @@ impl BodyBinder<'_> {
                     )
                 })
                 .collect();
+        }
+
+        // `new int[0] { }` lists its elements, none, where `new int[0]` has a
+        // size: an expression tree tells the two apart.
+        if has_initializer
+            && rank == 1
+            && elements.is_empty()
+            && matches!(
+                lengths.as_slice(),
+                [BoundExpression {
+                    kind: BoundExpressionKind::Literal(ConstantValue::Int32(0)),
+                    ..
+                }]
+            )
+        {
+            lengths.clear();
         }
 
         // Each value is an assignment to an element of the type the array
