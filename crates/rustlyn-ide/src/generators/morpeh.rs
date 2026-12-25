@@ -716,6 +716,7 @@ mod tests {
             kind: ProjectKind::Folder,
             projects: 0,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),

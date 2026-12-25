@@ -217,6 +217,8 @@ pub struct Session {
     /// Bumped by `cancel_code_lens`: a count begun under an older value
     /// stops at the next file it would search.
     lens_epoch: std::sync::atomic::AtomicU64,
+    /// Set by [`Self::trust_generated_code`].
+    trusts_generated: std::sync::atomic::AtomicBool,
 }
 
 /// An assembly's bytes, with the length and modification time they were
@@ -368,6 +370,7 @@ impl Session {
             hot_generated: RwLock::new(None),
             generators: RwLock::new(crate::generators::Generators::builtin()),
             lens_epoch: std::sync::atomic::AtomicU64::new(0),
+            trusts_generated: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -398,6 +401,15 @@ impl Session {
             .generators
             .write()
             .unwrap_or_else(|error| error.into_inner()) = generators;
+    }
+
+    /// Takes the generated code on disk as it is from now on, whatever its
+    /// stamps say: for a host that runs the generators itself and compiles
+    /// again when they are done. Without this, code that is not of the
+    /// sources as they are is not read ([`crate::generated_code`]).
+    pub fn trust_generated_code(&self) {
+        self.trusts_generated
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Where the project's source generators write (see `generated`).
@@ -875,6 +887,8 @@ impl Session {
             &self.root,
             &self.options.preprocessor_symbols,
             self.cache.directory(),
+            self.trusts_generated
+                .load(std::sync::atomic::Ordering::Relaxed),
         );
         self.install_generated_folders(unity_folders.clone());
         // Hot reload compiles what its generators write, which the build

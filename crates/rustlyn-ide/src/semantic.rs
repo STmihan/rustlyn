@@ -3060,6 +3060,7 @@ fn write_project(out: &mut Writer, project: &Project) {
         out.seq(list, |out, path| out.str(&path.to_string_lossy()));
     };
     paths(out, &project.roots);
+    paths(out, &project.intermediates);
     paths(out, &project.files);
     out.u8(u8::from(project.everything));
     paths(out, &project.references);
@@ -3110,6 +3111,7 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
     let projects = usize::try_from(input.u64()?).ok()?;
     let paths = |input: &mut Reader<'_>| input.seq(|input| input.string().map(PathBuf::from));
     let roots = paths(input)?;
+    let intermediates = paths(input)?;
     let files = paths(input)?;
     let everything = input.u8()? != 0;
     let references = paths(input)?;
@@ -3147,6 +3149,7 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         kind,
         projects,
         roots,
+        intermediates,
         files,
         everything,
         references,
@@ -3752,6 +3755,7 @@ mod tests {
             kind: ProjectKind::Folder,
             projects: 0,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -3801,6 +3805,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 3,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -3873,6 +3878,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 2,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -3938,6 +3944,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 1,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4013,6 +4020,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 2,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4077,6 +4085,7 @@ mod tests {
                 kind: ProjectKind::Msbuild,
                 projects: 1,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4125,6 +4134,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 2,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -4673,6 +4683,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 2,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -4776,6 +4787,7 @@ mod tests {
                 kind: ProjectKind::Folder,
                 projects: 0,
                 roots: Vec::new(),
+                intermediates: Vec::new(),
                 files: Vec::new(),
                 everything: true,
                 references: Vec::new(),
@@ -4843,6 +4855,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 2,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -4950,6 +4963,7 @@ mod tests {
             kind: ProjectKind::Unity,
             projects: 3,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -5028,6 +5042,7 @@ mod tests {
             kind: ProjectKind::Folder,
             projects: 0,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),

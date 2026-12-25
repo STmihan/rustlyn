@@ -521,7 +521,7 @@ fn handle_notification(
                 .session
                 .open_text(&path, session_text.as_deref().unwrap_or(&text));
             if let Some(gh) = genhost
-                && !is_under_temp_generated(state, &path)
+                && !state.is_in_generated_place(&path)
             {
                 gh.notify_file_opened(path.clone());
             }
@@ -578,7 +578,7 @@ fn handle_notification(
             let saved_path = state.paths.uri_to_session_path(&uri);
             if let Some(gh) = genhost
                 && let Some(ref path) = saved_path
-                && !is_under_temp_generated(state, path)
+                && !state.is_in_generated_place(path)
             {
                 gh.notify_files_changed(vec![path.clone()], is_genhost_config_path(&uri));
             }
@@ -618,8 +618,8 @@ fn handle_notification(
             let mut relevant = false;
             let mut gh_paths = Vec::new();
             let mut gh_config_changed = false;
-            let mut temp_generated_wiped = false;
-            let temp_gen_dir = state.paths.root().join("Temp").join("GeneratedCode");
+            let mut generated_wiped = false;
+            let generated = &state.generated_places[0];
 
             for ev in &params.changes {
                 let uri = ev.uri.as_str();
@@ -627,14 +627,14 @@ fn handle_notification(
                     continue;
                 }
                 let path_opt = state.paths.uri_to_session_path(uri);
-                // Ignore events under `Temp/GeneratedCode/` so `rustlyn-genhost` writing
-                // `.g.cs` files never triggers a self-feedback loop. If Unity deletes
-                // `Temp/GeneratedCode` altogether, re-run the stamp check once.
+                // What `rustlyn-genhost` writes says so itself: an event for it
+                // would start it again. If its folder is deleted altogether —
+                // Unity's `Library` with it — the stamp check runs once more.
                 if let Some(ref p) = path_opt
-                    && is_under_temp_generated(state, p)
+                    && state.is_in_generated_place(p)
                 {
-                    if ev.typ == lsp_types::FileChangeType::DELETED && !temp_gen_dir.exists() {
-                        temp_generated_wiped = true;
+                    if ev.typ == lsp_types::FileChangeType::DELETED && !generated.exists() {
+                        generated_wiped = true;
                     }
                     continue;
                 }
@@ -654,7 +654,7 @@ fn handle_notification(
                 }
             }
             if let Some(gh) = genhost {
-                if temp_generated_wiped {
+                if generated_wiped {
                     gh.startup_check();
                 } else if !gh_paths.is_empty() || gh_config_changed {
                     gh.notify_files_changed(gh_paths, gh_config_changed);
@@ -690,23 +690,6 @@ fn is_genhost_config_path(uri: &str) -> bool {
         || lower.ends_with(".dll")
         || lower.ends_with(".editorconfig")
         || lower.ends_with(".globalconfig")
-}
-
-/// Returns `true` if `path` is `Temp/GeneratedCode` or any file beneath it.
-fn is_under_temp_generated(state: &ServerState, path: &std::path::Path) -> bool {
-    let Some(rel) = state.paths.relative_to_root(path) else {
-        return false;
-    };
-    let mut comps = rel.components();
-    let first = comps
-        .next()
-        .is_some_and(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case("Temp"));
-    let second = comps.next().is_some_and(|c| {
-        c.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case("GeneratedCode")
-    });
-    first && second
 }
 
 /// Outcome of `run_startup_compile` used by `compiler_loop` to schedule

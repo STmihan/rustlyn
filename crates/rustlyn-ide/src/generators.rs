@@ -476,6 +476,7 @@ mod tests {
             kind: ProjectKind::Msbuild,
             projects: 1,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
