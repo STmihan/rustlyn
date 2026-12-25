@@ -239,6 +239,22 @@ error_codes! {
     WrnObsoleteOverridingNonObsolete = 809, Warning, "Obsolete member '{0}' overrides non-obsolete member '{1}'";
     ErrDeprecatedSymbolStr = 619, Error, "'{0}' is obsolete: '{1}'";
 
+    // A feature newer than the version of the language, one code a version.
+    ErrFeatureNotAvailableInVersion1 = 8022, Error, "Feature '{0}' is not available in C# 1. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion2 = 8023, Error, "Feature '{0}' is not available in C# 2. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion3 = 8024, Error, "Feature '{0}' is not available in C# 3. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion4 = 8025, Error, "Feature '{0}' is not available in C# 4. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion5 = 8026, Error, "Feature '{0}' is not available in C# 5. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion6 = 8059, Error, "Feature '{0}' is not available in C# 6. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7 = 8107, Error, "Feature '{0}' is not available in C# 7.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7_1 = 8302, Error, "Feature '{0}' is not available in C# 7.1. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7_2 = 8320, Error, "Feature '{0}' is not available in C# 7.2. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7_3 = 8370, Error, "Feature '{0}' is not available in C# 7.3. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion8 = 8400, Error, "Feature '{0}' is not available in C# 8.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion9 = 8773, Error, "Feature '{0}' is not available in C# 9.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion10 = 8936, Error, "Feature '{0}' is not available in C# 10.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion11 = 9058, Error, "Feature '{0}' is not available in C# 11.0. Please use language version {1} or greater.";
+
     // Preprocessor.
     ErrPpDirectiveExpected = 1024, Error, "Preprocessor directive expected";
     ErrEndOfPpLineExpected = 1025, Error, "Single-line comment or end-of-line expected";

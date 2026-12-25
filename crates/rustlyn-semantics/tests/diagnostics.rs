@@ -3666,3 +3666,51 @@ class D { object o = Kind.A; }",
         .collect();
     assert_eq!(ids, ["7: P", "9: P", "12: T"]);
 }
+
+/// The codes and the texts they underline, of a file read as `version`.
+fn diagnose_as(version: LanguageVersion, source: &str) -> Vec<String> {
+    let options = ParseOptions::default().with_language_version(version);
+    let compilation = Compilation::create(vec![parse_with(
+        SourceText::new("Program.cs", source),
+        &options,
+    )]);
+    compilation
+        .semantic_diagnostics()
+        .into_iter()
+        .map(|entry| {
+            let span = entry.diagnostic.span();
+            format!(
+                "{} '{}': {}",
+                entry.diagnostic.code(),
+                &source[span.start() as usize..span.end() as usize],
+                entry.diagnostic.message()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn only_a_ref_goes_to_a_ref_readonly_parameter_before_csharp_12() {
+    let source = "class C {
+        static int Read(ref readonly int x) => x;
+        int this[ref readonly int x] => x;
+        void M(int i) { Read(ref i); Read(in i); Read(i); int j = this[ref i] + this[i]; }
+    }";
+    let missing = |code: &str, version: &str| {
+        vec![
+            format!(
+                "{code} 'i': Feature 'ref readonly parameters' is not available in C# {version}. Please use language version 12.0 or greater."
+            );
+            3
+        ]
+    };
+    assert_eq!(
+        diagnose_as(LanguageVersion::CSharp9, source),
+        missing("CS8773", "9.0")
+    );
+    assert_eq!(
+        diagnose_as(LanguageVersion::CSharp11, source),
+        missing("CS9058", "11.0")
+    );
+    assert!(diagnose_as(LanguageVersion::CSharp12, source).is_empty());
+}

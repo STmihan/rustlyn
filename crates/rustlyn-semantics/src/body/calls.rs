@@ -9,8 +9,8 @@ use rustlyn_text::TextSpan;
 
 use super::interpolation::HandlerCapture;
 use super::{
-    BodyBinder, Fit, Resolved, call_name, identifier_text, is_constructed, member_parameters,
-    missing_member_code,
+    BodyBinder, Fit, Passing, Resolved, call_name, identifier_text, is_constructed,
+    member_parameters, missing_member_code,
 };
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -1648,6 +1648,7 @@ impl BodyBinder<'_> {
         // reach the parameter is the wrong argument (CS1503).
         let hidden = usize::from(detail.is_extension && matches!(receiver, Type::Void));
         let mut arguments = arguments;
+        self.check_ref_readonly_arguments(&detail.parameters, &arguments, span);
         // What a `params` array is made of is an element of it, and no array.
         let whole = match self.params_element(method, &parameters) {
             Some(_) if !self.passes_the_array(&arguments, &parameters) => parameters.len() - 1,
@@ -2587,16 +2588,8 @@ impl BodyBinder<'_> {
                         BoundExpressionKind::RefArgument { kind, .. } => *kind,
                         _ => RefKind::None,
                     };
-                    let declared = symbols
-                        .get(*parameter)
-                        .as_parameter()
-                        .map_or(RefKind::None, |detail| detail.ref_kind);
-                    super::overloads::ref_fits(
-                        written,
-                        Some(declared),
-                        self.language_version()
-                            .at_least(rustlyn_syntax::LanguageVersion::CSharp12),
-                    )
+                    Passing::of(symbols, *parameter)
+                        .takes_argument(written, self.language_version())
                 })
         });
         refs_fit
@@ -3636,7 +3629,7 @@ fn safe_to_reorder(argument: &BoundExpression, locals: &[LocalSymbol]) -> bool {
 
 /// Whether an argument's span is text the call wrote, rather than a default
 /// filled in for it, which carries the call's own span or its declaration's.
-fn written_at_call(argument: TextSpan, call: TextSpan) -> bool {
+pub(super) fn written_at_call(argument: TextSpan, call: TextSpan) -> bool {
     argument != call && call.start() <= argument.start() && argument.end() <= call.end()
 }
 

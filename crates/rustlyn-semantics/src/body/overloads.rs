@@ -9,7 +9,7 @@ use rustlyn_text::TextSpan;
 use super::ElementKind;
 use super::inference::InferenceArgument;
 use super::{
-    AddressOfGroup, Betterness, BodyBinder, Bound, BranchFunction, Evidence, Interpolated,
+    AddressOfGroup, Betterness, BodyBinder, Bound, BranchFunction, Evidence, Interpolated, Passing,
     Resolved, Seen, Shape, TupleLiteralElement, arity_fits, generality,
 };
 use crate::binder::Diagnostics;
@@ -1585,13 +1585,8 @@ impl BodyBinder<'_> {
                 .collect(),
             ref_kinds: member_parameters
                 .iter()
-                .map(|id| {
-                    symbols
-                        .get(*id)
-                        .as_parameter()
-                        .map_or(RefKind::None, |parameter| parameter.ref_kind)
-                })
-                .chain(vararg.then_some(RefKind::None))
+                .map(|id| Passing::of(symbols, *id))
+                .chain(vararg.then_some(Passing::default()))
                 .collect(),
             type_arguments: type_parameters
                 .iter()
@@ -2227,7 +2222,7 @@ impl BodyBinder<'_> {
             })
             .collect();
         let symbols = self.binder.compilation().symbols();
-        let ref_to_in = self.language_version().at_least(LanguageVersion::CSharp12);
+        let version = self.language_version();
         // Every candidate the arguments fit, with how well: a form that takes
         // them as written beats one that has to make an array out of them,
         // whatever either scores on exact matches. That is why
@@ -2297,11 +2292,12 @@ impl BodyBinder<'_> {
                 // TemporaryArray<T>`: the receiver of an extension call goes
                 // by reference without a `ref` at the call.
                 let is_extension_receiver = index == 0 && *extension;
-                let declared = ref_kinds.get(index).copied();
-                if is_extension_receiver || ref_fits(*written, declared, ref_to_in) {
+                // An argument of the expanded form is an element's value.
+                let declared = ref_kinds.get(index).copied().unwrap_or_default();
+                if is_extension_receiver || declared.takes_argument(*written, version) {
                     continue;
                 }
-                if omits_refs && *written == RefKind::None && declared == Some(RefKind::Ref) {
+                if omits_refs && *written == RefKind::None && declared.kind == RefKind::Ref {
                     ref_omitted = true;
                     continue;
                 }
@@ -2310,7 +2306,7 @@ impl BodyBinder<'_> {
                 // struct's `ref` without one (C# 10), the handler made for
                 // it being the variable.
                 if *written == RefKind::None
-                    && declared == Some(RefKind::Ref)
+                    && declared.kind == RefKind::Ref
                     && interpolated.get(index).copied().flatten().is_some()
                     && parameters.get(index).is_some_and(|parameter| {
                         self.is_handler_type(parameter)
@@ -3960,23 +3956,6 @@ fn branches_are_collections(node: &SyntaxNode) -> bool {
             branches_are_collections(&first) && branches_are_collections(&second)
         }
         _ => false,
-    }
-}
-
-///
-/// An `in` parameter takes an argument written with `ref` only from C# 12
-/// on, where `ref readonly` parameters came with that relaxation (Roslyn's
-/// `IDS_FeatureRefReadonlyParameters`); before, such a call reaches an
-/// extension method taking `ref` instead.
-pub(super) fn ref_fits(written: RefKind, declared: Option<RefKind>, ref_to_in: bool) -> bool {
-    match declared {
-        Some(RefKind::In) => match written {
-            RefKind::Out => false,
-            RefKind::Ref => ref_to_in,
-            RefKind::None | RefKind::In => true,
-        },
-        Some(declared) => written == declared,
-        None => written == RefKind::None,
     }
 }
 

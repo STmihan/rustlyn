@@ -32818,3 +32818,47 @@ class P { static void Main() {
          7\n",
     );
 }
+
+/// A `ref` argument goes to a `ref readonly` parameter in every version of the
+/// language: `Volatile.Read` takes one, and code written for Unity (C# 9) calls
+/// it with a `ref`, as the parameter used to be. The output is `csc`'s.
+#[test]
+fn a_ref_goes_to_a_ref_readonly_parameter_before_csharp_12() {
+    use rustlyn_syntax::LanguageVersion;
+    let source = r#"
+using System;
+using System.Runtime.CompilerServices;
+using System.Threading;
+delegate int ByRef(ref int x);
+delegate int ByIn(in int x);
+static unsafe class P
+{
+    static int mask = 7;
+    static long total = 8;
+    static readonly int fixedMask = 9;
+    static int Use(ByRef read) => read(ref mask);
+    static void Main()
+    {
+        byte[] bytes = { 1, 0, 0, 0 };
+        Console.WriteLine(Volatile.Read(ref mask) + " " + Interlocked.Read(ref total)
+            + " " + Unsafe.ReadUnaligned<int>(ref bytes[0]));
+        ByRef byRef = Volatile.Read;
+        ByIn byIn = Volatile.Read;
+        delegate*<ref int, int> pointer = &Volatile.Read;
+        Console.WriteLine(byRef(ref mask) + " " + byIn(in fixedMask) + " " + Use(Volatile.Read)
+            + " " + pointer(ref mask));
+    }
+}
+"#;
+    check_with_options(
+        "RefToRefReadonly9",
+        LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions {
+            allow_unsafe: true,
+            ..Default::default()
+        },
+        source,
+        "7 8 1\n\
+         7 9 7 7\n",
+    );
+}

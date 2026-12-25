@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use rustlyn_syntax::{LanguageVersion, SyntaxKind, SyntaxNode};
+use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
 use super::Evidence;
@@ -12,7 +12,7 @@ use super::inference::LambdaAnswer;
 use super::natural::invoke_parameters_ref_kinds;
 use super::overloads::mentions_any;
 use super::{
-    BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, Seen, ThroughLambdas, arity_fits,
+    BodyBinder, Fit, LambdaFrame, LambdaProbe, Passing, Resolved, Seen, ThroughLambdas, arity_fits,
     generality,
 };
 use crate::binder::Diagnostics;
@@ -146,20 +146,15 @@ impl BodyBinder<'_> {
                 }
                 // `F(in DateTime)` is no `Action<DateTime>`: the `ref` kinds have
                 // to be the delegate's too, but for a `ref` of the delegate's
-                // taken by an `in` or `ref readonly` (C# 12, with a warning).
-                let ref_to_in = self.language_version().at_least(LanguageVersion::CSharp12);
+                // taken by a `ref readonly`, or by an `in` (C# 12, with a
+                // warning).
                 if detail
                     .parameters
                     .iter()
                     .skip(skip)
                     .zip(&wanted_ref_kinds)
                     .any(|(parameter, wanted)| {
-                        symbols
-                            .get(*parameter)
-                            .as_parameter()
-                            .is_some_and(|detail| {
-                                !target_ref_kind_fits(detail.ref_kind, *wanted, ref_to_in)
-                            })
+                        !Passing::of(symbols, *parameter).answers(*wanted, self.language_version())
                     })
                 {
                     continue;
@@ -580,15 +575,12 @@ impl BodyBinder<'_> {
             if !explicit.is_empty() && own.len() != explicit.len() {
                 continue;
             }
-            let ref_to_in = self.language_version().at_least(LanguageVersion::CSharp12);
             if detail
                 .parameters
                 .iter()
                 .zip(&target.parameters)
                 .any(|(parameter, (kind, _))| {
-                    symbols.get(*parameter).as_parameter().is_none_or(|detail| {
-                        !target_ref_kind_fits(detail.ref_kind, *kind, ref_to_in)
-                    })
+                    !Passing::of(symbols, *parameter).answers(*kind, self.language_version())
                 })
             {
                 continue;
@@ -1725,10 +1717,8 @@ impl BodyBinder<'_> {
                     && wanted.as_ref().is_none_or(|wanted| {
                         detail.parameters.iter().skip(skip).zip(wanted).all(
                             |(parameter, wanted)| {
-                                symbols
-                                    .get(*parameter)
-                                    .as_parameter()
-                                    .is_none_or(|detail| detail.ref_kind == *wanted)
+                                Passing::of(symbols, *parameter)
+                                    .answers(*wanted, self.language_version())
                             },
                         )
                     })
@@ -3437,11 +3427,4 @@ fn natural_type(value: &BoundExpression) -> Type {
         }
         _ => value.ty.clone(),
     }
-}
-
-/// Whether a method's parameter of one `ref` kind answers a delegate's or a
-/// function pointer's of another: the same kind, or from C# 12 on an `in`
-/// (or `ref readonly`) for a `ref`, which it only reads.
-fn target_ref_kind_fits(method: RefKind, target: RefKind, ref_to_in: bool) -> bool {
-    method == target || (ref_to_in && method == RefKind::In && target == RefKind::Ref)
 }

@@ -263,6 +263,85 @@ impl std::fmt::Debug for BodyBinder<'_> {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Betterness(bool, usize, std::cmp::Reverse<usize>, bool, bool);
 
+/// The error of using `ref readonly` parameters in a version of the language
+/// that has none, which is one code a version; `None` from C# 12 on.
+const fn ref_readonly_parameters_missing_in(
+    version: rustlyn_syntax::LanguageVersion,
+) -> Option<ErrorCode> {
+    use rustlyn_syntax::LanguageVersion as Version;
+    Some(match version {
+        Version::CSharp1 => ErrorCode::ErrFeatureNotAvailableInVersion1,
+        Version::CSharp2 => ErrorCode::ErrFeatureNotAvailableInVersion2,
+        Version::CSharp3 => ErrorCode::ErrFeatureNotAvailableInVersion3,
+        Version::CSharp4 => ErrorCode::ErrFeatureNotAvailableInVersion4,
+        Version::CSharp5 => ErrorCode::ErrFeatureNotAvailableInVersion5,
+        Version::CSharp6 => ErrorCode::ErrFeatureNotAvailableInVersion6,
+        Version::CSharp7 => ErrorCode::ErrFeatureNotAvailableInVersion7,
+        Version::CSharp7_1 => ErrorCode::ErrFeatureNotAvailableInVersion7_1,
+        Version::CSharp7_2 => ErrorCode::ErrFeatureNotAvailableInVersion7_2,
+        Version::CSharp7_3 => ErrorCode::ErrFeatureNotAvailableInVersion7_3,
+        Version::CSharp8 => ErrorCode::ErrFeatureNotAvailableInVersion8,
+        Version::CSharp9 => ErrorCode::ErrFeatureNotAvailableInVersion9,
+        Version::CSharp10 => ErrorCode::ErrFeatureNotAvailableInVersion10,
+        Version::CSharp11 => ErrorCode::ErrFeatureNotAvailableInVersion11,
+        Version::CSharp12
+        | Version::CSharp13
+        | Version::CSharp14
+        | Version::CSharp15
+        | Version::Preview => return None,
+    })
+}
+
+/// How a parameter is passed.
+///
+/// An `in` and a `ref readonly` parameter have one `RefKind`, since the callee
+/// only reads through either; the call sites they take are not the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct Passing {
+    kind: RefKind,
+    /// `ref readonly` rather than `in`: a `ref` argument has always gone to
+    /// one, a compiler older than C# 12 taking it for a plain `ref`.
+    ref_readonly: bool,
+}
+
+impl Passing {
+    /// How the parameter `symbol` is passed.
+    fn of(symbols: &crate::symbol::Symbols, symbol: SymbolId) -> Self {
+        symbols
+            .get(symbol)
+            .as_parameter()
+            .map_or_else(Self::default, |detail| Self {
+                kind: detail.ref_kind,
+                ref_readonly: detail.ref_readonly,
+            })
+    }
+
+    /// Whether it only reads through a `ref` it is given, and may be given
+    /// one: `ref readonly` in every version, `in` since `version` 12.
+    fn reads_a_ref(self, version: rustlyn_syntax::LanguageVersion) -> bool {
+        self.kind == RefKind::In
+            && (self.ref_readonly || version.at_least(rustlyn_syntax::LanguageVersion::CSharp12))
+    }
+
+    /// Whether an argument written with `written` (`RefKind::None` where
+    /// nothing was) goes to it.
+    fn takes_argument(self, written: RefKind, version: rustlyn_syntax::LanguageVersion) -> bool {
+        match written {
+            RefKind::Ref => self.kind == RefKind::Ref || self.reads_a_ref(version),
+            // The `in` need not be written.
+            RefKind::None => matches!(self.kind, RefKind::None | RefKind::In),
+            written => self.kind == written,
+        }
+    }
+
+    /// Whether the parameter of a method answers that of a delegate or a
+    /// function pointer, `target`: the same kind, or one that reads the
+    /// `ref` it is handed.
+    fn answers(self, target: RefKind, version: rustlyn_syntax::LanguageVersion) -> bool {
+        self.kind == target || (target == RefKind::Ref && self.reads_a_ref(version))
+    }
+}
+
 /// A candidate's parameters as this call sees them.
 struct Shape {
     /// The parameter types with the receiver's and the method's own type
@@ -270,7 +349,7 @@ struct Shape {
     parameters: Vec<Type>,
     /// How each parameter is passed. `Lex(mode)` and `Lex(ref mode)` are two
     /// methods with the same parameter type, and only this tells them apart.
-    ref_kinds: Vec<RefKind>,
+    ref_kinds: Vec<Passing>,
     /// The method's own type arguments, in declaration order.
     type_arguments: Vec<Type>,
     /// The same, as a substitution.
@@ -526,6 +605,48 @@ impl<'a> BodyBinder<'a> {
             .trees()
             .language_version(self.tree)
             .unwrap_or_default()
+    }
+
+    /// Reports each argument given to a `ref readonly` parameter as itself or
+    /// with `in`, below C# 12: a compiler of that version takes the parameter
+    /// for a plain `ref`, and only a `ref` goes to one. `arguments` are in the
+    /// order of `parameters`; one with no text inside `call` is a default.
+    fn check_ref_readonly_arguments(
+        &mut self,
+        parameters: &[SymbolId],
+        arguments: &[BoundExpression],
+        call: TextSpan,
+    ) {
+        let version = self.language_version();
+        let Some(code) = ref_readonly_parameters_missing_in(version) else {
+            return;
+        };
+        let symbols = self.binder.compilation().symbols();
+        let wrong: Vec<TextSpan> = parameters
+            .iter()
+            .zip(arguments)
+            .filter(|(parameter, argument)| {
+                !argument.ty.is_error()
+                    && Passing::of(symbols, **parameter).ref_readonly
+                    && calls::written_at_call(argument.span, call)
+            })
+            .filter_map(|(_, argument)| match &argument.kind {
+                BoundExpressionKind::RefArgument { kind, operand } => {
+                    (*kind == RefKind::In).then_some(operand.span)
+                }
+                _ => Some(argument.span),
+            })
+            .collect();
+        for span in wrong {
+            self.report(
+                code,
+                span,
+                &[
+                    "ref readonly parameters",
+                    &rustlyn_syntax::LanguageVersion::CSharp12.to_string(),
+                ],
+            );
+        }
     }
 
     fn new(
