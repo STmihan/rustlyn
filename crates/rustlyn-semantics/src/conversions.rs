@@ -654,7 +654,8 @@ impl Binder<'_> {
                 let mut found: Vec<_> = names
                     .iter()
                     .map(|name| self.operators_matching(from, to, name, true, true))
-                    .find(|found| !found.is_empty())?;
+                    .find(|found| !found.is_empty())
+                    .unwrap_or_default();
                 found.extend(self.operators_matching(from, to, "op_Implicit", true, true));
                 self.most_specific_of_a_cast(found, to)
             })

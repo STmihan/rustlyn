@@ -2239,8 +2239,19 @@ impl BodyBinder<'_> {
                 this.operator_call(operator, inner, result.clone())
             });
         }
+        let checked = self.in_checked_context(self.cast_span.unwrap_or(value.span));
+        // An explicit one giving the `T?` itself goes first in a cast too.
+        if explicit
+            && wanted != *target
+            && let Some(operator) = self.binder.explicit_operator_in(&source, target, checked)
+            && self.member_type(operator, &source) == *target
+        {
+            let result = target.clone();
+            return self.lift_conversion(value, &result, |this, inner| {
+                this.operator_call(operator, inner, result.clone())
+            });
+        }
         let operator = if explicit {
-            let checked = self.in_checked_context(self.cast_span.unwrap_or(value.span));
             self.binder
                 .explicit_operator_in(&source, &wanted, checked)
                 .or_else(|| self.binder.implicit_operator(&source, &wanted))

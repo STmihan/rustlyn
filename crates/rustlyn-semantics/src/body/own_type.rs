@@ -176,6 +176,64 @@ impl BodyBinder<'_> {
         }
     }
 
+    /// The types a branch brings to the conditional it is in: its own, or,
+    /// where it waits for one, those of its branches.
+    pub(super) fn branch_types_of(&self, value: &BoundExpression) -> Vec<Type> {
+        match value.kind {
+            BoundExpressionKind::UnboundConditional(at)
+            | BoundExpressionKind::UnboundSwitch(at) => self.branch_types.get(&at).cloned(),
+            _ => None,
+        }
+        .unwrap_or_else(|| vec![value.ty.clone()])
+    }
+
+    /// Whether the call site already passed the array itself for a `params`
+    /// parameter, and not one element of it.
+    pub(super) fn passes_the_array(
+        &self,
+        arguments: &[BoundExpression],
+        parameters: &[Type],
+    ) -> bool {
+        arguments.len() == parameters.len()
+            && arguments
+                .last()
+                .zip(parameters.last())
+                .is_some_and(|(argument, parameter)| {
+                    // A lambda has no type yet, and is never the collection.
+                    !matches!(argument.kind, BoundExpressionKind::UnboundLambda(_))
+                        // `flag ? null : 1` is the array only if all it may
+                        // be is one.
+                        && self
+                            .branch_types_of(argument)
+                            .iter()
+                            .all(|ty| self.binder.converts_implicitly(ty, parameter))
+                })
+    }
+
+    /// A conditional or a `switch` that waits for a type, as the `target` it
+    /// is given to; `None` where nothing waits, or something is wrong with
+    /// it. What this makes is to be used and not made again: that binds the
+    /// branches anew, and a call in them does the same to its own.
+    pub(super) fn given_by_branches(
+        &mut self,
+        value: &BoundExpression,
+        target: &Type,
+    ) -> Option<BoundExpression> {
+        if target.is_error() || !waits_for_a_type(value) {
+            return None;
+        }
+        let floor = self.speculation_floor();
+        let made = self.convert(value.clone(), target);
+        if self.body.diagnostics[floor.2..]
+            .iter()
+            .any(|(_, diagnostic)| diagnostic.is_error())
+        {
+            self.unwind_speculation(floor);
+            return None;
+        }
+        Some(made)
+    }
+
     /// Whether a conditional or a `switch` without a type of its own reaches
     /// `target`, branch by branch. One that is wrong in itself does.
     pub(super) fn reaches_by_branches(&mut self, value: &BoundExpression, target: &Type) -> bool {

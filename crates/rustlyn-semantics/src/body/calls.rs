@@ -10,7 +10,7 @@ use rustlyn_text::TextSpan;
 use super::interpolation::HandlerCapture;
 use super::{
     BodyBinder, Fit, Resolved, call_name, identifier_text, is_constructed, member_parameters,
-    missing_member_code, passes_the_array,
+    missing_member_code,
 };
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -1648,7 +1648,20 @@ impl BodyBinder<'_> {
         // reach the parameter is the wrong argument (CS1503).
         let hidden = usize::from(detail.is_extension && matches!(receiver, Type::Void));
         let mut arguments = arguments;
-        for (index, wanted) in parameters.iter().enumerate().take(arguments.len()) {
+        // What a `params` array is made of is an element of it, and no array.
+        let whole = match self.params_element(method, &parameters) {
+            Some(_) if !self.passes_the_array(&arguments, &parameters) => parameters.len() - 1,
+            _ => parameters.len(),
+        };
+        for (index, wanted) in parameters
+            .iter()
+            .enumerate()
+            .take(arguments.len().min(whole))
+        {
+            if let Some(made) = self.given_by_branches(&arguments[index], wanted) {
+                arguments[index] = made;
+                continue;
+            }
             if !self.reaches_by_branches(&arguments[index], wanted)
                 && let Some(shown) = self.described(&arguments[index])
             {
@@ -1675,7 +1688,7 @@ impl BodyBinder<'_> {
         // three arguments: the array is the compiler's, and this is where it
         // is made. Everything downstream then sees an ordinary call.
         let arguments = match self.params_element(method, &parameters) {
-            Some(element) if !passes_the_array(self.binder, &arguments, &parameters) => {
+            Some(element) if !self.passes_the_array(&arguments, &parameters) => {
                 let fixed = parameters.len() - 1;
                 let mut fixed_arguments: Vec<BoundExpression> = arguments;
                 let written = fixed_arguments.len();

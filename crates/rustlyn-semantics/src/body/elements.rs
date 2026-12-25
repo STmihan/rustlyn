@@ -9,7 +9,7 @@ use rustlyn_text::TextSpan;
 
 use super::calls::is_untyped_out;
 use super::interpolation::HandlerCapture;
-use super::{BodyBinder, Seen, member_parameters, passes_the_array};
+use super::{BodyBinder, Seen, member_parameters};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundExpression, BoundExpressionKind, ConstantValue, ConversionKind, DynamicOperation,
@@ -1133,7 +1133,7 @@ impl BodyBinder<'_> {
         let Some(element) = self.params_element(indexer, &parameters) else {
             return indices;
         };
-        if passes_the_array(self.binder, &indices, &parameters) {
+        if self.passes_the_array(&indices, &parameters) {
             return indices;
         }
         let fixed = parameters.len() - 1;

@@ -32686,3 +32686,135 @@ class P { static int N(params int[] xs) => xs.Length;
          Call () => N(new System.Int32[](0))\n",
     );
 }
+
+/// A conditional with a branch that waits for a type waits with it, however
+/// deep: `a ? null : b ? null : 2`. The output is `csc`'s.
+#[test]
+fn nested_conditionals_wait_for_a_type_together() {
+    check(
+        "NestedUndecidedConditionals",
+        r#"
+using System; using System.Collections.Generic;
+class P {
+ static int F()=>5; static int H()=>6;
+ static string G(int? x)=>"int? "+x; static string G(long? x)=>"long? "+x; static string G(string x)=>"string "+x;
+ static string O(int? x)=>"O"+x; static string Ps(params int?[] x)=>"Ps"+(x==null?"null":x.Length.ToString()); static string Obj(object o)=>"obj "+(o??"null");
+ static string L(List<int> l)=>"L"+(l==null?-1:l.Count);
+ static int? R(bool a,bool b,bool c){ return a ? null : b ? null : c ? null : 2; }
+ static int? E(bool a,bool b,bool c)=> a ? null : b ? 1 : c ? null : 2;
+ static T Id<T>(T x)=>x;
+ static void Main() {
+  foreach (int m in new[]{0,1,2,4,7}) { bool a=(m&1)!=0,b=(m&2)!=0,c=(m&4)!=0;
+   int? r = a ? null : b ? null : c ? null : 2; int? q = a ? 1 : b ? null : c ? 3 : null;
+   object o = a ? null : b ? null : c ? null : 2; object o2 = a ? 1 : b ? "s" : c ? null : 2.5;
+   int? s = m switch { 0 => 3, 1 => c ? null : b ? null : 2, _ => null };
+   int? s2 = a ? null : m switch { 0 => null, 2 => 5, _ => b ? null : 7 };
+   Func<int> f = a ? null : b ? null : F; Func<int> f2 = a ? F : b ? null : c ? H : null;
+   Func<int> f3 = a ? null : b ? null : c ? null : () => 9;
+   Func<int> f4 = a ? null : m switch { 0 => F, _ => null };
+   byte? by = a ? null : b ? null : c ? (byte)1 : (byte)2; long? lo = a ? 1 : b ? null : c ? 3L : null;
+   List<int> l = a ? null : b ? [] : c ? null : [1,2];
+   DayOfWeek? d = a ? null : b ? null : c ? DayOfWeek.Friday : 0;
+   Console.WriteLine($"{r}|{q}|{o}|{o2}|{s}|{s2}|{f?.Invoke()}|{f2?.Invoke()}|{f3?.Invoke()}|{f4?.Invoke()}|{by}|{lo}|{l?.Count}|{d}|{R(a,b,c)}|{E(a,b,c)}");
+   Console.WriteLine(O(a ? null : b ? null : c ? null : 2)+Ps(a ? null : b ? 1 : 2, 3)+Obj(a ? null : b ? null : c ? null : 2)+L(a ? null : b ? null : c ? null : [1]));
+   var t = Id<int?>(a ? null : b ? null : 4); (int?, string) tu = (a ? null : b ? null : 4, a ? null : b ? null : "x"); Console.WriteLine(t+"|"+tu);
+   int?[] ar = { a ? null : b ? null : 4, b ? null : 1 }; Console.WriteLine(ar[0]+"|"+ar[1]);
+   string st = a ? null : b ? null : c ? null : "z"; decimal? dm = a ? null : b ? 1 : c ? 2.5m : null; Console.WriteLine(st+"|"+dm+"|"+(a ? null : b ? null : c ? null : "zz"));
+  }
+ } }
+"#,
+        "2||2|2.5|3||5||9|5|2||2|Sunday|2|2\n\
+         O2Ps2obj 2L1\n\
+         4|(4, x)\n\
+         4|1\n\
+         z||zz\n\
+         |1||1|2|||5||||1||||\n\
+         OPs2obj nullL-1\n\
+         |(, )\n\
+         |1\n\
+         ||\n\
+         |||s||5|||||||0|||1\n\
+         OPs2obj nullL-1\n\
+         |(, )\n\
+         |\n\
+         |1|\n\
+         |3||||7|5|6|||1|3||Friday||\n\
+         OPs2obj nullL-1\n\
+         4|(4, x)\n\
+         4|1\n\
+         |2.5|\n\
+         |1||1||||5||||1||||\n\
+         OPs2obj nullL-1\n\
+         |(, )\n\
+         |\n\
+         ||\n",
+    );
+}
+
+/// A conditional without a type of its own is one element of a `params`
+/// array where its branches are, and the array where they are arrays. The
+/// output is `csc`'s.
+#[test]
+fn a_conditional_is_an_element_of_a_params_array() {
+    check(
+        "ConditionalParamsElement",
+        r#"
+using System;
+class P { static string A(params int?[] x)=>"A"+(x==null?"null":x.Length+":"+string.Join(",",x)); static string B(string s, params object[] x)=>s+(x==null?"null":x.Length.ToString());
+ static string C(params int?[] x)=>"C"+(x==null?"null":x.Length+""); static string C(string s)=>"Cs"; static string S(params ReadOnlySpan<int?> x)=>"S"+x.Length;
+ static void Main(){ foreach(var a in new[]{true,false}) foreach (var b in new[]{true,false}) {
+ Console.WriteLine(A(a ? null : 1)+A(a ? null : b ? null : 1)+A(a?null:1, b?1:null)+A(a ? null : new int?[]{1,2}));
+ Console.WriteLine(B("x", a ? 1 : "s")+B("y", a ? null : 5)+B("z", 1, a ? null : b ? 'c' : "q")+B("w", b switch { true => 1, _ => "k" }));
+ Console.WriteLine(C(a ? null : 1)+C(b ? null : a ? 5 : null, 2)+S(a?null:1)+S(1,a?null:b?null:4)); } } }
+"#,
+        "A1:A1:A2:,1Anull\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n\
+         A1:A1:A2:,Anull\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n\
+         A1:1A1:A2:1,1A2:1,2\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n\
+         A1:1A1:1A2:1,A2:1,2\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n",
+    );
+}
+
+/// A cast to a type no operator gives picks among implicit operators as
+/// among explicit ones, by what they give (§10.5.5). The output is `csc`'s.
+#[test]
+fn a_cast_past_two_implicit_operators_takes_the_most_specific() {
+    check(
+        "CastPastImplicits",
+        r#"
+using System;
+struct IF { public static implicit operator int(IF j) => 7; public static implicit operator float(IF j) => 1.5f; }
+struct BU { public static implicit operator byte(BU j) => 3; public static implicit operator ulong(BU j) => 9; }
+struct SL { public static implicit operator short(SL j) => -3; public static implicit operator long(SL j) => 9; }
+struct Dl { public static implicit operator int(Dl j) => 4; public static explicit operator double(Dl j) => 2.5; }
+struct Ni { public static implicit operator int?(Ni j) => 4; public static implicit operator double(Ni j) => 2.5; }
+struct LB { public static explicit operator byte(LB j) => 3; public static explicit operator long?(LB j) => 8; }
+class One { public static implicit operator int(One j) => 11; }
+class P { static void Main() {
+ Console.WriteLine((long)new IF() + "|" + (double)new IF() + "|" + (int)new IF());
+ Console.WriteLine((uint)new BU() + "|" + (ulong)new BU() + "|" + (byte)new BU() + "|" + (int)new BU());
+ Console.WriteLine((int)new SL() + "|" + (long)new SL() + "|" + (short)new SL());
+ Console.WriteLine((long)new Dl() + "|" + (double)new Dl());
+ Console.WriteLine((long?)new Ni() + "|" + (int?)new Ni());
+ Console.WriteLine((byte)new One() + "|" + (long)new One() + "|" + (long?)new One());
+ LB? lb = new LB(); LB? no = null; Console.WriteLine((long?)lb + "|" + (byte?)lb + "|" + (int?)lb + "|" + ((long?)no).HasValue);
+ IF? n = new IF(); Console.WriteLine((long?)n);
+} }
+"#,
+        "7|1.5|7\n\
+         3|9|3|3\n\
+         -3|9|-3\n\
+         4|2.5\n\
+         4|4\n\
+         11|11|11\n\
+         8|3|3|False\n\
+         7\n",
+    );
+}

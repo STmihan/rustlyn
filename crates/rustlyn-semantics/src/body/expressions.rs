@@ -9,7 +9,7 @@ use super::{BodyBinder, binary_operator, compound_operator, identifier_text, typ
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundAwaiting, BoundExpression, BoundExpressionKind, BoundPattern, BoundPatternKind,
-    ConstantValue, DynamicUnary, IncrementOperator, UnaryOperator,
+    BoundSwitchArm, ConstantValue, DynamicUnary, IncrementOperator, UnaryOperator,
 };
 use crate::corlib::SpecialType;
 use crate::decimal::{Decimal, DecimalError};
@@ -253,9 +253,17 @@ impl BodyBinder<'_> {
         // `flag ? null : holder.Close` reads like two values. Where the
         // branches cannot decide between them, they are left as they are for
         // whatever the conditional is given to to decide.
-        if (typeless(&consequence) || typeless(&alternative))
+        if (lacks_a_type(&consequence) || lacks_a_type(&alternative))
             && matches!(ty, Type::Error | Type::Null)
         {
+            // With no method group in it the whole waits as one of its
+            // branches does: `a ? null : b ? null : 2` for an `int?`.
+            if !holds_a_group(&consequence) && !holds_a_group(&alternative) {
+                let mut types = self.branch_types_of(&consequence);
+                types.extend(self.branch_types_of(&alternative));
+                self.branch_types.insert(span, types);
+                return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+            }
             return at(
                 BoundExpressionKind::Conditional {
                     condition: Box::new(condition),
@@ -2283,6 +2291,34 @@ fn lone_surrogate(text: &str) -> Option<u16> {
         .or_else(|| inner.strip_prefix("\\x"))?;
     let unit = u16::from_str_radix(digits, 16).ok()?;
     (0xD800..=0xDFFF).contains(&unit).then_some(unit)
+}
+
+/// Whether a value has no type until it is given one, or has a branch that
+/// has none: what `flag ? null : holder.Close` is left as.
+fn lacks_a_type(value: &BoundExpression) -> bool {
+    typeless(value) || value.ty.is_error() && branches_of(value).any(lacks_a_type)
+}
+
+/// Whether a value is a method group, or has one among its branches.
+fn holds_a_group(value: &BoundExpression) -> bool {
+    matches!(value.kind, BoundExpressionKind::MethodGroup { .. })
+        || branches_of(value).any(holds_a_group)
+}
+
+/// The branches of a conditional, or the values of a `switch`'s arms.
+fn branches_of(value: &BoundExpression) -> impl Iterator<Item = &BoundExpression> {
+    let (pair, arms): (Option<[&BoundExpression; 2]>, &[BoundSwitchArm]) = match &value.kind {
+        BoundExpressionKind::Conditional {
+            consequence,
+            alternative,
+            ..
+        } => (Some([consequence, alternative]), &[]),
+        BoundExpressionKind::Switch { arms, .. } => (None, arms),
+        _ => (None, &[]),
+    };
+    pair.into_iter()
+        .flatten()
+        .chain(arms.iter().map(|arm| &arm.value))
 }
 
 /// Whether a type is a tuple with a `null` for an element, which is no type

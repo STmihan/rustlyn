@@ -1113,23 +1113,6 @@ fn member_parameters(symbols: &crate::symbol::Symbols, member: SymbolId) -> Opti
         })
 }
 
-/// Whether the call site already passed the array itself.
-fn passes_the_array(
-    binder: &Binder<'_>,
-    arguments: &[BoundExpression],
-    parameters: &[Type],
-) -> bool {
-    arguments.len() == parameters.len()
-        && arguments
-            .last()
-            .zip(parameters.last())
-            .is_some_and(|(argument, parameter)| {
-                // A lambda has no type yet, and is never the collection.
-                !matches!(argument.kind, BoundExpressionKind::UnboundLambda(_))
-                    && binder.converts_implicitly(&argument.ty, parameter)
-            })
-}
-
 /// Whether a type is a construction of a generic definition.
 fn is_constructed(ty: &Type) -> bool {
     matches!(ty, Type::Named { type_arguments, .. } if !type_arguments.is_empty())
