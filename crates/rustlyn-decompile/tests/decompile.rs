@@ -933,3 +933,153 @@ fn modern_csharp_from_roslyn_optimized_or_not() {
     }
 }
 
+#[test]
+fn expression_tree_method_and_field_handles_roundtrip() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Linq.Expressions;
+
+class Box<T>
+{
+    public T Value;
+    public T Echo(T x) => x;
+}
+
+struct Wrap<T>
+{
+    public T V;
+    public Wrap(T v) => V = v;
+    public static explicit operator T(Wrap<T> w) => w.V;
+}
+
+class Program
+{
+    static T Id<T>(T x) => x;
+    static string Pick(int x) => "non-generic:" + x;
+    static string Pick<T>(int x) => typeof(T).Name + ":" + x;
+    static string Pick<T, U>(int x) => typeof(T).Name + "," + typeof(U).Name + ":" + x;
+
+    static void Main()
+    {
+        Expression<Func<int, int>> e1 = x => Id(x);
+        Expression<Func<Box<int>, int>> e2 = b => b.Echo(7);
+        Expression<Func<Box<int>, int>> e3 = b => b.Value;
+        Expression<Func<Wrap<int>, int>> e4 = w => (int)w;
+        Expression<Func<int, string>> e5 = x => Pick(x);
+        Expression<Func<int, string>> e6 = x => Pick<string>(x);
+        Expression<Func<int, string>> e7 = x => Pick<string, int>(x);
+        var box = new Box<int> { Value = 42 };
+        Console.WriteLine(e1.Compile()(5));
+        Console.WriteLine(e2.Compile()(box));
+        Console.WriteLine(e3.Compile()(box));
+        Console.WriteLine(e4.Compile()(new Wrap<int>(9)));
+        Console.WriteLine(e5.Compile()(1));
+        Console.WriteLine(e6.Compile()(2));
+        Console.WriteLine(e7.Compile()(3));
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(&text, &["MakeGenericMethodParameter", "GetField"]);
+}
+
+#[test]
+fn nullable_side_effects_overloads_and_null_receiver_roundtrip() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+
+class Program
+{
+    static int Side(string tag)
+    {
+        Console.Write(tag + " ");
+        return 10;
+    }
+
+    static void M(int x) => Console.Write("int:" + x + " ");
+    static void M(int? x) => Console.Write("int?:" + x + " ");
+
+    static void Main()
+    {
+        Console.Write(new int?(Side("A")).HasValue + " ");
+        Console.Write(new int?(1).GetValueOrDefault(Side("B")) + " ");
+        M((int?)5);
+        M(5);
+        Console.Write("[" + ((int?)null).ToString() + "]");
+        Console.WriteLine();
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    assert!(!text.contains("((object)null).ToString()"), "{text}");
+}
+
+#[test]
+fn volatile_decimal_default_and_goto_try_roundtrip() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Runtime.CompilerServices;
+
+class Program
+{
+    static volatile int flag = 1;
+
+    static decimal Defaulted(decimal d = 2.5m) => d;
+    static decimal NonOptional([DecimalConstant(0, 0, 0, 0, 1)] decimal a, int b) => a + b;
+
+    static void Main()
+    {
+        Console.WriteLine(flag + " " + Defaulted() + " " + NonOptional(3m, 4));
+        int i = 0;
+        try
+        {
+        L:
+            try
+            {
+                i++;
+                goto L;
+            }
+            finally
+            {
+                if (i == 3) throw new Exception();
+            }
+        }
+        catch (Exception)
+        {
+            Console.WriteLine("caught " + i);
+        }
+        int j = 0;
+        if (j == 0) goto Enter;
+        Console.WriteLine("skip");
+    Enter:
+        try
+        {
+            j++;
+            Console.WriteLine("entered " + j);
+        }
+        finally
+        {
+            Console.WriteLine("fin " + j);
+        }
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(&text, &["volatile ", "2.5m"]);
+    assert!(
+        !text.contains("decimal a = 1m, int b"),
+        "non-optional DecimalConstant became optional:\n{text}"
+    );
+}

@@ -1177,18 +1177,21 @@ impl Reader<'_, '_> {
                         Expr::TypeOf(self.resolver().token_sig(token))
                     }
                     table::FIELD | table::MEMBER_REF => {
-                        self.resolver().field_ref(token).map_or_else(
-                            || Expr::Raw(format!("{token:?}")),
-                            |field| Expr::Field {
+                        if let Some(field) = self.resolver().field_ref(token) {
+                            Expr::Field {
                                 receiver: None,
                                 field,
-                            },
-                        )
+                            }
+                        } else if let Some(method) = self.resolver().method_ref(token) {
+                            Expr::FunctionPointer(method)
+                        } else {
+                            Expr::Raw(format!("{token:?}"))
+                        }
                     }
-                    _ => self.resolver().method_ref(token).map_or_else(
-                        || Expr::Raw(format!("{token:?}")),
-                        |method| Expr::Raw(format!("methodof({})", method.name)),
-                    ),
+                    _ => self
+                        .resolver()
+                        .method_ref(token)
+                        .map_or_else(|| Expr::Raw(format!("{token:?}")), Expr::FunctionPointer),
                 };
                 self.push(expr, TypeSig::Object);
             }
@@ -1467,11 +1470,21 @@ impl Reader<'_, '_> {
             return;
         };
         // A static abstract member called through a type parameter is
-        // `T.M()`, the constraint naming the type.
-        if let Some(constrained) = constrained
-            && !method.sig.instance
-        {
-            method.declaring = self.resolver().token_sig(constrained);
+        // `T.M()`, the constraint naming the type. For an instance call to a
+        // `System.Object` method (`ToString`, `GetHashCode`, `Equals`, ...),
+        // `constrained.` names the true receiver type (e.g. `Nullable<T>`),
+        // which matters if the receiver later simplifies to `null`.
+        if let Some(constrained) = constrained {
+            let is_object_declaring = match &method.declaring {
+                TypeSig::Object => true,
+                TypeSig::Class(t) => {
+                    self.resolver().raw_name(*t).as_deref() == Some("System.Object")
+                }
+                _ => false,
+            };
+            if !method.sig.instance || is_object_declaring {
+                method.declaring = self.resolver().token_sig(constrained);
+            }
         }
         let count = method.sig.parameters.len();
         let mut args: Vec<Expr> = Vec::with_capacity(count);
@@ -1579,6 +1592,22 @@ impl Reader<'_, '_> {
             let ty = args.pop().unwrap_or(Expr::Null);
             self.push(ty, returns);
             return;
+        }
+        // `GetMethodFromHandle(handle, ldtoken T)` and `GetFieldFromHandle`
+        // expect a `RuntimeTypeHandle`, which in C# is `typeof(T).TypeHandle`.
+        if matches!(
+            method.name.as_str(),
+            "GetMethodFromHandle" | "GetFieldFromHandle"
+        ) && args.len() == 2
+            && let Expr::TypeOf(ty) = &args[1]
+        {
+            let declaring_type = Expr::TypeOf(ty.clone());
+            args[1] = Expr::Property {
+                receiver: Some(Box::new(declaring_type)),
+                declaring: TypeSig::Object,
+                name: "TypeHandle".to_string(),
+                ty: None,
+            };
         }
         // `RuntimeHelpers.InitializeArray(array, token)` fills a fresh array
         // from a data blob: the values are read back into an initializer.

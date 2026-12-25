@@ -8,7 +8,7 @@
 //! dominator tree; a branch that fits no shape is left as a `goto` rather
 //! than guessed at.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rustlyn_metadata::body::{Handler, Region};
 use rustlyn_metadata::signature::TypeSig;
@@ -129,7 +129,17 @@ pub fn structure(
     let count = blocks.len();
     let mut stmts = structurer.range(0, count, &Ctx::default());
     let labels = structurer.labels;
-    strip_labels(&mut stmts, &labels);
+    let mut total_gotos = HashMap::new();
+    count_gotos(&stmts, &mut total_gotos);
+    let mut placed = HashSet::new();
+    let ancestor_labels = HashSet::new();
+    strip_labels(
+        &mut stmts,
+        &labels,
+        &total_gotos,
+        &ancestor_labels,
+        &mut placed,
+    );
     stmts
 }
 
@@ -869,11 +879,23 @@ impl Structurer<'_, '_> {
 
     fn build_try(&mut self, group: &TryGroup, ctx: &Ctx) -> Stmt {
         let inner = ctx.nested(group.end);
-        let body = self.range(
-            self.idx_or_end(group.try_start),
-            self.idx_or_end(group.try_end),
-            &inner,
-        );
+        let try_lo = self.idx_or_end(group.try_start);
+        let try_hi = self.idx_or_end(group.try_end);
+        let mut body = self.range(try_lo, try_hi, &inner);
+        // A `leave` directly in this `try` targeting its own `try_start` exits
+        // this `try` (running its `finally`) before re-entering it, so the
+        // target label must live outside this `try` rather than inside `body`.
+        let has_inner_same_start = self
+            .groups
+            .iter()
+            .any(|other| other.try_start == group.try_start && other.end < group.end);
+        if !has_inner_same_start
+            && self.blocks[try_lo..try_hi].iter().any(
+                |block| matches!(block.terminator, Terminator::Leave(t) if t == group.try_start),
+            )
+        {
+            remove_label(&mut body, group.try_start);
+        }
         let mut catches = Vec::new();
         let mut finally = None;
         for handler in &group.handlers {
@@ -1126,24 +1148,106 @@ fn take_catch_variable(stmts: &mut Vec<Stmt>) -> Option<u16> {
     None
 }
 
-/// Removes the labels nothing jumps to.
-fn strip_labels(stmts: &mut Vec<Stmt>, keep: &HashSet<u32>) {
-    stmts.retain(|stmt| match stmt {
-        Stmt::Label(at) => keep.contains(at),
-        _ => true,
-    });
+fn remove_label(stmts: &mut Vec<Stmt>, target: u32) {
+    stmts.retain(|stmt| !matches!(stmt, Stmt::Label(at) if *at == target));
     for stmt in stmts.iter_mut() {
         for block in stmt.blocks_mut() {
-            strip_labels(block, keep);
+            remove_label(block, target);
         }
         if let Stmt::Try { catches, .. } = stmt {
             for catch in catches {
                 if let Some(Expr::Lambda { body, .. }) = &mut catch.filter
                     && let crate::ir::Body::Block(inner) = body.as_mut()
                 {
-                    strip_labels(inner, keep);
+                    remove_label(inner, target);
                 }
             }
         }
     }
+}
+
+fn count_gotos(stmts: &[Stmt], counts: &mut HashMap<u32, usize>) {
+    for stmt in stmts {
+        if let Stmt::Goto(at) = stmt {
+            *counts.entry(*at).or_insert(0) += 1;
+        }
+        for block in stmt.blocks() {
+            count_gotos(block, counts);
+        }
+        if let Stmt::Try { catches, .. } = stmt {
+            for catch in catches {
+                if let Some(Expr::Lambda { body, .. }) = &catch.filter
+                    && let crate::ir::Body::Block(inner) = body.as_ref()
+                {
+                    count_gotos(inner, counts);
+                }
+            }
+        }
+    }
+}
+
+/// Removes the labels nothing jumps to, and drops duplicate occurrences of the
+/// same label offset. When a label appears in both an outer block and a nested
+/// block (e.g. before and inside a `try` or loop), keeps the innermost copy
+/// whose scope encloses every `goto` to that label so outer `goto`s remain in
+/// scope (avoiding CS0159) while purely internal `goto`s stay inside the block.
+fn strip_labels(
+    stmts: &mut Vec<Stmt>,
+    keep: &HashSet<u32>,
+    total_gotos: &HashMap<u32, usize>,
+    ancestor_labels: &HashSet<u32>,
+    placed: &mut HashSet<u32>,
+) -> HashMap<u32, usize> {
+    let mut next_ancestors = ancestor_labels.clone();
+    for stmt in stmts.iter() {
+        if let Stmt::Label(at) = stmt
+            && keep.contains(at)
+        {
+            next_ancestors.insert(*at);
+        }
+    }
+
+    let mut my_gotos: HashMap<u32, usize> = HashMap::new();
+    for stmt in stmts.iter_mut() {
+        if let Stmt::Goto(at) = stmt {
+            *my_gotos.entry(*at).or_insert(0) += 1;
+        }
+        for block in stmt.blocks_mut() {
+            for (at, count) in strip_labels(block, keep, total_gotos, &next_ancestors, placed) {
+                *my_gotos.entry(at).or_insert(0) += count;
+            }
+        }
+        if let Stmt::Try { catches, .. } = stmt {
+            for catch in catches {
+                if let Some(Expr::Lambda { body, .. }) = &mut catch.filter
+                    && let crate::ir::Body::Block(inner) = body.as_mut()
+                {
+                    for (at, count) in
+                        strip_labels(inner, keep, total_gotos, &next_ancestors, placed)
+                    {
+                        *my_gotos.entry(at).or_insert(0) += count;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut retained = Vec::with_capacity(stmts.len());
+    for stmt in stmts.drain(..) {
+        if let Stmt::Label(at) = stmt {
+            if !keep.contains(&at) || placed.contains(&at) {
+                continue;
+            }
+            let total = total_gotos.get(&at).copied().unwrap_or(0);
+            let local = my_gotos.get(&at).copied().unwrap_or(0);
+            if !ancestor_labels.contains(&at) || local >= total {
+                placed.insert(at);
+                retained.push(stmt);
+            }
+        } else {
+            retained.push(stmt);
+        }
+    }
+    *stmts = retained;
+    my_gotos
 }

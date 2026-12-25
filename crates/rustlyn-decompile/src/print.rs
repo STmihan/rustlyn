@@ -1518,6 +1518,80 @@ impl<'c, 'a> Printer<'c, 'a> {
                 receiver,
                 args,
             } => {
+                // `MethodBase.GetMethodFromHandle(ldtoken M, typeof(T).TypeHandle)`:
+                // C# has no `methodof`, so emit a reflection lookup that compiles
+                // and resolves the same overload (including generic methods,
+                // methods of generic types, and conversion operators).
+                if method.name == "GetMethodFromHandle"
+                    && let Some(Expr::FunctionPointer(target)) = args.first()
+                {
+                    let declaring = Self::handle_declaring_type(args.get(1), &target.declaring);
+                    let owner = format!("typeof({})", self.type_name(declaring));
+                    let param_types: Vec<String> = target
+                        .sig
+                        .parameters
+                        .iter()
+                        .map(|ty| {
+                            let substituted = crate::stack::substitute(ty, declaring, &[]);
+                            self.reflection_type(&substituted)
+                        })
+                        .collect();
+                    let param_array = format!("new System.Type[] {{ {} }}", param_types.join(", "));
+                    // Static | Instance | Public | NonPublic | DeclaredOnly
+                    const FLAGS: &str = "(System.Reflection.BindingFlags)62";
+                    let text = if target.name == ".ctor" {
+                        format!("{owner}.GetConstructor({FLAGS}, null, {param_array}, null)")
+                    } else if matches!(target.name.as_str(), "op_Implicit" | "op_Explicit") {
+                        let ret_sig = crate::stack::substitute(&target.sig.returns, declaring, &[]);
+                        let ret = self.reflection_type(&ret_sig);
+                        let checks: String = param_types
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| format!(" && __ps[{i}].ParameterType == {p}"))
+                            .collect();
+                        format!(
+                            "System.Array.Find({owner}.GetMethods({FLAGS}), __m => __m.Name == \"{}\" && __m.ReturnType == {ret} && __m.GetParameters() is var __ps && __ps.Length == {}{checks})",
+                            target.name,
+                            param_types.len()
+                        )
+                    } else {
+                        let lookup = format!(
+                            "{owner}.GetMethod(\"{}\", {}, {FLAGS}, null, {param_array}, null)",
+                            target.name, target.sig.arity
+                        );
+                        if target.type_args.is_empty() {
+                            lookup
+                        } else {
+                            let targs: Vec<String> = target
+                                .type_args
+                                .iter()
+                                .map(|ty| self.reflection_type(ty))
+                                .collect();
+                            format!("{lookup}.MakeGenericMethod({})", targs.join(", "))
+                        }
+                    };
+                    return (text, PRIMARY);
+                }
+                // `FieldInfo.GetFieldFromHandle(ldtoken F, typeof(T).TypeHandle)`:
+                // emit a reflection field lookup rather than an uncompilable
+                // field access expression.
+                if method.name == "GetFieldFromHandle"
+                    && let Some(Expr::Field {
+                        receiver: None,
+                        field,
+                    }) = args.first()
+                {
+                    let declaring = Self::handle_declaring_type(args.get(1), &field.declaring);
+                    const FLAGS: &str = "(System.Reflection.BindingFlags)62";
+                    return (
+                        format!(
+                            "typeof({}).GetField(\"{}\", {FLAGS})",
+                            self.type_name(declaring),
+                            field.name
+                        ),
+                        PRIMARY,
+                    );
+                }
                 // A delegate's `Invoke` is the call syntax itself.
                 if method.name == "Invoke"
                     && let Some(receiver) = receiver
@@ -2260,6 +2334,10 @@ impl<'c, 'a> Printer<'c, 'a> {
             {
                 format!("{}->{name}", self.expr(receiver, 15))
             }
+            Some(Expr::Null) => self.null_receiver(declaring, name),
+            Some(Expr::Unary(UnOp::AddressOf, inner)) if matches!(inner.as_ref(), Expr::Null) => {
+                self.null_receiver(declaring, name)
+            }
             Some(receiver) => format!("{}.{name}", self.receiver(receiver)),
             // A function of a display class reached by no receiver is a
             // local function, in scope by its name.
@@ -2559,6 +2637,88 @@ impl<'c, 'a> Printer<'c, 'a> {
             })
             .collect();
         texts.join(", ")
+    }
+
+    /// The declaring type for `MethodBase.GetMethodFromHandle` /
+    /// `FieldInfo.GetFieldFromHandle`: prefers the explicit second
+    /// `RuntimeTypeHandle` argument when present.
+    fn handle_declaring_type<'b>(
+        second_arg: Option<&'b Expr>,
+        fallback: &'b TypeSig,
+    ) -> &'b TypeSig {
+        match second_arg {
+            Some(Expr::Property {
+                receiver: Some(r),
+                name,
+                ..
+            }) if name == "TypeHandle"
+                && let Expr::TypeOf(ty) = r.as_ref() =>
+            {
+                ty
+            }
+            Some(Expr::TypeOf(ty)) => ty,
+            _ => fallback,
+        }
+    }
+
+    /// Formats a signature type as a C# `System.Type` expression for
+    /// reflection lookups (`GetMethod` / `GetConstructor` / conversion
+    /// operator searches), preserving method generic parameters (`!!n`) via
+    /// `System.Type.MakeGenericMethodParameter(n)`.
+    fn reflection_type(&self, ty: &TypeSig) -> String {
+        match ty {
+            TypeSig::MVar(index) => format!("System.Type.MakeGenericMethodParameter({index})"),
+            TypeSig::ByRef(inner) => format!("{}.MakeByRefType()", self.reflection_type(inner)),
+            TypeSig::Pointer(inner) => format!("{}.MakePointerType()", self.reflection_type(inner)),
+            TypeSig::Vector(inner) if mentions_any_method_var(inner) => {
+                format!("{}.MakeArrayType()", self.reflection_type(inner))
+            }
+            TypeSig::Array { element, rank, .. } if mentions_any_method_var(element) => {
+                format!("{}.MakeArrayType({rank})", self.reflection_type(element))
+            }
+            TypeSig::Generic {
+                definition,
+                arguments,
+            } if arguments.iter().any(mentions_any_method_var) => {
+                let open = match definition.as_ref() {
+                    TypeSig::Class(token) | TypeSig::ValueType(token) => self
+                        .ctx
+                        .resolver
+                        .open_generic_name(*token)
+                        .unwrap_or_else(|| self.type_name(definition)),
+                    _ => self.type_name(definition),
+                };
+                let args: Vec<String> = arguments
+                    .iter()
+                    .map(|arg| self.reflection_type(arg))
+                    .collect();
+                format!("typeof({open}).MakeGenericType({})", args.join(", "))
+            }
+            other => format!("typeof({})", self.type_name(other)),
+        }
+    }
+
+    /// Formats a member access on a `null` receiver, casting through `object`
+    /// when the declaring type is a type parameter (`(T)null` is CS0403).
+    fn null_receiver(&self, declaring: &TypeSig, name: &str) -> String {
+        if matches!(declaring, TypeSig::Var(_) | TypeSig::MVar(_)) {
+            format!("(({})(object)null).{name}", self.type_name(declaring))
+        } else {
+            format!("(({})null).{name}", self.type_name(declaring))
+        }
+    }
+}
+
+/// Whether a signature type mentions any method type parameter (`!!n`).
+fn mentions_any_method_var(ty: &TypeSig) -> bool {
+    match ty {
+        TypeSig::MVar(_) => true,
+        TypeSig::Vector(inner) | TypeSig::Pointer(inner) | TypeSig::ByRef(inner) => {
+            mentions_any_method_var(inner)
+        }
+        TypeSig::Array { element, .. } => mentions_any_method_var(element),
+        TypeSig::Generic { arguments, .. } => arguments.iter().any(mentions_any_method_var),
+        _ => false,
     }
 }
 

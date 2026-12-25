@@ -2081,6 +2081,9 @@ impl<'a> Resolver<'a> {
             }
             table::MEMBER_REF => {
                 let bytes = self.assembly.heaps().blob(found.number(2)).ok()?;
+                if bytes.first() != Some(&0x06) {
+                    return None;
+                }
                 let ty = Blob::new(bytes).field_sig().ok()?;
                 let parent = found.token(0);
                 let name = self.string(found.number(1)).to_string();
