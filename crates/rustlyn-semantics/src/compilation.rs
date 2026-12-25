@@ -13,6 +13,7 @@ use crate::binder::Import;
 use crate::bound::ConstantValue;
 use crate::corlib::{CORLIB_SOURCE, SpecialType};
 use crate::declare::{Declared, Declarer, TreeFacts, TreeSource};
+use crate::headers::Headers;
 use crate::metadata::{Loaded, Reference};
 use crate::symbol::{Accessibility, Modifiers, SymbolId, SymbolKind, Symbols, TypeKind};
 use crate::trees::Trees;
@@ -409,7 +410,7 @@ impl Compilation {
             std::panic::resume_unwind(panic);
         }
         let declared = declared.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        let trees = Trees::unparsed(queue.into_sources());
+        let trees = Trees::declared(queue.into_sources());
         Self::assemble_trees(trees, 0, references, &[], declared, names)
     }
 
@@ -979,20 +980,12 @@ impl Compilation {
 
         let per_tree: Vec<Vec<(SymbolId, SymbolId)>> = if tree_work.len() > 64 {
             crate::parallel::map(&tree_work, |(tree, items)| {
-                let Some(syntax) = self.trees.get_ephemeral(*tree) else {
-                    return Vec::new();
-                };
-                self.direct_base_edges_in_tree(*tree, &syntax, items)
+                self.direct_base_edges(*tree, items)
             })
         } else {
             tree_work
                 .iter()
-                .map(|(tree, items)| {
-                    let Some(syntax) = self.trees.get_ephemeral(*tree) else {
-                        return Vec::new();
-                    };
-                    self.direct_base_edges_in_tree(*tree, &syntax, items)
-                })
+                .map(|(tree, items)| self.direct_base_edges(*tree, items))
                 .collect()
         };
         for edges in per_tree {
@@ -1006,6 +999,27 @@ impl Compilation {
         }
         drop(timing);
         map
+    }
+
+    /// The edges of the base types written in `tree`, read from the headers
+    /// of its types where those were kept: the members have no say in them.
+    fn direct_base_edges(
+        &self,
+        tree: usize,
+        items: &[(SymbolId, TextSpan)],
+    ) -> Vec<(SymbolId, SymbolId)> {
+        self.trees
+            .header_tree(tree)
+            .filter(|syntax| {
+                let root = syntax.root();
+                items
+                    .iter()
+                    .all(|(_, span)| root.find_node(*span).is_some())
+            })
+            .or_else(|| self.trees.get_ephemeral(tree))
+            .map_or_else(Vec::new, |syntax| {
+                self.direct_base_edges_in_tree(tree, &syntax, items)
+            })
     }
 
     /// Resolves direct base type syntax in `tree` using `syntax` ephemerally,
@@ -2020,6 +2034,8 @@ pub(crate) struct ParseQueue {
     next: std::sync::atomic::AtomicUsize,
     declared: std::sync::atomic::AtomicUsize,
     slots: Vec<Mutex<QueueSlot>>,
+    /// What is kept of each file's tree once it is let go.
+    headers: Vec<std::sync::OnceLock<Option<Headers>>>,
     gate: Mutex<()>,
     wake: std::sync::Condvar,
     /// Why the first file that failed to parse failed.
@@ -2031,8 +2047,12 @@ impl ParseQueue {
         let slots = (0..sources.len())
             .map(|_| Mutex::new(QueueSlot::Pending))
             .collect();
+        let headers = std::iter::repeat_with(std::sync::OnceLock::new)
+            .take(sources.len())
+            .collect();
         Self {
             sources,
+            headers,
             next: std::sync::atomic::AtomicUsize::new(0),
             declared: std::sync::atomic::AtomicUsize::new(0),
             slots,
@@ -2055,8 +2075,14 @@ impl ParseQueue {
         Some(parse_with(source.clone(), options))
     }
 
-    fn into_sources(self) -> Vec<(SourceText, std::sync::Arc<ParseOptions>)> {
+    /// The files, each with what was kept of its tree.
+    fn into_sources(
+        self,
+    ) -> impl Iterator<Item = (SourceText, std::sync::Arc<ParseOptions>, Option<Headers>)> {
         self.sources
+            .into_iter()
+            .zip(self.headers)
+            .map(|((source, options), headers)| (source, options, headers.into_inner().flatten()))
     }
 
     fn parse_index(&self, index: usize) {
@@ -2066,6 +2092,7 @@ impl ParseQueue {
         let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let tree = parse_with(source.clone(), options);
             let facts = TreeFacts::of(&tree);
+            let _ = self.headers[index].set(Headers::of(&tree));
             (tree, facts)
         }));
         match parsed {
@@ -2235,6 +2262,43 @@ mod tests {
     use super::*;
     use rustlyn_syntax::parse;
     use rustlyn_text::SourceText;
+
+    /// The trees let go of leave their headers, and those say who derives
+    /// from whom as the trees do.
+    #[test]
+    fn derivation_is_the_same_from_headers_and_from_whole_trees() {
+        let texts = [
+            "global using G = N.Base;\n",
+            "namespace N { public class Base { public class Nested { } int x; } interface I<T> { } }\n",
+            "using A = N.Base;\nnamespace M { class C : A, N.I<int> { void F() { } class D : Nested { } } }\n",
+            "using static N.Base;\nnamespace N.Deep;\nclass E : Base { int y; }\nstruct S : I<E> { }\nclass Last { int z; }\n",
+            "namespace N\n{\n#if NO\nclass F : Missing { }\n#else\nclass F : G { }\n#endif\nrecord R(int X) : I<R>;\n}\n",
+            "class Broken : G { void (\n",
+        ];
+        let sources = || {
+            texts
+                .iter()
+                .enumerate()
+                .map(|(at, text)| SourceText::new(format!("{at}.cs"), *text))
+        };
+        let edges = |compilation: &Compilation| {
+            let name = |id: SymbolId| compilation.symbols().get(id).name.clone();
+            let mut edges: Vec<(String, String)> = compilation
+                .source_derivation_map()
+                .iter()
+                .flat_map(|(base, derived)| derived.iter().map(|id| (name(*base), name(*id))))
+                .collect();
+            edges.sort();
+            edges
+        };
+        let whole = Compilation::create_with_references(sources().map(parse).collect(), &[]);
+        let let_go =
+            Compilation::parse_with_references(sources().collect(), &ParseOptions::default(), &[]);
+        assert!((0..texts.len()).any(|tree| !let_go.trees().is_parsed(tree)));
+        let expected = edges(&whole);
+        assert!(expected.len() >= 8, "{expected:?}");
+        assert_eq!(edges(&let_go), expected);
+    }
 
     #[test]
     fn reachable_assemblies_returns_none_for_namespaces_and_out_of_range_owners() {
