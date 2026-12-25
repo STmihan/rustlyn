@@ -63,7 +63,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: STmihan/csharp-compiler-corpus
-          ref: 167ef56bfd7119b5907ff29de20d004da04a2b13
+          ref: 4f14b04f2d5ee0c0015a99bf83009400c80da335
           path: corpus
 
       - name: Build Rustlyn release examples

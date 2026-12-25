@@ -1502,10 +1502,12 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut generated = String::new();
     let mut seen_symbols: HashSet<String> = HashSet::new();
     let mut seen_usings = HashSet::new();
+    // Before any package's, so that which project is read first decides nothing.
+    for path in files.iter().flat_map(|file| &file.hint_paths) {
+        references.add(path, &built);
+        references.named.insert(path.clone());
+    }
     for file in &files {
-        for path in &file.hint_paths {
-            references.add(path, &built);
-        }
         for symbol in file.defines.iter().cloned().chain(file.implicit_defines()) {
             if seen_symbols.insert(symbol.clone()) {
                 symbols.push(symbol);
@@ -1526,8 +1528,8 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         }
     }
 
-    // The framework comes last, so an assembly the project names itself wins
-    // over the framework's copy of it, unless that is the newer one.
+    // The framework comes last: an assembly a project names itself wins over
+    // the framework's copy of it, a package's only if it is newer.
     let framework = files
         .iter()
         .filter(|file| file.hint_paths.is_empty() || file.sdk.is_some())
@@ -1543,7 +1545,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
             .any(|file| file.hint_paths.iter().any(|path| is_core_library(path)));
     if needs_framework {
         for path in framework_references(framework.map(String::as_str)) {
-            references.add_newer(&path, &built);
+            references.add_framework(&path, &built);
         }
     }
 
@@ -1667,15 +1669,16 @@ struct References {
     paths: Vec<PathBuf>,
     /// Name → where it is in `paths`.
     names: HashMap<String, usize>,
+    /// The assemblies a project names itself, by `HintPath`.
+    named: HashSet<PathBuf>,
     missing: HashSet<PathBuf>,
 }
 
 impl References {
     fn add(&mut self, path: &Path, built: &HashSet<String>) {
-        let Some(stem) = path.file_stem() else {
+        let Some(name) = name_of(path) else {
             return;
         };
-        let name = stem.to_string_lossy().to_ascii_lowercase();
         if built.contains(&name) || self.names.contains_key(&name) || self.missing.contains(path) {
             return;
         }
@@ -1691,11 +1694,10 @@ impl References {
     /// two of one name by their versions: `System.Runtime` 4.3.0, which many
     /// an old package brings, is not what a .NET 8 project is compiled with.
     fn add_newer(&mut self, path: &Path, built: &HashSet<String>) {
-        let known = path
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
-            .and_then(|name| self.names.get(&name).copied());
-        let Some(at) = known else {
+        let Some(name) = name_of(path) else {
+            return;
+        };
+        let Some(&at) = self.names.get(&name) else {
             self.add(path, built);
             return;
         };
@@ -1703,6 +1705,25 @@ impl References {
             self.paths[at] = path.to_path_buf();
         }
     }
+
+    /// An assembly of the framework, which takes the place of a package's
+    /// older one but not of one a project names itself: a .NET Framework
+    /// project's `System.Runtime` only points to the `System` beside it, and
+    /// .NET's own would declare all that has a second time.
+    fn add_framework(&mut self, path: &Path, built: &HashSet<String>) {
+        let named = name_of(path)
+            .and_then(|name| self.names.get(&name))
+            .is_some_and(|&at| self.named.contains(&self.paths[at]));
+        if !named {
+            self.add_newer(path, built);
+        }
+    }
+}
+
+/// What an assembly is called, by its file, in lower case.
+fn name_of(path: &Path) -> Option<String> {
+    path.file_stem()
+        .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
 }
 
 /// The version an assembly gives itself, or nothing for a file that is none.
@@ -3602,44 +3623,76 @@ mod tests {
         assert!(reference_names(&project).contains("Newtonsoft.Json"));
     }
 
-    /// Of two assemblies of one name the newer is compiled against, whether
-    /// a package or the framework has it, as the SDK settles it.
+    /// A package's `System.Runtime` 4.1, which old packages bring, gives way
+    /// to the framework's newer one, as the SDK settles it. One that a
+    /// project names itself stays: another project of the solution made for
+    /// .NET must not turn it into .NET's.
     #[test]
-    fn a_newer_assembly_takes_the_place_of_an_older_one_of_its_name() {
-        let dir = TempDir::new("newer");
-        let library = |version: &str| {
-            let compilation = rustlyn_semantics::Compilation::create(vec![rustlyn_syntax::parse(
-                rustlyn_text::SourceText::new(
-                    "L.cs",
-                    format!(
-                        "[assembly: System.Reflection.AssemblyVersion(\"{version}\")] namespace System.Reflection {{ public class AssemblyVersionAttribute : Attribute {{ public AssemblyVersionAttribute(string version) {{ }} }} }}"
-                    ),
-                ),
-            )]);
-            rustlyn_emit::emit_library(&compilation, "L")
-                .expect("emits")
-                .assembly
-        };
-        let write = |folder: &str, version: &str| {
-            let path = dir.0.join(folder).join("L.dll");
-            std::fs::create_dir_all(path.parent().expect("a folder")).expect("creates");
-            std::fs::write(&path, library(version)).expect("writes");
-            path
-        };
-        let (old, new) = (write("old", "4.1.0.0"), write("new", "8.0.0.0"));
-        assert_eq!(assembly_version(&old), Some([4, 1, 0, 0]));
-        let built = HashSet::new();
-        for (first, second) in [(&old, &new), (&new, &old)] {
-            let mut references = References::default();
-            references.add_newer(first, &built);
-            references.add_newer(second, &built);
-            assert_eq!(references.paths, std::slice::from_ref(&new));
+    fn the_framework_takes_the_place_of_an_older_package_but_not_of_a_named_assembly() {
+        if framework_references(Some("net8.0")).is_empty() {
+            return;
         }
-        // What a project names itself stays, whatever the version.
-        let mut references = References::default();
-        references.add(&old, &built);
-        references.add(&new, &built);
-        assert_eq!(references.paths, [old]);
+        let dir = TempDir::new("newer");
+        let compilation = rustlyn_semantics::Compilation::create(vec![rustlyn_syntax::parse(
+            rustlyn_text::SourceText::new(
+                "R.cs",
+                "[assembly: System.Reflection.AssemblyVersion(\"4.1.0.0\")] namespace System.Reflection { public class AssemblyVersionAttribute : Attribute { public AssemblyVersionAttribute(string version) { } } }",
+            ),
+        )]);
+        let old = rustlyn_emit::emit_library(&compilation, "System.Runtime")
+            .expect("emits")
+            .assembly;
+        let package = dir
+            .0
+            .join("nuget/system.runtime/4.3.0/ref/System.Runtime.dll");
+        let named = dir.0.join("Facades/System.Runtime.dll");
+        for path in [&package, &named] {
+            std::fs::create_dir_all(path.parent().expect("a folder")).expect("creates");
+            std::fs::write(path, &old).expect("writes");
+        }
+        assert_eq!(assembly_version(&package), Some([4, 1, 0, 0]));
+        dir.write(
+            "App/App.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>"#,
+        );
+        dir.write(
+            "App/obj/project.assets.json",
+            &format!(
+                r#"{{ "version": 3,
+  "targets": {{ "net8.0": {{ "System.Runtime/4.3.0": {{ "type": "package", "compile": {{ "ref/System.Runtime.dll": {{}} }} }} }} }},
+  "libraries": {{ "System.Runtime/4.3.0": {{ "type": "package", "path": "system.runtime/4.3.0" }} }},
+  "packageFolders": {{ "{}": {{}} }} }}"#,
+                dir.0.join("nuget").display().to_string().replace('\\', "\\\\")
+            ),
+        );
+        let runtime = |project: &Project| -> Vec<PathBuf> {
+            project
+                .references
+                .iter()
+                .filter(|path| {
+                    path.file_stem()
+                        .is_some_and(|stem| stem == "System.Runtime")
+                })
+                .cloned()
+                .collect()
+        };
+        let found = runtime(&Project::discover(&dir.0, &[]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            assembly_version(&found[0]) > Some([4, 1, 0, 0]),
+            "{found:?}"
+        );
+
+        dir.write(
+            "Old/Old.csproj",
+            r#"<Project><PropertyGroup><TargetFrameworkVersion>v4.7.1</TargetFrameworkVersion></PropertyGroup><ItemGroup><Reference Include="System.Runtime"><HintPath>..\Facades\System.Runtime.dll</HintPath></Reference></ItemGroup></Project>"#,
+        );
+        let found = runtime(&Project::discover(&dir.0, &[]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].ends_with("Facades/System.Runtime.dll"),
+            "{found:?}"
+        );
     }
 
     #[test]
