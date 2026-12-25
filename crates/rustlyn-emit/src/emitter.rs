@@ -3429,6 +3429,9 @@ impl Emitter<'_> {
             }
             self.write_custom_attributes(parent, symbol, AttributeTarget::Method)?;
         }
+        if let Some(event) = self.event_of_unwritten_accessor(&method.source) {
+            self.write_custom_attributes(parent, event, AttributeTarget::EventAccessor)?;
+        }
         // `[Tag] void Local() { }` says it on the method the function became.
         if let Some(function) = self.local_function_of(&method.source) {
             self.write_custom_attributes(parent, function, AttributeTarget::Method)?;
@@ -3730,9 +3733,11 @@ impl Emitter<'_> {
         target: AttributeTarget,
     ) -> Result<(), EmitError> {
         let lists = attributes_for(node, target);
-        // What goes on a property's field is a field's attribute from here.
+        // What goes on a property's or an event's field is a field's
+        // attribute from here, and what goes on its accessors a method's.
         let target = match target {
-            AttributeTarget::PropertyField => AttributeTarget::Field,
+            AttributeTarget::BackingField => AttributeTarget::Field,
+            AttributeTarget::EventAccessor => AttributeTarget::Method,
             other => other,
         };
         for attribute in lists {
@@ -3808,9 +3813,29 @@ impl Emitter<'_> {
         Ok(())
     }
 
+    /// The event an accessor belongs to that the source did not write: the
+    /// attributes of such a one are the event's `[method: ...]`. An abstract
+    /// event's accessors have symbols of their own, and still no syntax.
+    fn event_of_unwritten_accessor(&self, source: &MethodSource) -> Option<SymbolId> {
+        match *source {
+            MethodSource::EventAccessor { event, .. } => Some(event),
+            MethodSource::Declared(accessor)
+                if self.compilation.declaration_nodes(accessor).is_empty() =>
+            {
+                let symbols = self.compilation.symbols();
+                symbols
+                    .get(accessor)
+                    .container
+                    .filter(|event| symbols.get(*event).kind == SymbolKind::Event)
+            }
+            _ => None,
+        }
+    }
+
     /// The `MethodImplAttributes` the source asks for on the method a plan
     /// writes: `[MethodImpl]` on a method, an accessor, a local function or
-    /// a lambda, and `[PreserveSig]`.
+    /// a lambda, and `[PreserveSig]`. A field-like event says it of both its
+    /// accessors, as `[method: MethodImpl(...)]`.
     fn written_impl_flags(&mut self, source: &MethodSource) -> u16 {
         let mut nodes: Vec<(usize, SyntaxNode)> = Vec::new();
         let at = |this: &Self, symbol: SymbolId, nodes: &mut Vec<(usize, SyntaxNode)>| {
@@ -3827,7 +3852,13 @@ impl Emitter<'_> {
                 }
             }
         };
+        let event = self.event_of_unwritten_accessor(source);
+        let target = match event {
+            Some(_) => AttributeTarget::EventAccessor,
+            None => AttributeTarget::Method,
+        };
         match source {
+            _ if let Some(event) = event => at(self, event, &mut nodes),
             MethodSource::Declared(symbol) => at(self, *symbol, &mut nodes),
             MethodSource::LocalFunction { owner, index } => {
                 if let Some(function) = self
@@ -3874,7 +3905,7 @@ impl Emitter<'_> {
         }
         let mut flags = 0u16;
         for (tree, node) in nodes {
-            for attribute in attributes_for(&node, AttributeTarget::Method) {
+            for attribute in attributes_for(&node, target) {
                 let Some(bound) = self.binder.bind_attribute(tree, &node, &attribute) else {
                     continue;
                 };
@@ -4140,9 +4171,8 @@ impl Emitter<'_> {
     /// `ImplFlags`, `[AssemblyVersion]` is the `Assembly` row's version —
     /// and writing it as an attribute as well would be wrong. What is left
     /// out depends on what the attribute is on, as Roslyn's
-    /// `ShouldEmitAttribute` has it. `[ThreadStatic]` and `[IsByRefLike]`
-    /// are real attributes that the emitter already writes where it needs
-    /// them.
+    /// `ShouldEmitAttribute` has it. `[IsByRefLike]` is a real attribute
+    /// that the emitter already writes where it needs it.
     fn is_pseudo_attribute(&self, attribute_type: SymbolId, target: AttributeTarget) -> bool {
         let name = self.compilation.symbols().qualified_name(attribute_type);
         let name = name.as_str();
@@ -4158,15 +4188,14 @@ impl Emitter<'_> {
                     | "System.Runtime.CompilerServices.TypeForwardedToAttribute"
             ),
             AttributeTarget::Event => name == SPECIAL_NAME,
-            AttributeTarget::Field | AttributeTarget::PropertyField => matches!(
+            AttributeTarget::Field | AttributeTarget::BackingField => matches!(
                 name,
                 SPECIAL_NAME
                     | MARSHAL_AS
                     | "System.NonSerializedAttribute"
                     | "System.Runtime.InteropServices.FieldOffsetAttribute"
-                    | "System.ThreadStaticAttribute"
             ),
-            AttributeTarget::Method => matches!(
+            AttributeTarget::Method | AttributeTarget::EventAccessor => matches!(
                 name,
                 SPECIAL_NAME
                     | "System.Runtime.CompilerServices.MethodImplAttribute"
@@ -9148,33 +9177,26 @@ impl Emitter<'_> {
                         self.mark_debugger_browsable_never(parent);
                     }
                 }
-                // The field a property backs carries the property's symbol:
-                // the property's attributes are the property's, but for
-                // those written `field:` — `[field: SerializeField]`, which
-                // Unity serializes the field by.
+                // The field behind a property or an event carries the
+                // member's symbol: the member's attributes are its own, but
+                // for those written `field:` — `[field: SerializeField]`,
+                // which Unity serializes the field by, or `[field:
+                // NonSerialized]`, which keeps an event's subscribers out of
+                // what is serialized.
                 if let Some(symbol) = field.symbol {
                     match self.compilation.symbols().get(symbol).kind {
                         SymbolKind::Field => {
                             self.write_custom_attributes(parent, symbol, AttributeTarget::Field)?;
                         }
-                        SymbolKind::Property => {
+                        SymbolKind::Property | SymbolKind::Event => {
                             self.write_custom_attributes(
                                 parent,
                                 symbol,
-                                AttributeTarget::PropertyField,
+                                AttributeTarget::BackingField,
                             )?;
                         }
                         _ => {}
                     }
-                }
-                // `[ThreadStatic]` is read by the runtime itself: without the
-                // attribute in metadata a per-thread field is one field for
-                // every thread.
-                if let Some(symbol) = field.symbol
-                    && self.compilation.symbols().get(symbol).kind == SymbolKind::Field
-                    && self.attribute_on(symbol, "ThreadStatic").is_some()
-                {
-                    self.mark_thread_static(token);
                 }
             }
 
@@ -11732,29 +11754,6 @@ impl Emitter<'_> {
         let tag = u32::from(method.0 >> 24 == u32::from(table::MEMBER_REF));
         let coded = ((method.0 & 0x00FF_FFFF) << 1) | tag;
         Ok(self.metadata.add_method_spec(coded, &signature))
-    }
-
-    /// Says in metadata that a type is a `ref struct`.
-    ///
-    /// §II.22.10: a custom attribute is the constructor it calls and the
-    /// arguments it was given; a constructor taking nothing is the prolog
-    /// `0x0001` and a count of zero named arguments, and nothing else.
-    /// Writes `[ThreadStatic]` on a field, which is what makes the runtime
-    /// give each thread its own.
-    fn mark_thread_static(&mut self, field: Token) {
-        let constructor = self.references.member_ref(
-            &mut self.metadata,
-            "System.ThreadStaticAttribute",
-            ".ctor",
-            &method_signature(true, &SigType::Primitive(ElementType::Void), &[]),
-        );
-        // A `HasCustomAttribute` parent tagged 1 is a `Field`, and a
-        // `CustomAttributeType` tagged 3 is a `MemberRef`.
-        self.metadata.add_custom_attribute(
-            ((field.0 & 0x00FF_FFFF) << 5) | 1,
-            ((constructor.0 & 0x00FF_FFFF) << 3) | 3,
-            &[0x01, 0x00, 0x00, 0x00],
-        );
     }
 
     /// `[DecimalConstant(scale, sign, hi, mid, lo)]` on a `const decimal`
@@ -14514,10 +14513,13 @@ enum AttributeTarget {
     Return,
     /// `class C<[A] T>`, on the parameter's `GenericParam` row.
     TypeParameter,
-    /// `[field: A] int P { get; set; }`: on the field an automatic property
-    /// keeps its value in — only what says `field:`, the rest being the
-    /// property's.
-    PropertyField,
+    /// `[field: A] int P { get; set; }`, `[field: A] event Action E;`: on
+    /// the field an automatic property or a field-like event keeps its value
+    /// in — only what says `field:`, the rest being the member's.
+    BackingField,
+    /// `[method: A] event Action E;`: on the accessors a field-like event
+    /// gets — only what says `method:`, the rest being the event's.
+    EventAccessor,
 }
 
 impl AttributeTarget {
@@ -14533,7 +14535,8 @@ impl AttributeTarget {
             Self::Assembly => "assembly",
             Self::Return => "return",
             Self::TypeParameter => "typevar",
-            Self::PropertyField => "field",
+            Self::BackingField => "field",
+            Self::EventAccessor => "method",
         }
     }
 }
@@ -14570,7 +14573,8 @@ fn attributes_for(node: &SyntaxNode, target: AttributeTarget) -> Vec<SyntaxNode>
                 target,
                 AttributeTarget::Assembly
                     | AttributeTarget::Return
-                    | AttributeTarget::PropertyField
+                    | AttributeTarget::BackingField
+                    | AttributeTarget::EventAccessor
             ),
             Some(word) => word == target.word(),
         };

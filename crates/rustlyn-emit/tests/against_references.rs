@@ -33087,3 +33087,53 @@ static class P
          1 typed 2 0 both\n",
     );
 }
+
+/// `[field: ...]` on a field-like event goes on its field and `[method: ...]` on
+/// both its accessors. The output is `csc`'s.
+#[test]
+fn attributes_of_a_field_like_event_go_where_they_say() {
+    check(
+        "EventFieldAttributes",
+        r#"
+using System;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+[AttributeUsage(AttributeTargets.All)]
+class Tag : Attribute { public Tag(string text) { Text = text; } public string Text { get; } }
+class P
+{
+    [field: NonSerialized] public int Automatic { get; set; }
+    [field: NonSerialized, Tag("field")] [Tag("event")] [method: Tag("accessor")] public event Action E, F;
+    [field: ThreadStatic] static event Action Threads;
+    [field: ThreadStatic] static int Count { get; set; }
+    [Tag("custom")] event Action Written { [Tag("add")] add { } remove { } }
+    static string Tags(MemberInfo member) => string.Join(",", member.GetCustomAttributes<Tag>().Select(tag => tag.Text));
+    static void Main()
+    {
+        const BindingFlags all = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly;
+        foreach (var field in typeof(P).GetFields(all)) Console.WriteLine($"{field.Name} {field.IsNotSerialized} {Tags(field)}");
+        foreach (var found in typeof(P).GetEvents(all))
+            Console.WriteLine($"{found.Name} {Tags(found)} {Tags(found.GetAddMethod(true))} {Tags(found.GetRemoveMethod(true))}");
+        Threads += () => { };
+        Count = 5;
+        var thread = new Thread(() => Console.WriteLine((Threads == null) + " " + Count));
+        thread.Start();
+        thread.Join();
+        var p = new P();
+        p.E += () => Console.WriteLine("raised");
+        p.F += p.E;
+        p.F();
+    }
+}
+"#,
+        "<Automatic>k__BackingField True \n\
+         E True field\n\
+         F True field\n\
+         E event accessor accessor\n\
+         F event accessor accessor\n\
+         Written custom add \n\
+         True 0\n\
+         raised\n",
+    );
+}
