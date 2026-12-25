@@ -73,7 +73,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: STmihan/csharp-compiler-corpus
-          ref: 3fa1247d5acec087c300269e516aeb3547e774d0
+          ref: 0b5fdaa2dd40fc72cd9f2047376709991dbed53e
           path: corpus
 
       - uses: actions/download-artifact@v4
