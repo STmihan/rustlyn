@@ -169,13 +169,14 @@ impl Binder<'_> {
         // value like any other and no `long` at all.
         let unsigned_wide = self.special_of(&underlying) == Some(SpecialType::UInt64);
         let mut start = index;
-        let mut previous: i64 = -1;
+        // Nothing before the first member, which is zero.
+        let mut previous: Option<i64> = None;
         loop {
             let candidate = fields[start];
             if candidate != member
                 && let Some(cached) = self.compilation().cached_constant(candidate)
             {
-                previous = as_bits(&cached?)?;
+                previous = Some(as_bits(&cached?)?);
                 start += 1;
                 break;
             }
@@ -185,10 +186,11 @@ impl Binder<'_> {
                 } else {
                     self.constant_value_with(candidate, visiting)?
                 };
-                previous = as_bits(&value)?;
+                let bits = as_bits(&value)?;
                 if candidate == member {
-                    return Some(integer_like(&underlying, previous, self));
+                    return Some(integer_like(&underlying, bits, self));
                 }
+                previous = Some(bits);
                 start += 1;
                 break;
             }
@@ -198,12 +200,13 @@ impl Binder<'_> {
             start -= 1;
         }
         for &candidate in &fields[start..=index] {
-            previous = if unsigned_wide {
-                (previous as u64).checked_add(1)? as i64
-            } else {
-                previous.checked_add(1)?
+            let bits = match previous {
+                None => 0,
+                Some(bits) if unsigned_wide => (bits as u64).checked_add(1)? as i64,
+                Some(bits) => bits.checked_add(1)?,
             };
-            let constant = integer_like(&underlying, previous, self);
+            previous = Some(bits);
+            let constant = integer_like(&underlying, bits, self);
             if candidate == member {
                 return Some(constant);
             }

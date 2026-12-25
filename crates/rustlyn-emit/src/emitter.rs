@@ -3503,8 +3503,9 @@ impl Emitter<'_> {
             .add_custom_attribute(parent, ((constructor.0 & 0x00FF_FFFF) << 3) | 3, &blob);
     }
 
-    /// `params` on a lambda's parameter, which has no symbol to say so: the
-    /// same attribute a method's gets, read off the syntax.
+    /// `params`, `out`, `in` and `ref readonly` on a lambda's parameter, which
+    /// has no symbol to say so: the same flags and attributes a method's
+    /// gets, read off the syntax.
     fn mark_lambda_params(&mut self, method: Token, owner: SymbolId, index: usize) {
         let Some(body) = self.body_of(owner) else {
             return;
@@ -3520,23 +3521,36 @@ impl Emitter<'_> {
         };
         for (position, local) in lambda.parameters.iter().enumerate() {
             let local = &body.locals[local.0 as usize];
-            let is_params = root
-                .find_node(local.span)
-                .and_then(|node| {
-                    std::iter::once(node.clone())
-                        .chain(node.ancestors())
-                        .find(|it| it.kind() == SyntaxKind::Parameter)
-                })
-                .is_some_and(|parameter| {
-                    parameter
-                        .child_tokens()
-                        .any(|token| token.kind() == SyntaxKind::ParamsKeyword)
-                });
-            if is_params {
-                let param = self.metadata.param_token(method, position);
+            let Some(parameter) = root.find_node(local.span).and_then(|node| {
+                std::iter::once(node.clone())
+                    .chain(node.ancestors())
+                    .find(|it| it.kind() == SyntaxKind::Parameter)
+            }) else {
+                continue;
+            };
+            let says = |keyword: SyntaxKind| {
+                parameter
+                    .child_tokens()
+                    .any(|token| token.kind() == keyword)
+            };
+            let param = self.metadata.param_token(method, position);
+            let parent = ((param.0 & 0x00FF_FFFF) << 5) | 4;
+            if says(SyntaxKind::ParamsKeyword) {
+                self.mark_with(parent, params_attribute(&local.ty));
+            }
+            if says(SyntaxKind::OutKeyword) {
+                self.metadata.set_param_flags(param, param_attributes::OUT);
+            } else if says(SyntaxKind::InKeyword) {
+                self.metadata.set_param_flags(param, param_attributes::IN);
                 self.mark_with(
-                    ((param.0 & 0x00FF_FFFF) << 5) | 4,
-                    params_attribute(&local.ty),
+                    parent,
+                    "System.Runtime.CompilerServices.IsReadOnlyAttribute",
+                );
+            } else if says(SyntaxKind::RefKeyword) && says(SyntaxKind::ReadOnlyKeyword) {
+                self.metadata.set_param_flags(param, param_attributes::IN);
+                self.mark_with(
+                    parent,
+                    "System.Runtime.CompilerServices.RequiresLocationAttribute",
                 );
             }
         }

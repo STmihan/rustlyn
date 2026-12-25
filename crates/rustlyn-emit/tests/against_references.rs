@@ -32570,3 +32570,68 @@ class P { static void Main() { S s = default; long? x = s; double? y = s; int? z
          byte 1\n",
     );
 }
+
+/// The first member of an enum over `ulong` with no value of its own is
+/// zero like any other's. The output is `csc`'s.
+#[test]
+fn the_first_member_of_an_enum_of_ulong_is_zero() {
+    check(
+        "EnumFirstUnsigned",
+        r#"
+using System;
+enum U64 : ulong { None, A, Top = 18446744073709551615 }
+enum Half : ulong { Top = 9223372036854775808, Next }
+enum Alone : ulong { Only }
+class P { static void Main() { Console.WriteLine((ulong)U64.None + " " + U64.A + " " + (ulong)U64.Top + " " + (ulong)Half.Next + " " + Alone.Only + (ulong)Alone.Only); } }
+"#,
+        "0 A 18446744073709551615 9223372036854775809 Only0\n",
+    );
+}
+
+/// A lambda's `out`, `in` and `ref readonly` parameters are marked in
+/// metadata as a method's are, a local function's too. The output is
+/// `csc`'s.
+#[test]
+fn a_lambdas_parameters_say_how_they_are_passed() {
+    check(
+        "LambdaParameterRows",
+        r#"
+using System; using System.Linq; using System.Reflection;
+delegate bool TryP(string s, out int v); delegate int InP(in int v, ref int r); delegate int RoP(ref readonly int v);
+class P {
+  static void Show(string name, MethodInfo m) { foreach (var q in m.GetParameters()) Console.WriteLine(name + " " + q.Name + " " + q.Attributes + " [" + string.Join(",", q.GetCustomAttributesData().Select(a => a.AttributeType.Name)) + "] " + string.Join(",", q.GetRequiredCustomModifiers().Select(t => t.Name)) + " " + q.HasDefaultValue); }
+  static void Main() {
+    TryP p = (s, out v) => int.TryParse(s, out v); Show("implicit", p.Method);
+    TryP p2 = (string s, out int v) => int.TryParse(s, out v); Show("typed", p2.Method);
+    InP p3 = (in int a, ref int b) => a + b; Show("in", p3.Method);
+    InP p4 = (in a, ref b) => a + b; Show("in implicit", p4.Method);
+    RoP p5 = (ref readonly int a) => a; Show("ref readonly", p5.Method);
+    var p7 = (out int x) => { x = 1; }; Show("natural", p7.Method);
+    TryP p8 = delegate (string s, out int v) { v = 1; return true; }; Show("anonymous", p8.Method);
+    int n = 3; TryP p9 = (string s, out int v) => { v = n; return true; }; Show("captures", p9.Method);
+    static int L(in int a, out int b, ref readonly int c, int d = 4) { b = 1; return a; }
+    TryQ q = L; Show("local", q.Method);
+  }
+  delegate int TryQ(in int a, out int b, ref readonly int c, int d);
+}
+"#,
+        "implicit s None []  False\n\
+         implicit v Out [OutAttribute]  False\n\
+         typed s None []  False\n\
+         typed v Out [OutAttribute]  False\n\
+         in a In [InAttribute,IsReadOnlyAttribute]  False\n\
+         in b None []  False\n\
+         in implicit a In [InAttribute,IsReadOnlyAttribute]  False\n\
+         in implicit b None []  False\n\
+         ref readonly a In [InAttribute,RequiresLocationAttribute]  False\n\
+         natural x Out [OutAttribute]  False\n\
+         anonymous s None []  False\n\
+         anonymous v Out [OutAttribute]  False\n\
+         captures s None []  False\n\
+         captures v Out [OutAttribute]  False\n\
+         local a In [InAttribute,IsReadOnlyAttribute]  False\n\
+         local b Out [OutAttribute]  False\n\
+         local c In [InAttribute,RequiresLocationAttribute]  False\n\
+         local d Optional, HasDefault [OptionalAttribute]  True\n",
+    );
+}
