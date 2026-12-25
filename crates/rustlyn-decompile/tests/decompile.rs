@@ -5,7 +5,7 @@
 //! expect, rather than the IL they became. A Roslyn-compiled fixture checks
 //! the same against the other compiler's idioms.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use rustlyn_decompile::{Options, decompile, decompile_declared, decompile_with_references};
 use rustlyn_semantics::Compilation;
@@ -31,6 +31,11 @@ fn find_host() -> Option<PathBuf> {
         let path = PathBuf::from(path);
         return path.exists().then_some(path);
     }
+    let exe = if cfg!(windows) {
+        "dotnet.exe"
+    } else {
+        "dotnet"
+    };
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(root) = std::env::var("DOTNET_ROOT") {
         roots.push(PathBuf::from(root));
@@ -45,57 +50,67 @@ fn find_host() -> Option<PathBuf> {
     // `/opt/homebrew/bin/dotnet`), and the framework is beside the install.
     roots
         .into_iter()
-        .map(|directory| directory.join("dotnet"))
+        .map(|directory| directory.join(exe))
         .find(|candidate| candidate.is_file())
         .map(|candidate| std::fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 /// The newest shared framework next to the host.
-fn framework() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("RUSTLYN_FRAMEWORK") {
-        let path = PathBuf::from(path);
-        return path.is_dir().then_some(path);
-    }
-    // `dotnet` on the path is often a link (Homebrew's is); the framework
-    // is next to what it points at.
-    let host = host()?;
-    let root = std::fs::canonicalize(&host)
-        .unwrap_or(host)
-        .parent()?
-        .to_path_buf();
-    let mut versions: Vec<_> = std::fs::read_dir(root.join("shared/Microsoft.NETCore.App"))
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_dir())
-        .collect();
-    // By version, not by text: `10.0.12` is newer than `8.0.31`.
-    versions.sort_by_key(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| {
-                name.split(['.', '-'])
-                    .map(|part| part.parse::<u32>().unwrap_or(0))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    });
-    versions.pop()
+fn framework() -> Option<&'static Path> {
+    static FRAMEWORK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FRAMEWORK
+        .get_or_init(|| {
+            if let Ok(path) = std::env::var("RUSTLYN_FRAMEWORK") {
+                let path = PathBuf::from(path);
+                return path.is_dir().then_some(path);
+            }
+            // `dotnet` on the path is often a link (Homebrew's is); the framework
+            // is next to what it points at.
+            let host = host()?;
+            let root = std::fs::canonicalize(&host)
+                .unwrap_or(host)
+                .parent()?
+                .to_path_buf();
+            let mut versions: Vec<_> = std::fs::read_dir(root.join("shared/Microsoft.NETCore.App"))
+                .ok()?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.is_dir())
+                .collect();
+            // By version, not by text: `10.0.12` is newer than `8.0.31`.
+            versions.sort_by_key(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| {
+                        name.split(['.', '-'])
+                            .map(|part| part.parse::<u32>().unwrap_or(0))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            });
+            versions.pop()
+        })
+        .as_deref()
 }
 
 /// Every assembly of the framework, as `-r` would have named them.
-fn references() -> Option<Vec<Vec<u8>>> {
-    let mut paths: Vec<_> = std::fs::read_dir(framework()?)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "dll"))
-        .collect();
-    paths.sort();
-    Some(
-        paths
-            .iter()
-            .filter_map(|path| std::fs::read(path).ok())
-            .collect(),
-    )
+/// Read once per test binary instead of re-reading every framework DLL on every test.
+fn references() -> Option<&'static [Vec<u8>]> {
+    static REFS: std::sync::OnceLock<Option<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    REFS.get_or_init(|| {
+        let mut paths: Vec<_> = std::fs::read_dir(framework()?)
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "dll"))
+            .collect();
+        paths.sort();
+        Some(
+            paths
+                .iter()
+                .filter_map(|path| std::fs::read(path).ok())
+                .collect(),
+        )
+    })
+    .as_deref()
 }
 
 /// Compiles a program against the framework and decompiles the result, or
@@ -917,3 +932,4 @@ fn modern_csharp_from_roslyn_optimized_or_not() {
         assert!(errors.is_empty(), "{fixture}: {errors:#?}\n{text}");
     }
 }
+
