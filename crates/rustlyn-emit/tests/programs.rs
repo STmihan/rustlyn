@@ -6795,6 +6795,59 @@ fn twelve_thousand_link_chains_compile_in_linear_time() {
     }
 }
 
+/// Every way of asking for an assembly walks the bodies as deep as they
+/// nest, and whoever asks may be on a main thread's one megabyte, as on
+/// Windows: the walk has to be on a stack of the compiler's own whichever
+/// is asked, and so has what frees them after. Were it not, this would not
+/// fail but take the process down.
+#[test]
+fn a_deep_body_is_emitted_from_a_thread_with_a_small_stack() {
+    const CALLERS_STACK: usize = 1 << 20;
+    const TERMS: usize = 12_000;
+    let source = flat_program(
+        &format!("static int Sum(int x) => x{};", " + x".repeat(TERMS)),
+        "Console.WriteLine(Sum(1));",
+    );
+    let compilation = Compilation::create(vec![parse(SourceText::new("Program.cs", source))]);
+    let sum = compilation
+        .all_types()
+        .filter(|ty| ty.name == "P")
+        .flat_map(|ty| ty.members.iter().copied())
+        .find(|&member| compilation.symbols().get(member).name == "Sum")
+        .expect("the method that nests");
+
+    // One at a time, so that the one that overflows is the last one named.
+    let on_a_small_stack = |what: &str, ask: &(dyn Fn() + Sync)| {
+        println!("{what}");
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(CALLERS_STACK)
+                .spawn_scoped(scope, ask)
+                .expect("a thread")
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        });
+    };
+    on_a_small_stack("emit", &|| {
+        rustlyn_emit::emit(&compilation, "Deep").expect("the program");
+    });
+    on_a_small_stack("survey", &|| {
+        let (_, skipped) = rustlyn_emit::survey(&compilation, "Deep").expect("the program");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    });
+    on_a_small_stack("coverage", &|| {
+        let coverage = rustlyn_emit::coverage(&compilation, "Deep").expect("the plan");
+        assert_eq!(coverage.emitted(), coverage.bodies.len());
+    });
+    on_a_small_stack("incremental", &|| {
+        let (mut kept, _, skipped) =
+            rustlyn_emit::incremental(&compilation, "Deep").expect("the program");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let rebuilt = kept.rebuild(&compilation, &[sum]).expect("the method");
+        assert_eq!(rebuilt.bodies, 1);
+    });
+}
+
 /// `x op= y` stores `(T)(x op y)` where the language allows the cast to be
 /// left out: a `byte` wraps, a `checked` one throws, an enum is computed in
 /// its underlying type, and a nullable stays null. The output is Roslyn's.

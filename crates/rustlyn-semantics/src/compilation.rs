@@ -55,6 +55,8 @@ pub struct CompilationOptions {
     /// static method of another assembly. The runtime does not hold a
     /// store to an `initonly` field against it; only C# does.
     pub writes_readonly_fields: bool,
+    /// The warnings turned off everywhere (`/nowarn:`).
+    pub suppressed_warnings: crate::WarningCodes,
 }
 
 /// Everything being compiled together.
@@ -147,7 +149,7 @@ pub struct Compilation {
     pub(crate) extension_members: HashMap<String, Vec<SymbolId>>,
     /// Every declaration of the source marked `[Obsolete]`, found once
     /// when a body first asks.
-    pub(crate) obsolete: std::sync::OnceLock<HashMap<SymbolId, crate::obsolete::Obsolete>>,
+    pub(crate) obsolete: std::sync::OnceLock<crate::obsolete::Notices>,
     /// What each metadata name asked about so far names.
     ///
     /// `System.Object` is asked for at every step of every inheritance walk;
@@ -156,6 +158,14 @@ pub struct Compilation {
     pub(crate) metadata_names: RwLock<HashMap<String, Option<SymbolId>>>,
     /// Whether one type derives from or implements another, once walked.
     pub(crate) inheritance: RwLock<HashMap<(Type, Type), bool>>,
+    /// Every type a declaration derives from or implements, however far up,
+    /// in terms of its own type parameters; see
+    /// [`Binder::all_bases_of`](crate::Binder::all_bases_of).
+    pub(crate) all_bases: RwLock<HashMap<SymbolId, std::sync::Arc<[Type]>>>,
+    /// The type each extension block (C# 14) extends, by where it is
+    /// written: a lookup asks it of every block in scope that declares a
+    /// member of the name.
+    pub(crate) extended_types: RwLock<HashMap<crate::symbol::Location, Type>>,
     /// Whether one type converts implicitly to another, once classified.
     /// Overload resolution asks the same pairs over and over: every
     /// argument against every parameter of every candidate.
@@ -173,7 +183,7 @@ pub struct Compilation {
     pub(crate) options: CompilationOptions,
     /// The `[OverloadResolutionPriority]` of every member of the source that
     /// has one, found when overload resolution first asks.
-    pub(crate) priorities: std::sync::OnceLock<HashMap<SymbolId, i32>>,
+    pub(crate) priorities: std::sync::OnceLock<crate::source_table::SourceTable<i32>>,
     /// Direct source derivation edges: each base type mapped to the source
     /// types that directly extend or implement it. Persisted in snapshots and
     /// maintained incrementally so hierarchy and reference-cascade queries do
@@ -530,6 +540,8 @@ impl Compilation {
             obsolete: std::sync::OnceLock::new(),
             metadata_names: RwLock::new(HashMap::new()),
             inheritance: RwLock::new(HashMap::new()),
+            all_bases: RwLock::new(HashMap::new()),
+            extended_types: RwLock::new(HashMap::new()),
             implicit_conversions: RwLock::new(HashMap::new()),
             symbol_types: SymbolCache::new(metadata_floor),
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
@@ -1061,6 +1073,39 @@ impl Compilation {
 
     pub(crate) fn cache_inheritance(&self, key: (Type, Type), inherits: bool) {
         write(&self.inheritance).insert(key, inherits);
+    }
+
+    pub(crate) fn cached_all_bases(&self, ty: SymbolId) -> Option<std::sync::Arc<[Type]>> {
+        read(&self.all_bases).get(&ty).cloned()
+    }
+
+    /// Keeps every base of `ty`, unless this thread is in the middle of
+    /// working out some type's bases: that type answers with none until it is
+    /// done, and what was collected through it is short of them.
+    pub(crate) fn cache_all_bases(&self, ty: SymbolId, bases: std::sync::Arc<[Type]>) {
+        if !self.resolving_here() {
+            write(&self.all_bases).insert(ty, bases);
+        }
+    }
+
+    pub(crate) fn cached_extended_type(&self, at: crate::symbol::Location) -> Option<Type> {
+        read(&self.extended_types).get(&at).cloned()
+    }
+
+    /// Keeps the type a block extends, unless some type's bases are not
+    /// known yet: a name nested in one of them would not be found.
+    pub(crate) fn cache_extended_type(&self, at: crate::symbol::Location, ty: Type) {
+        if !self.resolving_here() {
+            write(&self.extended_types).insert(at, ty);
+        }
+    }
+
+    /// Whether this thread is in the middle of working out a type's bases.
+    fn resolving_here(&self) -> bool {
+        let here = std::thread::current().id();
+        lock(&self.resolving)
+            .iter()
+            .any(|(thread, _)| *thread == here)
     }
 
     pub(crate) fn cached_implicit(&self, key: &(Type, Type)) -> Option<bool> {
@@ -1711,6 +1756,7 @@ impl Compilation {
     }
 
     fn semantic_diagnostics_here(&self) -> Vec<CompilationDiagnostic> {
+        let _whole = self.trees.keep_all();
         let mut sink = self.check_declarations(None);
 
         // Then the bodies, where names and expressions are bound.
@@ -1738,16 +1784,17 @@ impl Compilation {
         sink.into_iter()
             .filter(|(tree, _)| *tree >= self.corlib_trees)
             .filter(|(tree, diagnostic)| {
-                diagnostic.is_error()
-                    || !pragmas
-                        .entry(*tree)
-                        .or_insert_with(|| {
-                            self.trees
-                                .get(*tree)
-                                .map(|syntax| crate::pragma::WarningState::of(&syntax.root()))
-                                .unwrap_or_default()
-                        })
-                        .is_suppressed(diagnostic)
+                !diagnostic.can_be_suppressed()
+                    || !self.options.suppressed_warnings.names(diagnostic)
+                        && !pragmas
+                            .entry(*tree)
+                            .or_insert_with(|| {
+                                self.trees
+                                    .get(*tree)
+                                    .map(|syntax| crate::pragma::WarningState::of(&syntax.root()))
+                                    .unwrap_or_default()
+                            })
+                            .is_suppressed(diagnostic)
             })
             .map(|(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic })
             .collect()

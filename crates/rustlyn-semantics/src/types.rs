@@ -224,6 +224,44 @@ impl Type {
         self.display_by(symbols, &|_, _| None)
     }
 
+    /// [`Type::display`], with each named type's namespace before it.
+    #[must_use]
+    pub fn display_qualified(&self, symbols: &Symbols) -> String {
+        self.display_by(symbols, &|symbol, type_arguments| {
+            if let [underlying] = type_arguments
+                && symbols.qualified_name(symbol) == "System.Nullable`1"
+            {
+                return Some(format!("{}?", underlying.display_qualified(symbols)));
+            }
+            let name = display_name(symbols, symbol);
+            // A keyword has no namespace.
+            if SpecialType::ALL
+                .iter()
+                .any(|special| special.keyword() == name)
+            {
+                return None;
+            }
+            let mut namespace = symbols.get(symbol).container;
+            while let Some(container) = namespace
+                && symbols.get(container).kind == SymbolKind::NamedType
+            {
+                namespace = symbols.get(container).container;
+            }
+            let namespace =
+                namespace.map_or_else(String::new, |container| symbols.qualified_name(container));
+            let dot = if namespace.is_empty() { "" } else { "." };
+            let arguments: Vec<_> = type_arguments
+                .iter()
+                .map(|argument| argument.display_qualified(symbols))
+                .collect();
+            Some(if arguments.is_empty() {
+                format!("{namespace}{dot}{name}")
+            } else {
+                format!("{namespace}{dot}{name}<{}>", arguments.join(", "))
+            })
+        })
+    }
+
     /// [`Type::display`], with `named` asked first how a named type with
     /// these type arguments reads, at every depth; `None` is the usual way.
     #[must_use]

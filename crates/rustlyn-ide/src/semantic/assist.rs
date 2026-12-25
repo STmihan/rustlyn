@@ -102,13 +102,18 @@ impl Semantic {
         // or its project with `-nowarn:`, `<NoWarn>` or a warning level of 0.
         let pragmas = rustlyn_semantics::WarningState::of(&view.root);
         found.retain(|diagnostic| !pragmas.is_suppressed(diagnostic));
-        found.retain(|diagnostic| {
-            diagnostic.severity() != rustlyn_diagnostics::Severity::Warning
-                || self.reports_warning(tree, u32::from(diagnostic.code().number()))
-        });
+        let owner = usize::from(self.compilation.tree_assembly(tree));
+        if let Some(warnings) = self.project.assembly_warnings.get(owner) {
+            found.retain(|diagnostic| {
+                diagnostic.severity() < rustlyn_diagnostics::Severity::Warning
+                    || warnings.reports_diagnostic(diagnostic)
+            });
+        }
 
         found.sort_by_key(|diagnostic| (diagnostic.span().start(), diagnostic.span().end()));
-        found.dedup_by(|a, b| a.span() == b.span() && a.code() == b.code());
+        found.dedup_by(|a, b| {
+            a.span() == b.span() && a.code() == b.code() && a.own_id() == b.own_id()
+        });
         Some(found)
     }
 

@@ -122,6 +122,7 @@ error_codes! {
     ErrNoImplicitConv = 29, Error, "Cannot implicitly convert type '{0}' to '{1}'";
     ErrNoExplicitConv = 30, Error, "Cannot convert type '{0}' to '{1}'";
     ErrLocalDuplicate = 128, Error, "A local variable or function named '{0}' is already defined in this scope";
+    ErrAmbigMember = 229, Error, "Ambiguity between '{0}' and '{1}'";
     ErrAmbigCall = 121, Error, "The call is ambiguous between the following methods or properties: '{0}' and '{1}'";
     ErrBadArgCount = 1501, Error, "No overload for method '{0}' takes {1} arguments";
     ErrBadArgType = 1503, Error, "Argument {0}: cannot convert from '{1}' to '{2}'";
@@ -157,10 +158,27 @@ error_codes! {
     ErrCantInferMethTypeArgs = 411, Error, "The type arguments for method '{0}' cannot be inferred from the usage. Try specifying the type arguments explicitly.";
     ErrLocalIllegallyOverrides = 136, Error, "A local or parameter named '{0}' cannot be declared in this scope because that name is used in an enclosing local scope to define a local or parameter";
     ErrRetNoObjectRequired = 127, Error, "Since '{0}' returns void, a return keyword must not be followed by an object expression";
+    ErrTaskRetNoObjectRequired = 1997, Error, "Since '{0}' is an async method that returns '{1}', a return keyword must not be followed by an object expression";
     ErrRetObjectRequired = 126, Error, "An object of a type convertible to '{0}' is required";
     ErrConcreteMissingBody = 501, Error, "'{0}' must declare a body because it is not marked abstract, extern, or partial";
     ErrAbstractHasBody = 500, Error, "'{0}' cannot declare a body because it is marked abstract";
     ErrReturnExpected = 161, Error, "'{0}': not all code paths return a value";
+    ErrValueCantBeNull = 37, Error, "Cannot convert null to '{0}' because it is a non-nullable value type";
+    ErrInvalidQM = 173, Error, "Type of conditional expression cannot be determined because there is no implicit conversion between '{0}' and '{1}'";
+    ErrTypeVarCantBeNull = 403, Error, "Cannot convert null to type parameter '{0}' because it could be a non-nullable value type. Consider using 'default({0})' instead.";
+    ErrCantConvAnonMethReturns = 1662, Error, "Cannot convert {0} to intended delegate type because some of the return types in the block are not implicitly convertible to the delegate return type";
+    ErrRetNoObjectRequiredLambda = 8030, Error, "Anonymous function converted to a void returning delegate cannot return a value";
+    ErrTaskRetNoObjectRequiredLambda = 8031, Error, "Async lambda expression converted to a '{0}' returning delegate cannot return a value";
+    ErrDeconstructRequiresExpression = 8131, Error, "Deconstruct assignment requires an expression with a type on the right-hand-side.";
+    ErrSwitchExpressionNoBestType = 8506, Error, "No best type was found for the switch expression.";
+    ErrDuplicateAttribute = 579, Error, "Duplicate '{0}' attribute";
+    ErrInvalidExperimentalDiagID = 9211, Error, "The diagnosticId argument to the 'Experimental' attribute must be a valid identifier";
+    // Two warnings `csc` counts as errors unless told otherwise, reported
+    // under the id the attribute gives.
+    WrnExperimental = 9204, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.";
+    WrnExperimentalWithMessage = 9268, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates: '{1}'. Suppress this diagnostic to proceed.";
+    ErrBadRetType = 407, Error, "'{1} {0}' has the wrong return type";
+    ErrCantConvAsyncAnonFuncReturns = 4010, Error, "Cannot convert async {0} to delegate type '{1}'. An async {0} may return void, Task or Task<T>, none of which are convertible to '{1}'.";
     ErrAnonymousReturnExpected = 1643, Error, "Not all code paths return a value in lambda expression of type '{0}'";
     ErrBadParamRef = 1676, Error, "Parameter {0} must be declared with the '{1}' keyword";
     ErrBadParamExtraRef = 1677, Error, "Parameter {0} should not be declared with the '{1}' keyword";

@@ -142,30 +142,23 @@ fn nullable_annotations(setting: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WarningOptions {
     pub level: Option<u8>,
-    pub suppressed: Vec<u32>,
+    pub suppressed: rustlyn_semantics::WarningCodes,
 }
 
 impl WarningOptions {
     /// Whether warning `code` (`618` for CS0618) is reported.
     #[must_use]
     pub fn reports(&self, code: u32) -> bool {
-        self.level != Some(0) && !self.suppressed.contains(&code)
+        self.level != Some(0) && !self.suppressed.numbers.contains(&code)
     }
-}
 
-/// The codes of a `NoWarn` or `-nowarn:` list: `CS0618`, `0618` and `618`
-/// alike; anything else (`$(NoWarn)`, an analyzer's id) is skipped.
-fn warning_codes(list: &str) -> Vec<u32> {
-    list.split([';', ','])
-        .filter_map(|code| {
-            let code = code.trim();
-            let digits = code
-                .strip_prefix("CS")
-                .or_else(|| code.strip_prefix("cs"))
-                .unwrap_or(code);
-            digits.parse().ok()
-        })
-        .collect()
+    /// Whether a diagnostic is reported, by the id it has: a warning, or
+    /// the use of an experimental API, which is turned off as one is.
+    #[must_use]
+    pub fn reports_diagnostic(&self, diagnostic: &rustlyn_diagnostics::Diagnostic) -> bool {
+        !diagnostic.can_be_suppressed()
+            || self.level != Some(0) && !self.suppressed.names(diagnostic)
+    }
 }
 
 impl Project {
@@ -1171,7 +1164,9 @@ impl ProjectFile {
                     project
                         .warnings
                         .suppressed
-                        .extend(warning_codes(&element.text.unwrap_or_default()));
+                        .extend(rustlyn_semantics::WarningCodes::parse(
+                            &element.text.unwrap_or_default(),
+                        ));
                 }
                 "AssemblyName" => {
                     if let Some(name) = element.text.filter(|name| !name.contains("$(")) {
@@ -2761,7 +2756,9 @@ fn unity_build(unity: &Path) -> UnityBuild {
             {
                 warnings
                     .suppressed
-                    .extend(warning_codes(codes.trim().trim_matches('"')));
+                    .extend(rustlyn_semantics::WarningCodes::parse(
+                        codes.trim().trim_matches('"'),
+                    ));
             }
             if let Some(symbol) = line
                 .strip_prefix("-define:")
@@ -3754,7 +3751,7 @@ mod tests {
             warnings("Assembly-CSharp"),
             WarningOptions {
                 level: None,
-                suppressed: vec![169, 649, 618]
+                suppressed: rustlyn_semantics::WarningCodes::parse("169,649,618")
             }
         );
         assert!(warnings("Assembly-CSharp").reports(612));
@@ -3776,7 +3773,7 @@ mod tests {
             project.assembly_warnings,
             [WarningOptions {
                 level: Some(3),
-                suppressed: vec![618, 1591]
+                suppressed: rustlyn_semantics::WarningCodes::parse("618,1591")
             }]
         );
     }

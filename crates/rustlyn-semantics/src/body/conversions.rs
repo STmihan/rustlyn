@@ -1040,21 +1040,46 @@ impl BodyBinder<'_> {
         let (target_named, value_named) = (named(&target), named(&value.ty));
         // A type parameter's operator is its constraint's (C# 11): through
         // `IConv<T>`, the operator's `T` is the `T` at hand.
-        let constraint = |ty: &Type| match ty {
-            Type::TypeParameter(parameter) => self
-                .binder
-                .base_types_of(*parameter)
-                .iter()
-                .find(|base| container.is_some() && base.symbol() == container)
-                .cloned(),
+        // Of several, it is the one whose operator takes the value and gives
+        // the target.
+        let constraint = |ty: &Type| match (ty, container) {
+            (Type::TypeParameter(parameter), Some(container)) => {
+                let constructions = self.binder.constructions_of(ty, container);
+                let taken = symbols
+                    .get(operator)
+                    .as_method()
+                    .and_then(|detail| detail.parameters.first().copied());
+                constructions
+                    .iter()
+                    .find(|through| {
+                        self.member_type(operator, through) == target
+                            && taken
+                                .is_some_and(|taken| self.member_type(taken, through) == value.ty)
+                    })
+                    .or(constructions.first())
+                    .cloned()
+                    .map(|through| (*parameter, through))
+            }
             _ => None,
         };
+        let mut constrained = None;
         let through = if container.is_some() && container == target_named.symbol() {
             target_named
         } else if container.is_some() && container == value_named.symbol() {
             value_named
-        } else if let Some(constraint) = constraint(&value.ty).or_else(|| constraint(&target)) {
-            constraint
+        } else if let Some(inside) = [&target, &value.ty].into_iter().find_map(|ty| {
+            // `R<T>? r = list` through `R<T>.op_Implicit(List<T>)`, and an
+            // operator that takes the `R<T>?` itself.
+            self.binder
+                .nullable_underlying(ty)
+                .filter(|inside| container.is_some() && container == inside.symbol())
+        }) {
+            inside
+        } else if let Some((parameter, through)) =
+            constraint(&value.ty).or_else(|| constraint(&target))
+        {
+            constrained = Some(parameter);
+            through
         } else if let Some(base) =
             container.and_then(|container| self.binder.constructed_from(&value_named, container))
         {
@@ -1124,7 +1149,7 @@ impl BodyBinder<'_> {
             .filter(|_| through != Type::Void && through.symbol().is_some())
             .map(|container| {
                 Box::new(BoundExpression::new(
-                    BoundExpressionKind::TypeExpression(container),
+                    BoundExpressionKind::TypeExpression(constrained.unwrap_or(container)),
                     through.clone(),
                     span,
                 ))
@@ -1535,12 +1560,14 @@ impl BodyBinder<'_> {
                         body.binder.type_of(parameter, &mut sink) == value.ty
                     })
             };
-            // Among operators taking exactly what is cast, the one giving
-            // exactly the target is: `(long)c` reaches `explicit operator
-            // long(C)` over `implicit operator int(C)` and a widening.
+            // Of two that take exactly what is cast, the one found for a cast
+            // is the more specific by what it gives — `(double)x` reaches
+            // `explicit operator long(X)` over `implicit operator int(X)` —
+            // unless the other gives the target itself.
             let gives_exactly = |body: &Self, operator: SymbolId| {
-                let mut sink = Diagnostics::new();
-                body.binder.type_of(operator, &mut sink) == *ty
+                [ty, &value.ty]
+                    .into_iter()
+                    .any(|through| body.member_type(operator, through) == *ty)
             };
             let implicit_user = self.binder.implicit_operator(&value.ty, ty);
             // A union conversion gives way to an operator the cast names
@@ -1548,12 +1575,13 @@ impl BodyBinder<'_> {
             if !self.binder.converts_implicitly(&value.ty, ty)
                 || (implicit_user.is_none()
                     && !self.binder.converts_implicitly_but_by_union(&value.ty, ty))
-                || (implicit_user.is_some_and(|implicit| !exact(self, implicit))
-                    && exact(self, operator))
                 || (implicit_user.is_some_and(|implicit| {
-                    exact(self, implicit) && !gives_exactly(self, implicit)
-                }) && exact(self, operator)
-                    && gives_exactly(self, operator))
+                    !exact(self, implicit)
+                        // `(object)text` is what it is, for all that `string`
+                        // has an operator giving something that is an `object`.
+                        || !gives_exactly(self, implicit)
+                            && self.user_defined_conversion(&value.ty, ty).is_some()
+                }) && exact(self, operator))
             {
                 return self.operator_call(operator, value, ty.clone());
             }
@@ -2211,8 +2239,19 @@ impl BodyBinder<'_> {
                 this.operator_call(operator, inner, result.clone())
             });
         }
+        let checked = self.in_checked_context(self.cast_span.unwrap_or(value.span));
+        // An explicit one giving the `T?` itself goes first in a cast too.
+        if explicit
+            && wanted != *target
+            && let Some(operator) = self.binder.explicit_operator_in(&source, target, checked)
+            && self.member_type(operator, &source) == *target
+        {
+            let result = target.clone();
+            return self.lift_conversion(value, &result, |this, inner| {
+                this.operator_call(operator, inner, result.clone())
+            });
+        }
         let operator = if explicit {
-            let checked = self.in_checked_context(self.cast_span.unwrap_or(value.span));
             self.binder
                 .explicit_operator_in(&source, &wanted, checked)
                 .or_else(|| self.binder.implicit_operator(&source, &wanted))

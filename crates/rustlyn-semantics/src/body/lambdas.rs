@@ -10,8 +10,10 @@ use rustlyn_text::TextSpan;
 use super::Evidence;
 use super::inference::LambdaAnswer;
 use super::natural::invoke_parameters_ref_kinds;
+use super::overloads::mentions_any;
 use super::{
-    BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, ThroughLambdas, arity_fits, generality,
+    BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, Seen, ThroughLambdas, arity_fits,
+    generality,
 };
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -23,6 +25,7 @@ use crate::types::Type;
 
 /// What an editor's binding guesses a lambda of a call that resolved to
 /// nothing takes and returns (see `guess_lambda_parameters`).
+#[derive(Clone)]
 pub(super) struct LambdaGuess {
     /// Its parameter types, an error for each nothing said.
     parameters: Vec<Type>,
@@ -92,8 +95,12 @@ impl BodyBinder<'_> {
         // `Program.M<int>` says what the method's type arguments are, and
         // only a method with that many is meant.
         let explicit = self.group_type_arguments(span);
-        let mut exact: Vec<(SymbolId, Vec<Type>)> = Vec::new();
-        let mut widened: Vec<(SymbolId, Vec<Type>, Vec<Type>)> = Vec::new();
+        let mut exact: Vec<(Seen, Vec<Type>)> = Vec::new();
+        let mut widened: Vec<(Seen, Vec<Type>, Vec<Type>)> = Vec::new();
+        // Those of them that give back what the delegate does: the others
+        // are candidates only where there is none (C# 7.3).
+        let wanted_return = self.member_type(invoke, target);
+        let mut suiting: Vec<Seen> = Vec::new();
         // A delegate that returns by reference takes a method returning a
         // reference to exactly its type, and nothing else (§10.8).
         let by_ref = |member: SymbolId| {
@@ -118,7 +125,9 @@ impl BodyBinder<'_> {
                 break;
             }
             from_extensions = pass == 1;
-            for candidate in candidates {
+            let on = receiver_type.as_ref().unwrap_or(&Type::Error);
+            for seen in self.seen_through(&candidates, on) {
+                let candidate = seen.0;
                 let Some(detail) = symbols.get(candidate).as_method() else {
                     continue;
                 };
@@ -159,6 +168,7 @@ impl BodyBinder<'_> {
                 // `HashSet<string>.Contains` takes a `string`, not the `T` it was
                 // declared with.
                 let through = match (&receiver_type, skip) {
+                    _ if let Some(through) = &seen.1 => through.clone(),
                     (Some(ty), 0) if !ty.is_error() => ty.clone(),
                     _ => symbols
                         .get(candidate)
@@ -235,6 +245,18 @@ impl BodyBinder<'_> {
                         .map(|parameter| parameter.substitute(&inferred))
                         .collect();
                 }
+                let gives = {
+                    let substitution: HashMap<SymbolId, Type> = own
+                        .iter()
+                        .copied()
+                        .zip(type_arguments.iter().cloned())
+                        .collect();
+                    self.member_type(candidate, &through)
+                        .substitute(&substitution)
+                };
+                if self.returned_as(&gives, &wanted_return) {
+                    suiting.push(seen.clone());
+                }
                 // `F<(int, dynamic)>` is an `Action<(int X, object Y)>`: the
                 // names and the `dynamic` are the compiler's, not the type's.
                 if declared == wanted
@@ -242,7 +264,7 @@ impl BodyBinder<'_> {
                         self.binder.identity_converts(declared, expected)
                     })
                 {
-                    exact.push((candidate, type_arguments));
+                    exact.push((seen, type_arguments));
                     continue;
                 }
                 // §10.8: the method may take more than the delegate hands it —
@@ -256,20 +278,29 @@ impl BodyBinder<'_> {
                         && self.binder.converts_implicitly(expected, declared))
                         || declared == expected
                 }) {
-                    widened.push((candidate, type_arguments, declared));
+                    widened.push((seen, type_arguments, declared));
                 }
             }
+        }
+        if exact
+            .iter()
+            .map(|(seen, _)| seen)
+            .chain(widened.iter().map(|(seen, _, _)| seen))
+            .any(|seen| suiting.contains(seen))
+        {
+            exact.retain(|(seen, _)| suiting.contains(seen));
+            widened.retain(|(seen, _, _)| suiting.contains(seen));
         }
         // `[OverloadResolutionPriority]` puts out the lower ones of what the
         // delegate's parameters reach, the exact and the widened alike.
         let reached: Vec<SymbolId> = exact
             .iter()
-            .map(|(method, _)| *method)
-            .chain(widened.iter().map(|(method, _, _)| *method))
+            .map(|((method, _), _)| *method)
+            .chain(widened.iter().map(|((method, _), _, _)| *method))
             .collect();
         let reached = self.highest_priority(&reached);
-        exact.retain(|(method, _)| reached.contains(method));
-        widened.retain(|(method, _, _)| reached.contains(method));
+        exact.retain(|((method, _), _)| reached.contains(method));
+        widened.retain(|((method, _), _, _)| reached.contains(method));
         // Of several that take more than the delegate hands them, the one
         // taking the least (§12.6.4.5): `M(Derived1)` over `M(Base)` for a
         // delegate handing over a `Derived2`.
@@ -287,7 +318,7 @@ impl BodyBinder<'_> {
                     best
                 }
             })
-            .map(|(method, type_arguments, _)| (method, type_arguments));
+            .map(|(seen, type_arguments, _)| (seen, type_arguments));
         // Of several that take exactly what the delegate hands them, a
         // derived type's own puts out what its bases declare — an override
         // counting as its base's — and one that is not generic comes first.
@@ -297,19 +328,34 @@ impl BodyBinder<'_> {
         }
         let kept = self
             .binder
-            .reduce_overloads(exact.iter().map(|(method, _)| *method).collect());
-        exact.retain(|(method, _)| kept.contains(method));
+            .reduce_overloads(exact.iter().map(|((method, _), _)| *method).collect());
+        exact.retain(|((method, _), _)| kept.contains(method));
         let exact = exact
             .iter()
-            .find(|(method, _)| {
+            .find(|((method, _), _)| {
                 symbols
                     .get(*method)
                     .as_method()
                     .is_some_and(|detail| detail.type_parameters.is_empty())
             })
-            .or(exact.first())
+            // Of generic ones, the one whose parameters say most.
+            .or_else(|| {
+                exact.iter().min_by_key(|((method, _), _)| {
+                    let Some(detail) = symbols.get(*method).as_method() else {
+                        return 0;
+                    };
+                    detail
+                        .parameters
+                        .iter()
+                        .map(|parameter| {
+                            let written = self.binder.type_of(*parameter, &mut Diagnostics::new());
+                            generality(&written, &detail.type_parameters, 0)
+                        })
+                        .sum::<usize>()
+                })
+            })
             .cloned();
-        let Some((method, type_arguments)) = exact.or(widened) else {
+        let Some(((method, through), type_arguments)) = exact.or(widened) else {
             if let Some((on, name)) = fallback {
                 let extensions: Vec<SymbolId> = self
                     .extensions_here(&name)
@@ -330,6 +376,44 @@ impl BodyBinder<'_> {
             }
             return BoundExpression::error(span);
         };
+        // What the method gives back has to be what the delegate does.
+        if !suiting.contains(&(method, through.clone())) {
+            let substitution: HashMap<SymbolId, Type> = symbols
+                .get(method)
+                .as_method()
+                .map(|detail| detail.type_parameters.clone())
+                .unwrap_or_default()
+                .into_iter()
+                .zip(type_arguments.iter().cloned())
+                .collect();
+            let seen_on = through
+                .clone()
+                .or_else(|| receiver_type.clone().filter(|ty| !ty.is_error()))
+                .unwrap_or(Type::Void);
+            let gives = self
+                .member_type(method, &seen_on)
+                .value()
+                .substitute(&substitution);
+            if !gives.is_error()
+                && !wanted_return.is_error()
+                && !self.mentions_foreign_type_parameter(&wanted_return)
+            {
+                let frame: HashMap<SymbolId, Type> = self
+                    .substitution_for(method, &seen_on)
+                    .into_iter()
+                    .chain(substitution)
+                    .collect();
+                let member =
+                    crate::checks::member_display(self.binder.compilation(), method, &frame, None);
+                let shown = self.display(&gives);
+                self.report(
+                    rustlyn_diagnostics::ErrorCode::ErrBadRetType,
+                    span,
+                    &[&member, &shown],
+                );
+                return BoundExpression::error(span);
+            }
+        }
         // A delegate closed over a value would close over a copy of it, and
         // an extension method on a value type gets none (CS1113): `x.Goo`
         // with `x` an `int` makes no delegate.
@@ -374,7 +458,7 @@ impl BodyBinder<'_> {
         // Twice;` inside an instance method names an instance method, and a
         // delegate to one may not be made over a null.
         let receiver = match receiver {
-            Some(receiver) => Some(receiver),
+            Some(receiver) => Some(Box::new(self.receiver_through(*receiver, through))),
             None => self.implicit_receiver(method, span),
         };
         // The overload the delegate chose is what the group's name means
@@ -650,6 +734,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type,
+            task_type: None,
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -814,8 +899,9 @@ impl BodyBinder<'_> {
         arguments: &mut [BoundExpression],
         receiver: &Type,
         explicit: &[Type],
+        extension: bool,
     ) -> Option<Resolved> {
-        self.settle_through_lambdas(candidates, arguments, receiver, explicit)
+        self.settle_through_lambdas(candidates, arguments, receiver, explicit, extension)
             .map(|(_, found)| self.commit_through_lambdas(found, arguments))
     }
 
@@ -829,6 +915,7 @@ impl BodyBinder<'_> {
         arguments: &[BoundExpression],
         receiver: &Type,
         explicit: &[Type],
+        extension: bool,
     ) -> Option<(Fit, ThroughLambdas)> {
         if !arguments
             .iter()
@@ -842,9 +929,11 @@ impl BodyBinder<'_> {
         // () => 1)` fits both `Run<T>(Func<T>)` and `Run<T>(Func<Task<T>>)`
         // exactly, and the second is the one that makes a `Task<int>`.
         let mut best: Option<(Fit, usize, ThroughLambdas)> = None;
-        for candidate in candidates {
+        for seen in self.seen_through(candidates, receiver) {
             let symbols = self.binder.compilation().symbols();
-            let substitution = self.substitution_for(*candidate, receiver);
+            let candidate = &seen.0;
+            let substitution =
+                self.substitution_for(*candidate, seen.1.as_ref().unwrap_or(receiver));
             let Some(detail) = symbols.get(*candidate).as_method() else {
                 continue;
             };
@@ -939,6 +1028,10 @@ impl BodyBinder<'_> {
                 // `Func<Task<TResult>>` that fixes `TResult` to the body's
                 // type, and against a `Func<TResult>` to the task itself.
                 let returns = self.task_as_declared(returns, &declared_return);
+                // Nothing, and a `null`, are no type to infer.
+                if matches!(returns, Type::Void | Type::Null) {
+                    continue;
+                }
                 self.infer_into(&declared_return, &returns, &type_parameters, &mut inferred);
             }
             self.unwind_speculation(floor);
@@ -946,6 +1039,13 @@ impl BodyBinder<'_> {
             if type_parameters
                 .iter()
                 .any(|parameter| inferred.get(parameter).is_none_or(Type::is_error))
+            {
+                continue;
+            }
+            // As in `resolve_call_without`: one method that is all there is
+            // to call is called, and its constraints reported on.
+            if (extension || candidates.len() > 1)
+                && !self.satisfies_constraints(&type_parameters, &inferred)
             {
                 continue;
             }
@@ -1001,7 +1101,7 @@ impl BodyBinder<'_> {
                 .map(|ty| generality(ty, &type_parameters, 0))
                 .sum();
             let found = ThroughLambdas {
-                candidate: *candidate,
+                candidate: seen,
                 type_parameters,
                 parameters,
                 inferred,
@@ -1025,7 +1125,7 @@ impl BodyBinder<'_> {
         arguments: &mut [BoundExpression],
     ) -> Resolved {
         let ThroughLambdas {
-            candidate,
+            candidate: (method, through),
             type_parameters,
             parameters,
             inferred,
@@ -1044,9 +1144,10 @@ impl BodyBinder<'_> {
             .map(|parameter| inferred.get(parameter).cloned().unwrap_or(Type::Error))
             .collect();
         Resolved {
-            method: candidate,
+            method,
             type_arguments,
             substitution: inferred,
+            through,
         }
     }
 
@@ -1342,6 +1443,19 @@ impl BodyBinder<'_> {
         Some((taken, self.member_type(invoke, target)))
     }
 
+    /// What the receiver a group was named on says the type parameters of
+    /// the type declaring `method` are: `N.Add` on an `N : INum<A>` is
+    /// `INum<A>`'s, which the constraint names and `N` does not.
+    fn group_substitution(
+        &self,
+        method: SymbolId,
+        receiver: Option<&Type>,
+    ) -> HashMap<SymbolId, Type> {
+        receiver.map_or_else(HashMap::new, |receiver| {
+            self.substitution_for(method, receiver)
+        })
+    }
+
     /// The method of a group that a delegate taking `taken` would call: the
     /// one whose parameters those are, or — while what it takes is not known
     /// yet — the one with as many. A group none of whose methods takes what
@@ -1351,7 +1465,7 @@ impl BodyBinder<'_> {
     fn group_member_shaped(
         &self,
         group: &[SymbolId],
-        closed: bool,
+        receiver: Option<&Type>,
         taken: &[Type],
     ) -> Option<SymbolId> {
         let symbols = self.binder.compilation().symbols();
@@ -1362,14 +1476,17 @@ impl BodyBinder<'_> {
                 if !detail.type_parameters.is_empty() {
                     return None;
                 }
-                let skip = usize::from(closed && detail.is_extension);
+                let skip = usize::from(receiver.is_some() && detail.is_extension);
+                let substitution = self.group_substitution(*method, receiver);
                 let parameters = detail
                     .parameters
                     .iter()
                     .skip(skip)
                     .map(|parameter| {
                         let mut sink = Diagnostics::new();
-                        self.binder.type_of(*parameter, &mut sink)
+                        self.binder
+                            .type_of(*parameter, &mut sink)
+                            .substitute(&substitution)
                     })
                     .collect::<Vec<Type>>();
                 (parameters.len() == taken.len()).then_some((*method, parameters))
@@ -1403,18 +1520,26 @@ impl BodyBinder<'_> {
     pub(super) fn group_member_return(
         &self,
         group: &[SymbolId],
-        closed: bool,
+        receiver: Option<&Type>,
         taken: &[Type],
         explicit: &[Type],
     ) -> Option<Type> {
         if !explicit.is_empty() {
-            return self.explicit_group_member_return(group, closed, taken, explicit);
+            return self.explicit_group_member_return(group, receiver, taken, explicit);
         }
-        if let Some(method) = self.group_member_shaped(group, closed, taken) {
+        if let Some(method) = self.group_member_shaped(group, receiver, taken) {
             let mut sink = Diagnostics::new();
-            return Some(self.binder.type_of(method, &mut sink).value().clone());
+            return Some(
+                self.binder
+                    .type_of(method, &mut sink)
+                    .value()
+                    .substitute(&self.group_substitution(method, receiver)),
+            );
         }
         let symbols = self.binder.compilation().symbols();
+        // Of those that take it, the one whose parameters say most:
+        // `Any<A>(List<Fork<A>>)` before `Any<A>(List<A>)` (§12.6.4.5).
+        let mut best: Option<(usize, Type)> = None;
         for method in group {
             let Some(detail) = symbols.get(*method).as_method() else {
                 continue;
@@ -1422,20 +1547,41 @@ impl BodyBinder<'_> {
             if detail.type_parameters.is_empty() {
                 continue;
             }
-            let skip = usize::from(closed && detail.is_extension);
+            let skip = usize::from(receiver.is_some() && detail.is_extension);
+            let substitution = self.group_substitution(*method, receiver);
             let parameters: Vec<Type> = detail
                 .parameters
                 .iter()
                 .skip(skip)
                 .map(|parameter| {
                     let mut sink = Diagnostics::new();
-                    self.binder.type_of(*parameter, &mut sink).value().clone()
+                    self.binder
+                        .type_of(*parameter, &mut sink)
+                        .value()
+                        .substitute(&substitution)
                 })
                 .collect();
             if parameters.len() != taken.len() {
                 continue;
             }
             let mut inferred = HashMap::new();
+            // `ma.Map` on a `K<F, A>`: the receiver an extension method is
+            // closed over says what the type parameters in its type are.
+            if let (1, Some(receiver), Some(first)) =
+                (skip, receiver, detail.parameters.first().copied())
+            {
+                let extended = self.binder.type_of(first, &mut Diagnostics::new());
+                self.infer_into(
+                    extended.value(),
+                    receiver,
+                    &detail.type_parameters,
+                    &mut inferred,
+                );
+            }
+            let parameters: Vec<Type> = parameters
+                .iter()
+                .map(|parameter| parameter.substitute(&inferred))
+                .collect();
             for (parameter, given) in parameters.iter().zip(taken) {
                 self.infer_into(parameter, given, &detail.type_parameters, &mut inferred);
             }
@@ -1443,56 +1589,102 @@ impl BodyBinder<'_> {
                 .type_parameters
                 .iter()
                 .any(|parameter| !inferred.contains_key(parameter))
+                || !self.satisfies_constraints(&detail.type_parameters, &inferred)
+                || parameters.iter().zip(taken).any(|(parameter, given)| {
+                    !given.is_error()
+                        && !self
+                            .binder
+                            .converts_implicitly(given, &parameter.substitute(&inferred))
+                })
             {
                 continue;
             }
-            let mut sink = Diagnostics::new();
-            return Some(
-                self.binder
-                    .type_of(*method, &mut sink)
+            let how_generic = detail
+                .parameters
+                .iter()
+                .skip(skip)
+                .map(|parameter| {
+                    let written = self.binder.type_of(*parameter, &mut Diagnostics::new());
+                    generality(&written, &detail.type_parameters, 0)
+                })
+                .sum();
+            if best
+                .as_ref()
+                .is_some_and(|(known, _)| *known <= how_generic)
+            {
+                continue;
+            }
+            let returns = self.binder.type_of(*method, &mut Diagnostics::new());
+            best = Some((
+                how_generic,
+                returns
                     .value()
+                    .substitute(&substitution)
                     .substitute(&inferred),
-            );
+            ));
         }
-        None
+        best.map(|(_, returns)| returns)
     }
 
-    /// What the method of a group written with type arguments returns,
-    /// given what the delegate passes it: the one method with as many type
-    /// parameters as were written and as many parameters as are passed,
-    /// constructed with what was written.
+    /// What the method of a group written with type arguments returns, given
+    /// what the delegate passes it. Of those with as many type parameters as
+    /// were written and as many parameters as are passed, constructed with
+    /// what was written, it is the one that takes what is passed; and of
+    /// several that do, the one whose parameters the others take.
     fn explicit_group_member_return(
         &self,
         group: &[SymbolId],
-        closed: bool,
+        receiver: Option<&Type>,
         taken: &[Type],
         explicit: &[Type],
     ) -> Option<Type> {
         let symbols = self.binder.compilation().symbols();
-        let mut fitting = group.iter().filter_map(|method| {
-            let detail = symbols.get(*method).as_method()?;
-            let skip = usize::from(closed && detail.is_extension);
-            (detail.type_parameters.len() == explicit.len()
-                && detail.parameters.len().saturating_sub(skip) == taken.len())
-            .then_some((*method, detail))
-        });
-        let (method, detail) = fitting.next()?;
-        if fitting.next().is_some() {
-            return None;
+        let mut fitting: Vec<(Vec<Type>, Type)> = Vec::new();
+        for method in group {
+            let Some(detail) = symbols.get(*method).as_method() else {
+                continue;
+            };
+            let skip = usize::from(receiver.is_some() && detail.is_extension);
+            if detail.type_parameters.len() != explicit.len()
+                || detail.parameters.len().saturating_sub(skip) != taken.len()
+            {
+                continue;
+            }
+            let written: HashMap<SymbolId, Type> = detail
+                .type_parameters
+                .iter()
+                .copied()
+                .zip(explicit.iter().cloned())
+                .collect();
+            let through = self.group_substitution(*method, receiver);
+            let constructed = |symbol: SymbolId| {
+                self.binder
+                    .type_of(symbol, &mut Diagnostics::new())
+                    .value()
+                    .substitute(&through)
+                    .substitute(&written)
+            };
+            let parameters = detail
+                .parameters
+                .iter()
+                .skip(skip)
+                .map(|parameter| constructed(*parameter))
+                .collect();
+            fitting.push((parameters, constructed(*method)));
         }
-        let substitution: HashMap<SymbolId, Type> = detail
-            .type_parameters
+        let takes = |parameters: &[Type], given: &[Type]| {
+            given
+                .iter()
+                .zip(parameters)
+                .all(|(given, parameter)| self.binder.converts_implicitly(given, parameter))
+        };
+        if fitting.len() > 1 {
+            fitting.retain(|(parameters, _)| takes(parameters, taken));
+        }
+        let best = fitting
             .iter()
-            .copied()
-            .zip(explicit.iter().cloned())
-            .collect();
-        let mut sink = Diagnostics::new();
-        Some(
-            self.binder
-                .type_of(method, &mut sink)
-                .value()
-                .substitute(&substitution),
-        )
+            .position(|(own, _)| fitting.iter().all(|(others, _)| takes(others, own)))?;
+        Some(fitting.swap_remove(best).1)
     }
 
     /// Whether a method group could become the delegate a parameter asks for.
@@ -1501,7 +1693,14 @@ impl BodyBinder<'_> {
     /// delegates of three and of five parameters, and which `EnqueueLocal`
     /// was meant is settled by counting: a group becomes a delegate only
     /// through a method that takes as many arguments as the delegate does.
-    pub(super) fn group_fits(&self, group: &[SymbolId], closed: bool, parameter: &Type) -> bool {
+    /// `explicit` are the type arguments written on it, if any.
+    pub(super) fn group_fits(
+        &self,
+        group: &[SymbolId],
+        closed: bool,
+        explicit: &[Type],
+        parameter: &Type,
+    ) -> bool {
         let symbols = self.binder.compilation().symbols();
         if !self.takes_a_function_here(parameter) {
             return false;
@@ -1534,6 +1733,15 @@ impl BodyBinder<'_> {
                         )
                     })
                     && self.group_return_fits(*method, parameter, &wanted_return)
+                    && self.generic_method_takes(detail, skip, &taken)
+                    && self.generic_method_gives(
+                        *method,
+                        detail,
+                        skip,
+                        &taken,
+                        explicit,
+                        &wanted_return,
+                    )
                     // A method takes what a delegate hands it by identity or
                     // reference conversion (§10.8), and `dynamic` has only
                     // `object` for either: `F(string)` is no `In<dynamic>`.
@@ -1550,6 +1758,95 @@ impl BodyBinder<'_> {
                         })
             })
         })
+    }
+
+    /// Whether the type parameters of a generic method of a group can be what
+    /// a delegate handing over `taken` makes them (§12.6.3.14): `Sum<T>(List<T>)`
+    /// is no `Func<A, …>` for an `A` that is no list. A method that is not
+    /// generic, and what is still being inferred, has its say later.
+    fn generic_method_takes(
+        &self,
+        detail: &crate::symbol::Method,
+        skip: usize,
+        taken: &[Type],
+    ) -> bool {
+        if detail.type_parameters.is_empty()
+            || taken
+                .iter()
+                .any(|given| given.is_error() || self.mentions_foreign_type_parameter(given))
+        {
+            return true;
+        }
+        let parameters: Vec<Type> = detail
+            .parameters
+            .iter()
+            .skip(skip)
+            .map(|parameter| {
+                let mut sink = Diagnostics::new();
+                self.binder.type_of(*parameter, &mut sink).value().clone()
+            })
+            .collect();
+        let mut inferred = HashMap::new();
+        for (parameter, given) in parameters.iter().zip(taken) {
+            self.infer_into(parameter, given, &detail.type_parameters, &mut inferred);
+        }
+        // A method naming itself infers its own type parameters.
+        detail.type_parameters.iter().all(|own| {
+            inferred.contains_key(own)
+                || !parameters
+                    .iter()
+                    .any(|parameter| mentions_any(parameter, std::slice::from_ref(own)))
+        })
+    }
+
+    /// Whether what a generic method of a group returns, once what a delegate
+    /// hands it says what its type parameters are, is what the delegate
+    /// returns: the `identity` of a `Func<R, Fail>` would give an `R`.
+    fn generic_method_gives(
+        &self,
+        method: SymbolId,
+        detail: &crate::symbol::Method,
+        skip: usize,
+        taken: &[Type],
+        explicit: &[Type],
+        wanted: &Type,
+    ) -> bool {
+        let settled = |ty: &Type| !ty.is_error() && !self.mentions_foreign_type_parameter(ty);
+        if detail.type_parameters.is_empty()
+            || skip != 0
+            || !settled(wanted)
+            || !taken.iter().all(settled)
+        {
+            return true;
+        }
+        let Some(gives) = self
+            .group_member_return(&[method], None, taken, explicit)
+            .filter(settled)
+        else {
+            return true;
+        };
+        self.returned_as(&gives, wanted)
+    }
+
+    /// Whether a method that returns `gives` may stand for a delegate that
+    /// returns `wanted`: by identity or a reference conversion (§10.8).
+    fn returned_as(&self, gives: &Type, wanted: &Type) -> bool {
+        match (gives, wanted) {
+            (Type::Void, Type::Void) => true,
+            (Type::Void, _) | (_, Type::Void) => false,
+            _ => {
+                self.identical(gives, wanted)
+                    || self.binder.identity_converts(gives, wanted)
+                    || (self.binder.held_by_reference(gives)
+                        && self.binder.held_by_reference(wanted)
+                        && self.binder.converts_implicitly(gives, wanted)
+                        // Not through an operator, but for what needs none:
+                        // `string` declares one, and is an `object` anyway.
+                        && (self.binder.object_type().as_ref() == Some(wanted)
+                            || self.binder.inherits_from_public(gives, wanted)
+                            || self.binder.implicit_operator(gives, wanted).is_none()))
+            }
+        }
     }
 
     /// How much of the body has been built, for undoing a speculative binding.
@@ -1674,7 +1971,9 @@ impl BodyBinder<'_> {
     fn bind_to_probe(&mut self, lambda: &BoundExpression, target: &Type) -> Option<LambdaProbe> {
         let floor = self.speculation_floor();
         let outer_relabelled = std::mem::take(&mut self.dynamic_relabelled);
+        self.probing += 1;
         let bound = self.convert(lambda.clone(), target);
+        self.probing -= 1;
         let relabelled = std::mem::replace(&mut self.dynamic_relabelled, outer_relabelled);
         // The lambda's own index, not where the list ended before it was
         // bound: a lambda inside its body is recorded first.
@@ -1747,6 +2046,7 @@ impl BodyBinder<'_> {
         receiver: &Type,
         explicit: &[Type],
     ) -> Fit {
+        let receiver = resolved.through.as_ref().unwrap_or(receiver);
         let types: Vec<Type> = arguments.iter().map(|a| a.ty.clone()).collect();
         let evidence = self.evidence(arguments);
         let Some(shape) = self.candidate_shape(
@@ -1892,6 +2192,14 @@ impl BodyBinder<'_> {
         // one given to an `Action` returns nothing: both sides are compared
         // with the task taken off.
         let is_async = self.is_async_lambda(argument);
+        // No `async` lambda becomes a delegate that returns anything but a
+        // task; a type parameter still being inferred may yet be one.
+        if is_async
+            && !self.is_async_return(&expected)
+            && !self.mentions_foreign_type_parameter(&expected)
+        {
+            return Fit::Bad;
+        }
         let expected = if is_async {
             self.task_result(&expected)
         } else {
@@ -2151,7 +2459,7 @@ impl BodyBinder<'_> {
     /// What the delegate a candidate takes in the place of argument `index`
     /// is handed, where nothing but the receiver and the type arguments
     /// written decide it.
-    fn delegate_in_place(
+    pub(super) fn delegate_in_place(
         &self,
         candidate: SymbolId,
         index: usize,
@@ -2200,13 +2508,15 @@ impl BodyBinder<'_> {
     pub(super) fn resolve_call_answering(
         &mut self,
         candidates: &[SymbolId],
+        aside: &[Seen],
         types: &[Type],
         evidence: &Evidence,
         receiver: &Type,
         explicit: &[Type],
     ) -> Option<Resolved> {
         for _ in 0..16 {
-            let found = self.resolve_call(candidates, types, evidence, receiver, explicit);
+            let found =
+                self.resolve_call_without(candidates, aside, types, evidence, receiver, explicit);
             let missing = match self.lambda_answers.borrow_mut().last_mut() {
                 Some(frame) => std::mem::take(&mut frame.missing),
                 None => return found,
@@ -2225,7 +2535,7 @@ impl BodyBinder<'_> {
                 }
             }
         }
-        self.resolve_call(candidates, types, evidence, receiver, explicit)
+        self.resolve_call_without(candidates, aside, types, evidence, receiver, explicit)
     }
 
     /// Binds a lambda against a delegate, to see what it returns and how
@@ -2298,6 +2608,23 @@ impl BodyBinder<'_> {
         LambdaAnswer { returns, fit }
     }
 
+    /// The candidates some way of reaching which is not set aside yet.
+    fn left_after(
+        &self,
+        aside: &[Seen],
+        candidates: &[SymbolId],
+        receiver: &Type,
+    ) -> Vec<SymbolId> {
+        let mut left: Vec<SymbolId> = self
+            .seen_through(candidates, receiver)
+            .into_iter()
+            .filter(|seen| !aside.contains(seen))
+            .map(|(candidate, _)| candidate)
+            .collect();
+        left.dedup();
+        left
+    }
+
     fn resolve_with_lambdas_answering(
         &mut self,
         candidates: &[SymbolId],
@@ -2315,7 +2642,7 @@ impl BodyBinder<'_> {
         };
         let evidence = evidence_for(self, arguments);
         let mut resolved =
-            self.resolve_call_answering(candidates, &types, &evidence, receiver, explicit);
+            self.resolve_call_answering(candidates, &[], &types, &evidence, receiver, explicit);
         if !holds_a_lambda(arguments) {
             return resolved;
         }
@@ -2323,23 +2650,20 @@ impl BodyBinder<'_> {
         // argument that has no type of its own yet — an `out var` beside a
         // lambda. That is not an answer, it is the question again, and the
         // pass below can settle it.
-        let mut excluded: Vec<SymbolId> = Vec::new();
+        let mut excluded: Vec<Seen> = Vec::new();
         // Nor is it applicable while that stays so: another candidate the
         // arguments do fit is still a choice. Before C# 10 a lambda has no
         // type of its own, so `F<T>(T t)` infers nothing from `() => i++`
         // and `F(Action)` beside it is the one that applies.
         while let Some(found) = resolved.take_if(|found| unsettled(found)) {
-            excluded.push(found.method);
-            let remaining: Vec<SymbolId> = candidates
-                .iter()
-                .copied()
-                .filter(|candidate| !excluded.contains(candidate))
-                .collect();
+            excluded.push(found.seen());
+            let remaining = self.left_after(&excluded, candidates, receiver);
             if remaining.is_empty() {
                 break;
             }
-            resolved = self.resolve_call(
+            resolved = self.resolve_call_without(
                 &remaining,
+                &excluded,
                 &types,
                 &evidence_for(self, arguments),
                 receiver,
@@ -2366,21 +2690,19 @@ impl BodyBinder<'_> {
             if first.is_none() {
                 first = Some(found.clone());
             }
-            excluded.push(found.method);
-            let remaining: Vec<SymbolId> = candidates
-                .iter()
-                .copied()
-                .filter(|candidate| !excluded.contains(candidate))
-                .collect();
+            excluded.push(found.seen());
+            let remaining = self.left_after(&excluded, candidates, receiver);
             if remaining.is_empty() {
                 break;
             }
             let evidence = evidence_for(self, arguments);
             resolved = self
-                .resolve_call_answering(&remaining, &types, &evidence, receiver, explicit)
+                .resolve_call_answering(
+                    &remaining, &excluded, &types, &evidence, receiver, explicit,
+                )
                 .filter(|resolved| !unsettled(resolved));
         }
-        self.resolve_through_lambdas(candidates, arguments, receiver, explicit)
+        self.resolve_through_lambdas(candidates, arguments, receiver, explicit, extension)
             .or(weak)
             .or(first)
     }
@@ -2459,6 +2781,31 @@ impl BodyBinder<'_> {
         let is_async = node
             .child_tokens()
             .any(|token| token.kind() == SyntaxKind::AsyncKeyword);
+        if is_async
+            && !self.is_async_return(&return_type)
+            && !self.mentions_foreign_type_parameter(&return_type)
+        {
+            let at = node
+                .child_tokens()
+                .find(|token| {
+                    matches!(
+                        token.kind(),
+                        SyntaxKind::EqualsGreaterThanToken | SyntaxKind::DelegateKeyword
+                    )
+                })
+                .map_or(span, |token| token.span());
+            let shown = self.display(target);
+            let what = if node.kind() == SyntaxKind::AnonymousMethodExpression {
+                "anonymous method"
+            } else {
+                "lambda expression"
+            };
+            self.report(
+                rustlyn_diagnostics::ErrorCode::ErrCantConvAsyncAnonFuncReturns,
+                at,
+                &[what, &shown],
+            );
+        }
         let task_type = is_async.then(|| return_type.clone());
         let return_type = if is_async {
             self.task_result(&return_type)
@@ -2480,6 +2827,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type: return_type.clone(),
+            task_type: task_type.clone(),
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -2729,7 +3077,7 @@ impl BodyBinder<'_> {
 
     /// [`Self::bind_lambda_body`] with no delegate to say what the lambda
     /// takes and returns.
-    fn bind_lambda_for_recovery(&mut self, node: &SyntaxNode) {
+    pub(super) fn bind_lambda_for_recovery(&mut self, node: &SyntaxNode) {
         let span = node.span();
         let outer_scopes = node
             .child_tokens()
@@ -2740,6 +3088,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type: Type::Error,
+            task_type: None,
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -2846,7 +3195,7 @@ impl BodyBinder<'_> {
     }
 }
 
-fn is_lambda(node: &SyntaxNode) -> bool {
+pub(super) fn is_lambda(node: &SyntaxNode) -> bool {
     matches!(
         node.kind(),
         SyntaxKind::SimpleLambdaExpression

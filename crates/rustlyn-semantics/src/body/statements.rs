@@ -351,15 +351,18 @@ impl BodyBinder<'_> {
                     Some(expression) => {
                         let value = self.bind_expression(&expression);
                         let value = unused_deconstruction(&expression, value);
-                        self.check_return(&expression, &value);
+                        self.check_lambda_return(node, true);
                         // `long M() { return 1; }` returns a `long`, and a backend
                         // handed an `int` there would write invalid IL. The
                         // conversion belongs here, where the expected type is.
                         let expected = self.expected_return();
-                        let value = self.convert(value, &expected);
+                        let value = self.returned(&expression, value, &expected);
                         BoundStatementKind::Return(Some(value))
                     }
-                    None => BoundStatementKind::Return(None),
+                    None => {
+                        self.check_lambda_return(node, false);
+                        BoundStatementKind::Return(None)
+                    }
                 }
             }
             // `yield return e;` and `yield break;`. What `e` has to be comes
@@ -775,6 +778,29 @@ impl BodyBinder<'_> {
         if to.is_error() || from.is_error() {
             return;
         }
+        // `(1, 2)` for an `(int, string)` is wrong at the `2`.
+        if let BoundExpressionKind::TupleCreation(values) = &value.kind
+            && let Some(wanted) = self.flat_tuple_element_types(to)
+            && wanted.len() == values.len()
+            && !self.binder.converts_implicitly(from, to)
+        {
+            let inner = inside_wrappers(node);
+            let parts: Vec<SyntaxNode> = inner
+                .children()
+                .filter(|child| child.kind() == SyntaxKind::Argument)
+                .filter_map(|argument| {
+                    argument
+                        .children()
+                        .find(|child| child.kind().is_expression())
+                })
+                .collect();
+            if parts.len() == values.len() {
+                for ((part, value), wanted) in parts.iter().zip(values).zip(&wanted) {
+                    self.check_assignable(part, value, wanted);
+                }
+                return;
+            }
+        }
         // An operand that divided by zero or overflowed has no value, and
         // the error about it is the only one: what it would have been
         // converted to is nobody's business.
@@ -877,6 +903,17 @@ impl BodyBinder<'_> {
             {
                 let to = self.display(to);
                 self.report(ErrorCode::ErrLiteralDoubleCast, node.span(), &[suffix, &to]);
+                return;
+            }
+            // A `null` is nothing a value type can be.
+            if matches!(from, Type::Null) && !matches!(to, Type::Pointer(_) | Type::Void) {
+                let code = if matches!(to, Type::TypeParameter(_)) {
+                    ErrorCode::ErrTypeVarCantBeNull
+                } else {
+                    ErrorCode::ErrValueCantBeNull
+                };
+                let to = self.display(to);
+                self.report(code, node.span(), &[&to]);
                 return;
             }
             let code = if self.converts_explicitly(from, to) {
@@ -1029,6 +1066,22 @@ impl BodyBinder<'_> {
         type_arguments.first().cloned().unwrap_or(Type::Void)
     }
 
+    /// Whether an `async` function can be declared to return this: nothing,
+    /// a task, or a task-like type (§15.15.1).
+    pub(super) fn is_async_return(&self, declared: &Type) -> bool {
+        let Type::Named { symbol, .. } = declared else {
+            return matches!(declared, Type::Void | Type::Error);
+        };
+        let compilation = self.binder.compilation();
+        [
+            "System.Threading.Tasks.Task",
+            "System.Threading.Tasks.Task`1",
+        ]
+        .into_iter()
+        .any(|name| compilation.type_by_metadata_name(name) == Some(*symbol))
+            || self.binder.async_method_builder(*symbol).is_some()
+    }
+
     pub(super) fn check_return(&mut self, node: &SyntaxNode, value: &BoundExpression) {
         let expected = self.expected_return();
         if matches!(expected, Type::Void | Type::Error) {
@@ -1041,7 +1094,14 @@ impl BodyBinder<'_> {
     /// converted to when it runs (§13.10.6).
     pub(super) fn bind_thrown(&mut self, node: &SyntaxNode) -> BoundExpression {
         let thrown = self.bind_expression(node);
-        if matches!(thrown.ty, Type::Dynamic)
+        // A `new("...")` has no type of its own, and takes this one.
+        let untyped = matches!(
+            thrown.kind,
+            BoundExpressionKind::UnboundCreation(_)
+                | BoundExpressionKind::UnboundConditional(_)
+                | BoundExpressionKind::UnboundSwitch(_)
+        );
+        if (untyped || matches!(thrown.ty, Type::Dynamic))
             && let Some(exception) = self.framework_type("System.Exception")
         {
             return self.convert(thrown, &exception);
@@ -1772,7 +1832,7 @@ fn pins_to(declared: &Type, value: &Type) -> bool {
 /// call, an assignment, an increment or decrement, an `await`, or making an
 /// object — but not making a delegate, which is written the same way, nor a
 /// `nameof`, which is written as a call.
-fn is_statement_expression(syntax: &SyntaxNode, bound: &BoundExpression) -> bool {
+pub(super) fn is_statement_expression(syntax: &SyntaxNode, bound: &BoundExpression) -> bool {
     match syntax.kind() {
         SyntaxKind::InvocationExpression => !matches!(
             bound.kind,

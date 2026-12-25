@@ -9,8 +9,8 @@ use rustlyn_text::TextSpan;
 
 use super::interpolation::HandlerCapture;
 use super::{
-    BodyBinder, Resolved, call_name, identifier_text, is_constructed, member_parameters,
-    missing_member_code, passes_the_array,
+    BodyBinder, Fit, Resolved, call_name, identifier_text, is_constructed, member_parameters,
+    missing_member_code,
 };
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -138,6 +138,16 @@ impl BodyBinder<'_> {
                         let types: Vec<Type> = ordered.iter().map(|a| a.ty.clone()).collect();
                         let spans: Vec<TextSpan> = ordered.iter().map(|a| a.span).collect();
                         let explicit = self.explicit_type_arguments(&callee);
+                        if self.report_through_lambdas(
+                            &candidates,
+                            &ordered,
+                            &Type::Void,
+                            &explicit,
+                            false,
+                            callee.span(),
+                        ) {
+                            return BoundExpression::error(span);
+                        }
                         self.report_no_overload(
                             &candidates,
                             &name,
@@ -336,9 +346,12 @@ impl BodyBinder<'_> {
                 // underneath, under the name the runtime has for it.
                 let mut name = name;
                 if let Type::Tuple(elements) = &receiver.ty {
+                    // An element that cannot be called hides no extension
+                    // method of its name: `(Map: tree, Value: 1).Map(f)`.
                     if let Some(at) = elements
                         .iter()
                         .position(|element| element.name.as_deref() == Some(name.as_str()))
+                        .filter(|at| self.is_invocable(&elements[*at].ty))
                     {
                         name = format!("Item{}", at + 1);
                     }
@@ -635,6 +648,14 @@ impl BodyBinder<'_> {
         if through_type && explicit.is_empty() {
             self.settle_static_receiver(&candidates, &receiver_type);
         }
+        let before = (receiver.is_some()
+            && !candidates.is_empty()
+            && arguments
+                .iter()
+                .any(|argument| matches!(argument.kind, BoundExpressionKind::UnboundLambda(_)))
+            && self.has_extension_named(&name, false))
+        .then(|| (self.speculation_floor(), arguments.clone()));
+        let unresolved = self.speculation_floor();
         let resolved = if candidates.is_empty() {
             None
         } else if by_candidate {
@@ -654,7 +675,7 @@ impl BodyBinder<'_> {
                     &[chosen.method],
                     &argument_names,
                     arguments,
-                    &receiver_type,
+                    chosen.through.as_ref().unwrap_or(&receiver_type),
                 );
             }
             resolved
@@ -669,6 +690,43 @@ impl BodyBinder<'_> {
         };
 
         self.static_receiver.borrow_mut().clear();
+        // A method whose delegate a lambda's body does not suit is not
+        // applicable, and one that is only here to be reported against gives
+        // way to an extension method the lambda does suit: `io.Bind(x =>
+        // f(x))` giving a `K<M, B>` is no `IO<A>.Bind(Func<A, IO<B>>)`.
+        if let Some((floor, written)) = before
+            && let Some(chosen) = &resolved
+            && let Some(on) = receiver.as_deref()
+            && self.lambdas_fit(chosen, &written, &receiver_type, &chosen.type_arguments)
+                == Fit::Bad
+        {
+            let on = BoundExpression::new(
+                on.kind.clone(),
+                array_receiver.clone().unwrap_or_else(|| on.ty.clone()),
+                on.span,
+            );
+            let extension = |this: &mut Self| {
+                this.bind_extension_call_named(
+                    &name,
+                    &name_node,
+                    on.clone(),
+                    &written,
+                    &argument_names,
+                    &explicit,
+                    span,
+                )
+            };
+            let tried = self.speculation_floor();
+            let suits = extension(self).is_some_and(|call| !call.ty.is_error())
+                && self.body.diagnostics.len() == tried.2;
+            self.unwind_speculation(tried);
+            if suits {
+                self.unwind_speculation(floor);
+                if let Some(call) = extension(self) {
+                    return call;
+                }
+            }
+        }
         // A property an extension block (C# 14) gave the receiver, holding a
         // delegate, is what `x.P()` calls where no extension method of the
         // name is nearer than the block.
@@ -809,6 +867,19 @@ impl BodyBinder<'_> {
                 && !matches!(receiver.kind, BoundExpressionKind::TypeExpression(_))
                 && !receiver_type.is_error()
             {
+                let mut given = vec![receiver.clone()];
+                given.extend(arguments.iter().cloned());
+                let extensions = self.extensions_here(&name);
+                if self.report_through_lambdas(
+                    &extensions,
+                    &given,
+                    &Type::Void,
+                    &explicit,
+                    true,
+                    name_node.span(),
+                ) {
+                    return BoundExpression::error(span);
+                }
                 let spans: Vec<TextSpan> = arguments.iter().map(|argument| argument.span).collect();
                 if self.report_no_extension_overload(
                     &name,
@@ -836,12 +907,27 @@ impl BodyBinder<'_> {
             return BoundExpression::error(span);
         }
 
+        if let Some(chosen) = &resolved
+            && explicit.is_empty()
+            && self.report_unsettled(
+                chosen,
+                &arguments,
+                &receiver_type,
+                false,
+                unresolved,
+                name_node.span(),
+            )
+        {
+            return BoundExpression::error(span);
+        }
+
         match resolved {
             Some(resolved) => {
                 let Resolved {
                     method,
                     type_arguments,
                     mut substitution,
+                    through,
                 } = resolved;
                 let introduced = method;
                 let method = match &receiver {
@@ -908,7 +994,7 @@ impl BodyBinder<'_> {
                 // neither the better. The first declared was called, and
                 // nothing said that the other could have been meant.
                 self.report_if_ambiguous(
-                    introduced,
+                    &(introduced, through.clone()),
                     &candidates,
                     &arguments,
                     &receiver_type,
@@ -926,6 +1012,14 @@ impl BodyBinder<'_> {
                 {
                     self.report_object_required(method, name_node.span());
                 }
+                // `T.Add(1)` names the type parameter the static abstract
+                // method is reached on.
+                let on_parameter = (names_a_type == Some(true))
+                    .then(|| receiver_type.clone())
+                    .filter(|ty| matches!(ty, Type::TypeParameter(_)));
+                // From here on the receiver is the construction the method
+                // was found in, where it has several.
+                let receiver_type = through.clone().unwrap_or(receiver_type);
                 let mut ty = self
                     .member_type(method, &receiver_type)
                     .substitute(&substitution);
@@ -981,6 +1075,13 @@ impl BodyBinder<'_> {
                 // member of `MetadataDecoder<PEModuleSymbol, ...>`, and the
                 // name is the only thing that says which construction.
                 let receiver = receiver.or_else(|| {
+                    if let Some(ty @ Type::TypeParameter(parameter)) = &on_parameter {
+                        return Some(Box::new(BoundExpression::new(
+                            BoundExpressionKind::TypeExpression(*parameter),
+                            ty.clone(),
+                            callee.children().next().map_or(span, |left| left.span()),
+                        )));
+                    }
                     let symbol = receiver_type.symbol()?;
                     (callee.kind() == SyntaxKind::SimpleMemberAccessExpression
                         && names_a_type == Some(true)
@@ -1023,7 +1124,10 @@ impl BodyBinder<'_> {
                 let arguments =
                     self.convert_arguments(method, arguments, &receiver_type, &substitution, span);
                 let receiver = match receiver {
-                    Some(receiver) => Some(Box::new(self.capture_receiver(*receiver))),
+                    Some(receiver) => {
+                        let receiver = self.capture_receiver(*receiver);
+                        Some(Box::new(self.receiver_through(receiver, through)))
+                    }
                     None => {
                         self.pending_receiver = None;
                         None
@@ -1043,6 +1147,21 @@ impl BodyBinder<'_> {
                 )
             }
             None => {
+                if self.report_through_lambdas(
+                    &candidates,
+                    &arguments,
+                    &receiver_type,
+                    &explicit,
+                    false,
+                    name_node.span(),
+                ) || self.report_waiting_argument(
+                    &candidates,
+                    &arguments,
+                    &receiver_type,
+                    &explicit,
+                ) {
+                    return BoundExpression::error(span);
+                }
                 let spans: Vec<TextSpan> = arguments.iter().map(|argument| argument.span).collect();
                 self.report_no_overload(
                     &candidates,
@@ -1122,6 +1241,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_with_lambdas(candidates, &mut arguments, &Type::Void, &explicit, false)?;
         self.body
             .references
@@ -1325,7 +1445,7 @@ impl BodyBinder<'_> {
                     // leave the judging to the resolution.
                     if names.iter().all(Option::is_none) {
                         self.report_if_ambiguous(
-                            resolved.method,
+                            &resolved.seen(),
                             candidates,
                             &unbound,
                             &Type::Void,
@@ -1333,6 +1453,18 @@ impl BodyBinder<'_> {
                             true,
                             name_node.span(),
                         );
+                    }
+                    if explicit.is_empty()
+                        && self.report_unsettled(
+                            &resolved,
+                            &arguments,
+                            &Type::Void,
+                            true,
+                            speculation,
+                            name_node.span(),
+                        )
+                    {
+                        return Some(BoundExpression::error(span));
                     }
                     settled = Some((resolved, arguments));
                     break;
@@ -1353,6 +1485,7 @@ impl BodyBinder<'_> {
                 method,
                 type_arguments,
                 substitution,
+                ..
             },
             arguments,
         ) = settled?;
@@ -1449,6 +1582,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_with_lambdas(&candidates, &mut arguments, &Type::Void, &[], true)?;
         let ty = self
             .member_type(method, &Type::Void)
@@ -1510,6 +1644,34 @@ impl BodyBinder<'_> {
                     .substitute(&substitution)
             })
             .collect();
+        // An argument with no type of its own whose branches do not all
+        // reach the parameter is the wrong argument (CS1503).
+        let hidden = usize::from(detail.is_extension && matches!(receiver, Type::Void));
+        let mut arguments = arguments;
+        // What a `params` array is made of is an element of it, and no array.
+        let whole = match self.params_element(method, &parameters) {
+            Some(_) if !self.passes_the_array(&arguments, &parameters) => parameters.len() - 1,
+            _ => parameters.len(),
+        };
+        for (index, wanted) in parameters
+            .iter()
+            .enumerate()
+            .take(arguments.len().min(whole))
+        {
+            if let Some(made) = self.given_by_branches(&arguments[index], wanted) {
+                arguments[index] = made;
+                continue;
+            }
+            if !self.reaches_by_branches(&arguments[index], wanted)
+                && let Some(shown) = self.described(&arguments[index])
+            {
+                let at = arguments[index].span;
+                let position = (index + 1 - hidden.min(index)).to_string();
+                let wanted = self.display(wanted);
+                self.report(ErrorCode::ErrBadArgType, at, &[&position, &shown, &wanted]);
+                arguments[index] = BoundExpression::error(at);
+            }
+        }
         // What a parameter left out defaults to, caller information
         // included, is read off the declaration the receiver's static type
         // sees: an override's, where it has one nearer than the method
@@ -1526,7 +1688,7 @@ impl BodyBinder<'_> {
         // three arguments: the array is the compiler's, and this is where it
         // is made. Everything downstream then sees an ordinary call.
         let arguments = match self.params_element(method, &parameters) {
-            Some(element) if !passes_the_array(self.binder, &arguments, &parameters) => {
+            Some(element) if !self.passes_the_array(&arguments, &parameters) => {
                 let fixed = parameters.len() - 1;
                 let mut fixed_arguments: Vec<BoundExpression> = arguments;
                 let written = fixed_arguments.len();
@@ -3193,6 +3355,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            through,
         }) = self.resolve_call(
             &candidates,
             &types,
@@ -3203,9 +3366,11 @@ impl BodyBinder<'_> {
         else {
             return self.extension_call_with(name, receiver, arguments, span);
         };
+        let ty = through.as_ref().unwrap_or(ty);
         let result = self.member_type(method, ty).substitute(&substitution);
         let arguments = self.convert_arguments(method, arguments, ty, &substitution, span);
         let receiver = self.capture_receiver(receiver);
+        let receiver = self.receiver_through(receiver, through);
         Some(BoundExpression::new(
             BoundExpressionKind::Call {
                 receiver: Some(Box::new(receiver)),
@@ -3271,6 +3436,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_call(&candidates, &types, &evidence, ty, explicit)?;
         let result = self.member_type(method, ty).substitute(&substitution);
         let arguments = self.convert_arguments(method, arguments, ty, &substitution, span);
@@ -3308,6 +3474,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_call(&candidates, &types, &evidence, ty, &[])?;
         let result = self.member_type(method, ty).substitute(&substitution);
         let arguments = self.convert_arguments(method, arguments, ty, &substitution, span);
@@ -3346,13 +3513,16 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            through,
         } = self.resolve_call(&candidates, &types, &evidence, &receiver_type, &[])?;
+        let receiver_type = through.clone().unwrap_or(receiver_type);
         let result = self
             .member_type(method, &receiver_type)
             .substitute(&substitution);
         let arguments =
             self.convert_arguments(method, arguments, &receiver_type, &substitution, span);
         let receiver = self.capture_receiver(receiver);
+        let receiver = self.receiver_through(receiver, through);
         Some(BoundExpression::new(
             BoundExpressionKind::Call {
                 receiver: Some(Box::new(receiver)),

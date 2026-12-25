@@ -239,13 +239,34 @@ fn mismatched_returns(
     }
     let compilation = binder.compilation();
     let symbol = compilation.symbols().get(member);
-    if symbol.modifiers.contains(Modifiers::ASYNC)
-        || symbol
-            .as_method()
-            .is_none_or(|detail| detail.method_kind != MethodKind::Ordinary)
+    if symbol
+        .as_method()
+        .is_none_or(|detail| detail.method_kind != MethodKind::Ordinary)
     {
         return found;
     }
+    // What an `async` method's `return`s give is inside the task: nothing for
+    // a `Task`, a `T` for a `Task<T>`. One that is no task is an error of its
+    // own.
+    let task = if symbol.modifiers.contains(Modifiers::ASYNC) {
+        let returns = binder.type_of(member, &mut Diagnostics::new());
+        match &returns {
+            Type::Void => None,
+            Type::Named {
+                symbol,
+                type_arguments,
+            } if matches!(
+                compilation.symbols().get(*symbol).name.as_str(),
+                "Task" | "ValueTask"
+            ) =>
+            {
+                Some((returns.clone(), type_arguments.first().cloned()))
+            }
+            _ => return found,
+        }
+    } else {
+        None
+    };
     // Whether it returns `void` the syntax says; the type itself is only
     // worked out for a message that needs it.
     let Some(written) = declaration
@@ -279,6 +300,30 @@ fn mismatched_returns(
         let Some(&keyword) = keywords.get(&statement.span.start()) else {
             return;
         };
+        if let Some((task, result)) = &task {
+            match (value, result) {
+                (Some(_), None) => {
+                    let shown = task.display(compilation.symbols());
+                    found.push((
+                        tree,
+                        Diagnostic::new(
+                            ErrorCode::ErrTaskRetNoObjectRequired,
+                            keyword,
+                            &[&name(), &shown],
+                        ),
+                    ));
+                }
+                (None, Some(result)) if !result.is_error() => {
+                    let shown = result.display(compilation.symbols());
+                    found.push((
+                        tree,
+                        Diagnostic::new(ErrorCode::ErrRetObjectRequired, keyword, &[&shown]),
+                    ));
+                }
+                _ => {}
+            }
+            return;
+        }
         match value {
             Some(_) if void => found.push((
                 tree,

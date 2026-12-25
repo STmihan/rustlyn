@@ -227,9 +227,11 @@ impl BodyBinder<'_> {
                             Some(Self::query_tuple(&kept, locals, added, clause.span()))
                         },
                     )?;
+                    let handed = self.lambda_return_of(&lambda)?;
                     current =
                         self.query_call(current, "Select", vec![lambda], Vec::new(), &clause)?;
-                    ranges = self.ranges_of(&current.ty, &ranges, Some((name, name_span)))?;
+                    ranges =
+                        self.ranges_of(&current.ty, &handed, &ranges, Some((name, name_span)))?;
                 }
                 // A second `from` is a `SelectMany`: one lambda gives the
                 // inner sequence, the other pairs each of its elements with
@@ -320,6 +322,7 @@ impl BodyBinder<'_> {
                             },
                         )?,
                     };
+                    let handed = self.lambda_return_of(&pairing)?;
                     current = self.query_call(
                         current,
                         "SelectMany",
@@ -332,7 +335,8 @@ impl BodyBinder<'_> {
                         // A continuation may still follow the `select`.
                         continue;
                     }
-                    ranges = self.ranges_of(&current.ty, &ranges, Some((name, name_span)))?;
+                    ranges =
+                        self.ranges_of(&current.ty, &handed, &ranges, Some((name, name_span)))?;
                 }
                 // `group e by k` is a `GroupBy`; what follows an `into` sees
                 // each group as one range variable.
@@ -503,6 +507,7 @@ impl BodyBinder<'_> {
                             },
                         )?,
                     };
+                    let handed = self.lambda_return_of(&result)?;
                     current = self.query_call(
                         current,
                         method,
@@ -515,8 +520,12 @@ impl BodyBinder<'_> {
                         // A continuation may still follow the `select`.
                         continue;
                     }
-                    ranges =
-                        self.ranges_of(&current.ty, &ranges, Some((added.name, added.span)))?;
+                    ranges = self.ranges_of(
+                        &current.ty,
+                        &handed,
+                        &ranges,
+                        Some((added.name, added.span)),
+                    )?;
                 }
                 _ => return None,
             }
@@ -700,19 +709,27 @@ impl BodyBinder<'_> {
         given: &[(usize, Type)],
     ) -> Option<Vec<Type>> {
         let mut answer: Option<Vec<Type>> = None;
-        for candidate in self.query_candidates(source, name, count) {
+        'candidates: for candidate in self.query_candidates(source, name, count) {
             let mut inferred = candidate.inferred.clone();
             for (at, ty) in given {
                 let Some(parameter) = candidate.parameters.get(*at) else {
                     continue;
                 };
-                match self.delegate_signature(parameter) {
-                    Some((_, returns)) => {
-                        self.infer_into(&returns, ty, &candidate.type_parameters, &mut inferred);
-                    }
-                    None => {
-                        self.infer_into(parameter, ty, &candidate.type_parameters, &mut inferred);
-                    }
+                let wanted = match self.delegate_signature(parameter) {
+                    Some((_, returns)) => returns,
+                    None => parameter.clone(),
+                };
+                self.infer_into(&wanted, ty, &candidate.type_parameters, &mut inferred);
+                // A candidate that does not take it has no say: a
+                // `SelectMany` for a `Guard<E>` hands its result selector a
+                // `Unit`, which is nothing to a query whose second source is
+                // no guard.
+                let wanted = wanted.substitute(&inferred);
+                if !matches!(ty, Type::Null)
+                    && (mentions_any(&wanted, &candidate.type_parameters)
+                        || !self.binder.converts_implicitly(ty, &wanted))
+                {
+                    continue 'candidates;
                 }
             }
             let Some(parameter) = candidate.parameters.get(position) else {
@@ -889,13 +906,24 @@ impl BodyBinder<'_> {
 
     /// The range variables after a clause that added one: what the sequence
     /// now holds is the tuple naming them, and the last is the new one.
+    /// What is no sequence holds what the clause's lambda `handed` on: a
+    /// `K<F, (A, B)>` is a construction over the tuple, and not over `F`.
     fn ranges_of(
         &mut self,
         sequence: &Type,
+        handed: &Type,
         before: &[Range],
         added: Option<(String, TextSpan)>,
     ) -> Option<Vec<Range>> {
-        let element = self.element_of(sequence);
+        let element = match self.enumerated_element(sequence) {
+            Type::Error => match sequence {
+                Type::Named { type_arguments, .. } if type_arguments.contains(handed) => {
+                    handed.clone()
+                }
+                _ => self.element_type_of(sequence),
+            },
+            element => element,
+        };
         let Type::Tuple(elements) = &element else {
             return None;
         };
@@ -961,6 +989,7 @@ impl BodyBinder<'_> {
         self.lambdas.push(LambdaFrame {
             floor: self.scopes.len() - 1,
             return_type: returns.clone().unwrap_or(Type::Error),
+            task_type: None,
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
@@ -1022,6 +1051,12 @@ impl BodyBinder<'_> {
         self.synthetic_span = outer_synthetic;
         self.pop_scope();
         let (value, frame) = (value?, frame?);
+        // A `where` has to be a `bool`.
+        if let Some(returns) = &returns
+            && let Some(node) = self.syntax_at(value.span)
+        {
+            self.check_assignable(&node, &value, returns);
+        }
         let return_type = returns.unwrap_or_else(|| value.ty.clone());
         let value = self.convert(value, &return_type);
         if return_type.is_error() {
@@ -1259,7 +1294,7 @@ impl BodyBinder<'_> {
 
     /// What one of a sequence holds, where it is one: what `foreach` would
     /// walk it as.
-    fn enumerated_element(&mut self, sequence: &Type) -> Type {
+    pub(super) fn enumerated_element(&mut self, sequence: &Type) -> Type {
         self.enumeration_of(sequence, (TextSpan::new(0, 0), TextSpan::new(0, 0)))
             .map_or(Type::Error, |(_, element)| element)
     }

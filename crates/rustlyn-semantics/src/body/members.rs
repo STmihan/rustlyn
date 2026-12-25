@@ -59,9 +59,47 @@ impl<'a> BodyBinder<'a> {
             }
         });
         let mut body_binder = Self::new(binder, tree, context, member, false);
+        body_binder.declare_constants_around(declaration);
         body_binder.in_attribute = true;
         let bound = body_binder.bind_attribute_node(attribute);
         (bound, std::mem::take(&mut body_binder.body.diagnostics))
+    }
+
+    /// Declares the `const` locals an attribute on a local function or a
+    /// lambda may name: those of the blocks around it, outermost first.
+    fn declare_constants_around(&mut self, declaration: &SyntaxNode) {
+        let mut around = Vec::new();
+        let mut in_a_statement = false;
+        for ancestor in declaration.ancestors() {
+            match ancestor.kind() {
+                SyntaxKind::Block | SyntaxKind::SwitchSection => around.push(ancestor),
+                SyntaxKind::GlobalStatement => in_a_statement = true,
+                // The top-level statements of a file are one block.
+                SyntaxKind::CompilationUnit if in_a_statement => around.push(ancestor),
+                _ => {}
+            }
+        }
+        for block in around.iter().rev() {
+            for statement in block.children() {
+                let statement = if statement.kind() == SyntaxKind::GlobalStatement {
+                    match statement.children().next() {
+                        Some(inner) => inner,
+                        None => continue,
+                    }
+                } else {
+                    statement
+                };
+                if statement.kind() == SyntaxKind::LocalDeclarationStatement
+                    && statement
+                        .child_tokens()
+                        .any(|token| token.kind() == SyntaxKind::ConstKeyword)
+                {
+                    self.bind_statement(&statement);
+                }
+            }
+        }
+        // What is wrong with them is said by the body that holds them.
+        self.body.diagnostics.clear();
     }
 
     /// The arguments of an attribute bound as a body of their own, for an
@@ -625,7 +663,7 @@ impl<'a> BodyBinder<'a> {
                 })
                 .map_or(node.span(), |token| token.span());
             self.report_if_ambiguous(
-                constructor,
+                &(constructor, None),
                 &candidates,
                 written,
                 receiver,
@@ -697,6 +735,18 @@ impl<'a> BodyBinder<'a> {
         let expected = self.expected_return();
         let span = node.span();
         if matches!(expected, Type::Void) {
+            // `Action a = () => 1;` computes something and drops it.
+            if self.probing == 0
+                && !value.ty.is_error()
+                && !matches!(value.kind, BoundExpressionKind::Throw(_))
+                && !super::statements::is_statement_expression(node, &value)
+            {
+                self.report(
+                    rustlyn_diagnostics::ErrorCode::ErrIllegalStatement,
+                    span,
+                    &[],
+                );
+            }
             // `() => () => 1` bound as an `Action` to see what it gives back:
             // the inner lambda is a value of the type it has on its own.
             let value = match value.kind {
@@ -710,8 +760,7 @@ impl<'a> BodyBinder<'a> {
             };
             BoundStatement::new(BoundStatementKind::Expression(value), span)
         } else {
-            self.check_return(node, &value);
-            let value = self.convert(value, &expected);
+            let value = self.returned(node, value, &expected);
             BoundStatement::new(BoundStatementKind::Return(Some(value)), span)
         }
     }

@@ -690,7 +690,10 @@ fn struct_parameter(receiver: &BoundExpression) -> Option<SymbolId> {
     }
 }
 
-fn each_nested_statement(statement: &BoundStatement, visit: &mut impl FnMut(&BoundStatement)) {
+pub(crate) fn each_nested_statement(
+    statement: &BoundStatement,
+    visit: &mut impl FnMut(&BoundStatement),
+) {
     visit(statement);
     match &statement.kind {
         BoundStatementKind::Block(statements) => {

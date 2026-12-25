@@ -9,7 +9,7 @@ use rustlyn_text::TextSpan;
 
 use super::calls::is_untyped_out;
 use super::interpolation::HandlerCapture;
-use super::{BodyBinder, member_parameters, passes_the_array};
+use super::{BodyBinder, Seen, member_parameters};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundExpression, BoundExpressionKind, ConstantValue, ConversionKind, DynamicOperation,
@@ -637,8 +637,12 @@ impl BodyBinder<'_> {
         // the receiver as its first parameter.
         let mut skip = 0;
         let mut inferred: HashMap<SymbolId, Type> = HashMap::new();
-        let mut chosen = picked.map(|(indexer, _)| indexer);
-        if !picked.is_some_and(|(_, fits)| fits)
+        let mut chosen = picked.as_ref().map(|((indexer, _), _)| *indexer);
+        let mut through = picked
+            .as_ref()
+            .and_then(|((_, through), _)| through.clone());
+        let fits = picked.is_some_and(|(_, fits)| fits);
+        if !fits
             && let Some((indexer, found, ordered)) =
                 self.extension_indexer(&receiver, &indices, names, false)
         {
@@ -646,6 +650,16 @@ impl BodyBinder<'_> {
             inferred = found;
             indices = ordered;
             skip = 1;
+            through = None;
+        } else if chosen.is_some() && !fits {
+            // The first indexer stands for one that takes the indices, and
+            // none does; an index that has no type has been reported.
+            let types: Vec<Type> = indices.iter().map(|index| index.ty.clone()).collect();
+            if !types.iter().any(Type::is_error) {
+                let spans: Vec<TextSpan> = indices.iter().map(|index| index.span).collect();
+                self.report_no_overload(&indexers, "this", &types, &spans, &other, &[], span, None);
+                return BoundExpression::error(span);
+            }
         }
         match chosen {
             Some(indexer) => {
@@ -653,7 +667,7 @@ impl BodyBinder<'_> {
                 // better, as two methods do.
                 if skip == 0 && names.iter().all(Option::is_none) {
                     self.report_if_ambiguous(
-                        indexer,
+                        &(indexer, through.clone()),
                         &indexers,
                         &indices,
                         &other,
@@ -662,6 +676,9 @@ impl BodyBinder<'_> {
                         span,
                     );
                 }
+                // From here on the receiver is the construction the indexer
+                // was found in, where it has several.
+                let other = through.clone().unwrap_or(other);
                 let ty = if skip == 1 {
                     let mut sink = Diagnostics::new();
                     self.binder
@@ -830,6 +847,7 @@ impl BodyBinder<'_> {
                     indices
                 };
                 let receiver = self.capture_receiver(receiver);
+                let receiver = self.receiver_through(receiver, through);
                 BoundExpression::new(
                     BoundExpressionKind::IndexerAccess {
                         receiver: Box::new(receiver),
@@ -857,12 +875,14 @@ impl BodyBinder<'_> {
         indexers: &[SymbolId],
         indices: &[BoundExpression],
         receiver: &Type,
-    ) -> Option<(SymbolId, bool)> {
+    ) -> Option<(Seen, bool)> {
         // Overload resolution picks among indexers as among methods
         // (§12.8.12.3), `in` and tie-breaks and all.
         let types: Vec<Type> = indices.iter().map(|index| index.ty.clone()).collect();
         let evidence = self.evidence(indices);
-        if let Some(indexer) = self.resolve_overload(indexers, &types, &evidence, receiver) {
+        if let Some(resolved) = self.resolve_call(indexers, &types, &evidence, receiver, &[]) {
+            let (indexer, through) = resolved.seen();
+            let receiver = through.as_ref().unwrap_or(receiver);
             // Resolution reaches the slot an override fills, the one first
             // declared; the override nearest the receiver is the one whose
             // defaults the call takes (the list is nearest first).
@@ -889,11 +909,13 @@ impl BodyBinder<'_> {
                         .contains(Modifiers::OVERRIDE)
                         && signature(*candidate) == wanted)
             });
-            return Some((nearest.unwrap_or(indexer), true));
+            return Some(((nearest.unwrap_or(indexer), through), true));
         }
         let symbols = self.binder.compilation().symbols();
-        let mut best: Option<((bool, usize, usize), SymbolId)> = None;
-        for indexer in indexers {
+        let mut best: Option<((bool, usize, usize), Seen)> = None;
+        for seen in self.seen_through(indexers, receiver) {
+            let indexer = &seen.0;
+            let receiver = seen.1.as_ref().unwrap_or(receiver);
             let Some(parameters) = symbols
                 .get(*indexer)
                 .as_property()
@@ -986,12 +1008,12 @@ impl BodyBinder<'_> {
                     })
             };
             let score = (normal, exact, passing);
-            if fits && best.is_none_or(|(known, _)| score > known) {
-                best = Some((score, *indexer));
+            if fits && best.as_ref().is_none_or(|(known, _)| score > *known) {
+                best = Some((score, seen));
             }
         }
         best.map(|(_, indexer)| (indexer, true))
-            .or_else(|| indexers.first().map(|first| (*first, false)))
+            .or_else(|| indexers.first().map(|first| ((*first, None), false)))
     }
 
     /// The receiver of an extension block's (C# 14) indexer or property, as
@@ -1111,7 +1133,7 @@ impl BodyBinder<'_> {
         let Some(element) = self.params_element(indexer, &parameters) else {
             return indices;
         };
-        if passes_the_array(self.binder, &indices, &parameters) {
+        if self.passes_the_array(&indices, &parameters) {
             return indices;
         }
         let fixed = parameters.len() - 1;

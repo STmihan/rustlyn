@@ -26,6 +26,8 @@ enum Var {
 pub struct Printer<'c, 'a> {
     /// Names suggested for locals by whoever made them.
     pub hints: HashMap<u16, String>,
+    /// The backing field an accessor calls `field`.
+    pub field_keyword: Option<String>,
     ctx: &'c MethodContext<'a>,
     param_names: Vec<String>,
     var_names: HashMap<Var, String>,
@@ -40,6 +42,11 @@ pub struct Printer<'c, 'a> {
     /// Variables declared by the statement at each path, when the first
     /// assignment doubles as the declaration.
     inline_declarations: HashSet<(Vec<usize>, Var)>,
+    /// Variables C# would call unassigned somewhere they are read: they are
+    /// declared with a value.
+    unassigned: HashSet<Var>,
+    /// The variables the IL reads the zero of that it starts them with.
+    pub(crate) zeroed: HashSet<crate::assigned::Place>,
     /// Variables only ever passed as `out` and never read: `out T _`.
     discards: HashSet<Var>,
     /// Variables declared in the block at each path, each right before
@@ -199,6 +206,9 @@ impl<'c, 'a> Printer<'c, 'a> {
             }
         }
         Self {
+            field_keyword: None,
+            unassigned: HashSet::new(),
+            zeroed: HashSet::new(),
             hints: HashMap::new(),
             ctx,
             param_names,
@@ -229,6 +239,15 @@ impl<'c, 'a> Printer<'c, 'a> {
         if !self.raw {
             self.plan(stmts);
         }
+        self.unassigned = crate::assigned::read_unassigned(stmts)
+            .into_iter()
+            // Where the IL itself stores first, a store was lost since.
+            .filter(|place| self.zeroed.contains(place))
+            .map(|place| match place {
+                crate::assigned::Place::Local(at) => Var::Local(at),
+                crate::assigned::Place::Slot(at) => Var::Slot(at),
+            })
+            .collect();
         // `ref readonly T r = ref F()` of a call returning `ref readonly`.
         for stmt in stmts {
             stmt.walk_exprs(&mut |expr| {
@@ -308,6 +327,7 @@ impl<'c, 'a> Printer<'c, 'a> {
             slot_types: &slot_types,
             extra_locals: std::cell::RefCell::new(Vec::new()),
             hints: std::cell::RefCell::new(HashMap::new()),
+            zeroed: std::cell::RefCell::default(),
         }
         .type_of(expr)
     }
@@ -730,6 +750,12 @@ impl<'c, 'a> Printer<'c, 'a> {
                             self.var_name(*var),
                             self.type_name(inner)
                         ),
+                        Some(ty) if self.unassigned.contains(var) => format!(
+                            "{} {} = default({});",
+                            self.var_type(*var),
+                            self.var_name(*var),
+                            self.type_name(ty)
+                        ),
                         _ => format!("{} {};", self.var_type(*var), self.var_name(*var)),
                     };
                     self.line(&text);
@@ -825,6 +851,18 @@ impl<'c, 'a> Printer<'c, 'a> {
                         if matches!(inner.as_ref(), Expr::Call { .. }) =>
                     {
                         self.expr(inner, 0)
+                    }
+                    // `checked { x += 1; }` where the operator is a declared
+                    // one, which gives no value.
+                    Expr::Checked(inner)
+                        if matches!(
+                            inner.as_ref(),
+                            Expr::Compound(..) | Expr::Increment { .. } | Expr::Assign(..)
+                        ) =>
+                    {
+                        let body = vec![Stmt::Expr((**inner).clone())];
+                        self.stmt(&Stmt::Checked(body), path);
+                        return;
                     }
                     // A value computed for nothing but its side effects.
                     other if !is_statement_expression(other) => {
@@ -1004,7 +1042,15 @@ impl<'c, 'a> Printer<'c, 'a> {
                 self.block(body, path, 0);
             }
             Stmt::Lock { target, body } => {
-                let text = format!("lock ({})", self.expr(target, 0));
+                // C# 13 enters a `Lock` its own way; this is a monitor.
+                let is_lock = matches!(self.type_of(target), Some(TypeSig::Class(token))
+                    if self.ctx.resolver.raw_name(token).as_deref()
+                        == Some("System.Threading.Lock"));
+                let text = if is_lock {
+                    format!("lock ((object){})", self.expr(target, 15))
+                } else {
+                    format!("lock ({})", self.expr(target, 0))
+                };
                 self.line(&text);
                 self.block(body, path, 0);
             }
@@ -1150,6 +1196,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 type_params,
                 params,
                 outs,
+                declared,
                 returns,
                 constraints,
                 body,
@@ -1161,23 +1208,27 @@ impl<'c, 'a> Printer<'c, 'a> {
                 let names: Vec<String> = params
                     .iter()
                     .enumerate()
-                    .map(|(at, param)| {
-                        let var = Var::Local(*param);
-                        if outs.get(at).copied().unwrap_or(false)
-                            && let Some(TypeSig::ByRef(inner)) = self.var_types.get(&var)
-                        {
-                            return format!("out {} {}", self.type_name(inner), self.var_name(var));
-                        }
-                        format!("{} {}", self.var_type(var), self.var_name(var))
-                    })
+                    .map(|(at, param)| self.declared_param(at, *param, outs, declared))
                     .collect();
+                for attribute in &declared.attributes {
+                    self.line(attribute);
+                }
                 // An `await` of its own makes it `async`; one in a lambda
                 // inside it does not.
                 let mut awaits = false;
                 for stmt in body {
                     stmt.walk_exprs(&mut |e| awaits |= matches!(e, Expr::Await(_)));
                 }
-                let prefix = if awaits { "async " } else { "" };
+                let prefix = if awaits || declared.is_async {
+                    "async "
+                } else {
+                    ""
+                };
+                let prefix = if declared.is_static {
+                    format!("static {prefix}")
+                } else {
+                    prefix.to_string()
+                };
                 let generic = if type_params.is_empty() {
                     String::new()
                 } else {
@@ -1333,9 +1384,17 @@ impl<'c, 'a> Printer<'c, 'a> {
                 let text = self.expr(inner, need);
                 match op {
                     UnOp::Neg => (format!("-{text}"), UNARY),
+                    UnOp::Plus => (format!("+{text}"), UNARY),
                     UnOp::BitNot => (format!("~{text}"), UNARY),
                     UnOp::Not => (format!("!{text}"), UNARY),
                     UnOp::AddressOf => (format!("ref {text}"), UNARY),
+                    // `(r = ref x).F`: a reference bound is the variable.
+                    UnOp::Deref
+                        if matches!(inner.as_ref(), Expr::Assign(..))
+                            && matches!(self.type_of(inner), Some(TypeSig::ByRef(_))) =>
+                    {
+                        (text, UNARY)
+                    }
                     UnOp::Deref => (format!("*{text}"), UNARY),
                 }
             }
@@ -1595,7 +1654,8 @@ impl<'c, 'a> Printer<'c, 'a> {
                 // A delegate's `Invoke` is the call syntax itself.
                 if method.name == "Invoke"
                     && let Some(receiver) = receiver
-                    && self.ctx.resolver.is_delegate(&method.declaring)
+                    && (self.ctx.resolver.is_delegate(&method.declaring)
+                        || matches!(method.declaring, TypeSig::FunctionPointer(_)))
                 {
                     let callee = self.expr(receiver, PRIMARY);
                     let arguments =
@@ -1640,6 +1700,42 @@ impl<'c, 'a> Printer<'c, 'a> {
                         .collect();
                     // A lambda gives its type arguments only through what its
                     // body returns, which may be nothing: `null`.
+                    // Nor does `Expression<T>` from a lambda.
+                    let in_a_tree =
+                        method
+                            .sig
+                            .parameters
+                            .iter()
+                            .zip(call_args)
+                            .any(|(param, arg)| {
+                                matches!(arg, Expr::Lambda { .. })
+                                    && matches!(param, TypeSig::Generic { arguments, .. }
+                                    if arguments.as_slice() == [TypeSig::MVar(at)])
+                            });
+                    if in_a_tree {
+                        return false;
+                    }
+                    // `x => x` given for a `Func<int, object>` returns an
+                    // `int`, which is what would be inferred.
+                    if let Some(given) = method.type_args.get(at as usize)
+                        && method
+                            .sig
+                            .parameters
+                            .iter()
+                            .zip(call_args)
+                            .any(|(param, arg)| {
+                                matches!(param, TypeSig::Generic { arguments, .. }
+                                if arguments.last() == Some(&TypeSig::MVar(at)))
+                                    && matches!(arg, Expr::Lambda { body, .. }
+                                    if matches!(body.as_ref(), Body::Expr(value)
+                                        if *given == TypeSig::Object
+                                            && self.type_of(value).is_some_and(|ty| {
+                                                self.ctx.resolver.is_value_type(&ty)
+                                            })))
+                            })
+                    {
+                        return false;
+                    }
                     let only_lambdas = method
                         .sig
                         .parameters
@@ -1647,6 +1743,9 @@ impl<'c, 'a> Printer<'c, 'a> {
                         .zip(call_args)
                         .filter(|(param, _)| mentions_method_var(param, at))
                         .all(|(_, arg)| match arg {
+                            // What an `async` one returns may be wrapped in
+                            // more than one way.
+                            Expr::Lambda { declared, .. } if declared.is_async => true,
                             Expr::Lambda { body, .. } => !self.returns_typed(body),
                             _ => false,
                         });
@@ -1857,12 +1956,28 @@ impl<'c, 'a> Printer<'c, 'a> {
                     (self.array_creation(element, &dimensions), PRIMARY)
                 }
             },
+            Expr::Field { field, .. } if self.field_keyword.as_ref() == Some(&field.name) => {
+                ("field".into(), PRIMARY)
+            }
             Expr::Field { receiver, field } => (
-                self.member(
-                    receiver.as_deref(),
-                    &field.declaring,
-                    primary_parameter_name(&field.name),
-                ),
+                // A base's field behind a member of the same name.
+                match receiver.as_deref() {
+                    Some(Expr::This)
+                        if !self.is_own_type(&field.declaring)
+                            && !field.name.starts_with('<')
+                            && self
+                                .ctx
+                                .resolver
+                                .declares_member(self.own_type(), &field.name) =>
+                    {
+                        format!("base.{}", crate::names::identifier(&field.name))
+                    }
+                    receiver => self.member(
+                        receiver,
+                        &field.declaring,
+                        primary_parameter_name(&field.name),
+                    ),
+                },
                 PRIMARY,
             ),
             Expr::Property {
@@ -1909,7 +2024,7 @@ impl<'c, 'a> Printer<'c, 'a> {
             Expr::Cast(ty, inner)
                 if matches!(inner.as_ref(), Expr::Binary(..) | Expr::Unary(..))
                     && constant_value(inner)
-                        .zip(integral_range(ty))
+                        .zip(self.range_of(ty))
                         .is_some_and(|(value, (low, high))| value < low || value > high) =>
             {
                 (
@@ -1969,7 +2084,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                     inner.as_ref(),
                     Expr::Int(_) | Expr::Long(_) | Expr::Cast(..)
                 ) && constant_value(inner)
-                    .zip(integral_range(ty))
+                    .zip(self.range_of(ty))
                     .is_some_and(|(value, (low, high))| value < low || value > high))
                     // A floating constant is truncated, and has to land in
                     // the range too: `(byte)300.7` does not.
@@ -2031,6 +2146,47 @@ impl<'c, 'a> Printer<'c, 'a> {
                 if matches!(inner.as_ref(), Expr::Null) =>
             {
                 (format!("({})(object)null", self.type_name(ty)), UNARY)
+            }
+            // Unboxed as another type than it was boxed as: a conversion of
+            // the value would be a different thing.
+            Expr::Cast(ty, inner)
+                if self.ctx.resolver.is_value_type(ty)
+                    && match inner.as_ref() {
+                        Expr::Box(boxed, _) => {
+                            boxed != ty
+                                && !matches!(ty, TypeSig::Generic { arguments, .. }
+                                    if self.ctx.resolver.is_nullable(ty)
+                                        && arguments.first() == Some(boxed))
+                        }
+                        // Of a string none ever is, and an operator of the
+                        // type's own takes one.
+                        Expr::Str(_) => {
+                            let named = match ty {
+                                TypeSig::Generic { arguments, .. }
+                                    if self.ctx.resolver.is_nullable(ty) =>
+                                {
+                                    arguments.first()
+                                }
+                                TypeSig::Generic { .. } => None,
+                                other => Some(other),
+                            };
+                            named.is_some_and(|named| {
+                                !["op_Implicit", "op_Explicit"].iter().any(|operator| {
+                                    self.ctx.resolver.declares_method(named, operator)
+                                })
+                            })
+                        }
+                        _ => false,
+                    } =>
+            {
+                (
+                    format!(
+                        "({})(object){}",
+                        self.type_name(ty),
+                        self.expr(inner, UNARY)
+                    ),
+                    UNARY,
+                )
             }
             Expr::Cast(ty, inner) => {
                 let need = if matches!(inner.as_ref(), Expr::Cast(..)) {
@@ -2127,14 +2283,18 @@ impl<'c, 'a> Printer<'c, 'a> {
                 10,
             ),
             Expr::Is(ty, inner) => (
-                format!("{} is {}", self.expr(inner, PRIMARY), self.type_name(ty)),
+                format!(
+                    "{} is {}",
+                    self.expr(inner, PRIMARY),
+                    self.pattern_type_name(ty)
+                ),
                 10,
             ),
             Expr::IsPattern(ty, inner, target) => (
                 format!(
                     "{} is {} {}",
                     self.expr(inner, 10),
-                    self.type_name(ty),
+                    self.pattern_type_name(ty),
                     self.expr(target, PRIMARY)
                 ),
                 10,
@@ -2187,7 +2347,18 @@ impl<'c, 'a> Printer<'c, 'a> {
                 }
                 (text, PRIMARY)
             }
-            Expr::FunctionPointer(method) => (format!("&{}", method.name), UNARY),
+            Expr::FunctionPointer(method) => {
+                let mut text = self.member(None, &method.declaring, &method.name);
+                if !method.type_args.is_empty() {
+                    let arguments: Vec<String> = method
+                        .type_args
+                        .iter()
+                        .map(|ty| self.type_name(ty))
+                        .collect();
+                    let _ = write!(text, "<{}>", arguments.join(", "));
+                }
+                (format!("&{text}"), UNARY)
+            }
             Expr::Await(inner) => (format!("await {}", self.expr(inner, UNARY)), UNARY),
             Expr::Tuple(items) => {
                 let texts: Vec<String> = items.iter().map(|item| self.expr(item, 0)).collect();
@@ -2227,6 +2398,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 id,
                 params,
                 outs,
+                declared,
                 body,
             } => {
                 // A parameter of an anonymous type cannot be written: all
@@ -2244,12 +2416,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                         if implicit {
                             return self.var_name(var);
                         }
-                        if outs.get(at) == Some(&true)
-                            && let Some(TypeSig::ByRef(inner)) = self.var_types.get(&var)
-                        {
-                            return format!("out {} {}", self.type_name(inner), self.var_name(var));
-                        }
-                        format!("{} {}", self.var_type(var), self.var_name(var))
+                        self.declared_param(at, *param, outs, declared)
                     })
                     .collect();
                 // An `await` of its own, outside the lambdas nested in it,
@@ -2276,7 +2443,13 @@ impl<'c, 'a> Printer<'c, 'a> {
                         }
                     }
                 }
-                let prefix = if awaits { "async " } else { "" };
+                let mut prefix = String::new();
+                for attribute in &declared.attributes {
+                    let _ = write!(prefix, "{attribute} ");
+                }
+                if awaits || declared.is_async {
+                    prefix.push_str("async ");
+                }
                 let header = format!("{prefix}({})", names.join(", "));
                 match body.as_ref() {
                     Body::Expr(expr) => (format!("{header} => {}", self.expr(expr, 1)), 1),
@@ -2316,6 +2489,55 @@ impl<'c, 'a> Printer<'c, 'a> {
             }
             Expr::Raw(text) => (text.clone(), PRIMARY),
         }
+    }
+
+    /// The values an integral type holds, or an enum over one.
+    fn range_of(&self, ty: &TypeSig) -> Option<(i128, i128)> {
+        integral_range(ty).or_else(|| integral_range(&self.ctx.resolver.enum_underlying(ty)?))
+    }
+
+    /// A type as a pattern names it: `(int, int)` would be a pattern of two.
+    fn pattern_type_name(&self, ty: &TypeSig) -> String {
+        let shown = self.type_name(ty);
+        match ty {
+            TypeSig::Generic { arguments, .. } if shown.starts_with('(') => {
+                let arguments: Vec<String> =
+                    arguments.iter().map(|ty| self.type_name(ty)).collect();
+                format!("System.ValueTuple<{}>", arguments.join(", "))
+            }
+            _ => shown,
+        }
+    }
+
+    /// A parameter of a lambda or a local function.
+    fn declared_param(
+        &self,
+        at: usize,
+        param: u16,
+        outs: &[bool],
+        declared: &crate::ir::Declared,
+    ) -> String {
+        let var = Var::Local(param);
+        let around = declared.params.get(at).cloned().unwrap_or_default();
+        let ty = match self.var_types.get(&var) {
+            Some(TypeSig::ByRef(inner)) if outs.get(at) == Some(&true) => {
+                format!("out {}", self.type_name(inner))
+            }
+            Some(TypeSig::ByRef(inner)) if around.is_ref_readonly => {
+                format!("ref readonly {}", self.type_name(inner))
+            }
+            Some(TypeSig::ByRef(inner)) if around.is_in => {
+                format!("in {}", self.type_name(inner))
+            }
+            _ => self.var_type(var),
+        };
+        format!(
+            "{}{}{ty} {}{}",
+            around.attributes,
+            if around.is_params { "params " } else { "" },
+            self.var_name(var),
+            around.value
+        )
     }
 
     /// `receiver.Name`, with `this.` and the type's own name left out where
@@ -2478,6 +2700,7 @@ impl<'c, 'a> Printer<'c, 'a> {
         let a_reference = matches!(
             value,
             Expr::Local(_)
+                | Expr::Slot(_)
                 | Expr::Arg(_)
                 | Expr::Call { .. }
                 | Expr::Index { .. }
@@ -3459,7 +3682,7 @@ fn camel_of_type(name: &str) -> String {
 }
 
 fn sanitize(hint: &str) -> String {
-    let cleaned: String = hint
+    let cleaned: String = primary_parameter_name(hint)
         .chars()
         .filter(|c| c.is_alphanumeric() || *c == '_')
         .collect();
@@ -3648,6 +3871,7 @@ fn constant_value(expr: &Expr) -> Option<i128> {
     match expr {
         Expr::Int(n) | Expr::Long(n) => Some(i128::from(*n)),
         Expr::Unary(UnOp::Neg, inner) => constant_value(inner).map(|v| -v),
+        Expr::Unary(UnOp::BitNot, inner) => constant_value(inner).map(|v| !v),
         // A conversion wraps into the type's range.
         Expr::Cast(ty, inner) => {
             let value = constant_value(inner)?;
@@ -3661,6 +3885,9 @@ fn constant_value(expr: &Expr) -> Option<i128> {
                 BinOp::Add => left.checked_add(right),
                 BinOp::Sub => left.checked_sub(right),
                 BinOp::Mul => left.checked_mul(right),
+                BinOp::And => Some(left & right),
+                BinOp::Or => Some(left | right),
+                BinOp::Xor => Some(left ^ right),
                 _ => None,
             }
         }

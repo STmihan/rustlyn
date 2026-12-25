@@ -235,6 +235,14 @@ pub fn machine_body<'a>(
         roles.insert(name, role);
     }
 
+    // A parameter may be hoisted like any local: the method starting the
+    // machine says which by storing it.
+    for (name, at) in stored_parameters(resolver, outer_row) {
+        if matches!(roles.get(&name), Some(Role::Local(_))) {
+            roles.insert(name, Role::Parameter(at));
+        }
+    }
+
     // The local that holds a copy of the state, and the state a fresh
     // machine starts in.
     let fresh = match machine.kind {
@@ -242,13 +250,19 @@ pub fn machine_body<'a>(
         Kind::Async => -1,
     };
     let mut state_local: Option<u16> = None;
-    if let Some(first) = blocks.blocks.first()
-        && let Some(Stmt::Expr(Expr::Assign(target, value))) =
-            first.stmts.iter().find(|s| !matches!(s, Stmt::Label(_)))
-        && let Expr::Local(local) = target.as_ref()
-        && is_field(value, &roles, |role| matches!(role, Role::State))
-    {
-        state_local = Some(*local);
+    // The copy of `this` may come before it.
+    if let Some(first) = blocks.blocks.first() {
+        state_local = first.stmts.iter().find_map(|stmt| match stmt {
+            Stmt::Expr(Expr::Assign(target, value))
+                if is_field(value, &roles, |role| matches!(role, Role::State)) =>
+            {
+                match target.as_ref() {
+                    Expr::Local(local) => Some(*local),
+                    _ => None,
+                }
+            }
+            _ => None,
+        });
     }
 
     // Regions the machinery made: the fault handler that disposes an
@@ -742,14 +756,26 @@ pub fn machine_body<'a>(
         fold_iterator_tries(&mut stmts, &finally_bodies);
         strip_try_markers(&mut stmts);
     }
+    let mut zeroed = crate::assigned::read_unassigned(&stmts);
+    zeroed.extend(set_to_default(&stmts));
     drop_final_clears(&mut stmts, &field_locals);
+    if !matches!(ctx.this_type, TypeSig::ByRef(_)) {
+        replace_this_copy(&mut stmts);
+    }
+    crate::closures::say_new_delegates(resolver, &mut stmts);
     let typer = crate::simplify::Typer {
         ctx: &ctx,
         slot_types: &blocks.slot_types,
         extra_locals: std::cell::RefCell::new(Vec::new()),
         hints: std::cell::RefCell::new(hints),
+        zeroed: std::cell::RefCell::new(zeroed),
     };
-    crate::closures::inline(&typer, options, &mut stmts);
+    if crate::expression_trees::has_trees(resolver, &stmts) {
+        crate::simplify::simplify(&typer, &mut stmts);
+        crate::expression_trees::fold(&typer, &mut stmts);
+    }
+    let whole = (options.depth == 0).then_some(outer_row);
+    crate::closures::inline(&typer, options, whole, &mut stmts);
     // A lambda in the method reads the variables hoisted into the machine
     // through the machine (`CS$<>8__locals.<count>5__1`): folded in, those
     // reads are the method's variables too, as the method's own were made.
@@ -765,6 +791,8 @@ pub fn machine_body<'a>(
         };
         token.table() == table::TYPE_DEF && token.row() == machine_type
     };
+    // Those only the lambda reads are its own variables.
+    let of_lambdas: std::cell::RefCell<HashMap<String, u16>> = std::cell::RefCell::default();
     let rewrite_machine_fields = |stmts: &mut [Stmt]| {
         for stmt in stmts.iter_mut() {
             stmt.map_exprs(&mut |e| {
@@ -778,8 +806,26 @@ pub fn machine_body<'a>(
                         Some(Role::This) => *e = Expr::This,
                         Some(Role::Parameter(at)) => *e = Expr::Arg(*at),
                         _ => {
-                            if let Some(local) = field_locals.get(&field.name) {
-                                *e = Expr::Local(*local);
+                            let local = field_locals.get(&field.name).copied();
+                            if let Some(local) = local {
+                                *e = Expr::Local(local);
+                            } else if matches!(roles.get(&field.name), Some(Role::Local(_))) {
+                                let local = *of_lambdas
+                                    .borrow_mut()
+                                    .entry(field.name.clone())
+                                    .or_insert_with(|| {
+                                        let local = typer.new_local(crate::stack::substitute(
+                                            &field.ty,
+                                            &field.declaring,
+                                            &[],
+                                        ));
+                                        typer
+                                            .hints
+                                            .borrow_mut()
+                                            .insert(local, hoisted_name(&field.name));
+                                        local
+                                    });
+                                *e = Expr::Local(local);
                             }
                         }
                     }
@@ -787,17 +833,25 @@ pub fn machine_body<'a>(
             });
         }
     };
+    if std::env::var_os("RUSTLYN_DECOMPILE_DEBUG").is_some() {
+        eprintln!("-- machine closures");
+        for stmt in &stmts {
+            eprint!("{}", crate::print::stmt_text(&ctx, stmt));
+        }
+    }
     rewrite_machine_fields(&mut stmts);
     drop_unread_machine_copies(&mut stmts);
+    let aside = crate::expression_trees::set_aside(&mut stmts);
     crate::simplify::simplify(&typer, &mut stmts);
     // Method-group delegate caches (`<>O.<0>__M ?? (<>O.<0>__M = M)`) only
     // fold into coalescing expressions during `simplify`, so inline closures
     // once more afterwards as `decompile_body` does.
-    crate::closures::inline(&typer, options, &mut stmts);
+    crate::closures::inline(&typer, options, None, &mut stmts);
     rewrite_machine_fields(&mut stmts);
     drop_final_clears(&mut stmts, &field_locals);
     drop_dead_clears(&mut stmts, &field_locals);
     crate::simplify::simplify_final(&typer, &mut stmts);
+    crate::expression_trees::put_back(&mut stmts, &aside);
     if machine.kind == Kind::Iterator {
         yield_breaks(&mut stmts);
     }
@@ -811,6 +865,7 @@ pub fn machine_body<'a>(
     }
     let extras = typer.extra_locals.into_inner();
     let local_hints = typer.hints.into_inner();
+    let zeroed = typer.zeroed.into_inner();
     let mut ctx = ctx;
     ctx.locals.extend(extras);
     let mut consumed = options.consumed.borrow_mut();
@@ -821,11 +876,81 @@ pub fn machine_body<'a>(
         stmts,
         param_names: outer_params,
         local_hints,
+        zeroed,
         ctx,
         slot_types: blocks.slot_types,
         is_async: machine.kind == Kind::Async,
         base_call_is_trivial: false,
     })
+}
+
+/// The fields a method stores its parameters into as they are, with the
+/// number of each, `this` not counted.
+fn stored_parameters(resolver: Resolver<'_>, method_row: u32) -> Vec<(String, u16)> {
+    use rustlyn_metadata::body::Value;
+    let is_static = resolver
+        .assembly
+        .table(table::METHOD_DEF)
+        .row(method_row)
+        .is_none_or(|method| method.number(2) & 0x0010 != 0);
+    let Some(instructions) = crate::instructions_of(resolver, method_row) else {
+        return Vec::new();
+    };
+    instructions
+        .windows(2)
+        .filter_map(|pair| {
+            let [load, store] = pair else {
+                return None;
+            };
+            let number = match (load.name, load.value.clone()) {
+                (_, Value::Variable(number)) if load.name.starts_with("ldarg") => number,
+                (name, _) => name.strip_prefix("ldarg.")?.parse().ok()?,
+            };
+            let Value::Token(field) = store.value else {
+                return None;
+            };
+            if store.name != "stfld" {
+                return None;
+            }
+            let at = number.checked_sub(u16::from(!is_static))?;
+            Some((resolver.field_ref(field)?.name, at))
+        })
+        .collect()
+}
+
+/// The local `MoveNext` keeps the method's `this` in, as `this`: the class
+/// may be one a closure was lifted into, whose fields are variables.
+fn replace_this_copy(stmts: &mut Vec<Stmt>) {
+    let Some((at, local)) = stmts.iter().enumerate().find_map(|(at, stmt)| match stmt {
+        Stmt::Expr(Expr::Assign(target, value)) if **value == Expr::This => match target.as_ref() {
+            Expr::Local(local) => Some((at, *local)),
+            _ => None,
+        },
+        _ => None,
+    }) else {
+        return;
+    };
+    let mut others = 0;
+    for stmt in stmts.iter() {
+        stmt.walk_exprs(&mut |e| match e {
+            Expr::Assign(target, _) if **target == Expr::Local(local) => others += 1,
+            Expr::Unary(crate::ir::UnOp::AddressOf, place) if **place == Expr::Local(local) => {
+                others += 1;
+            }
+            _ => {}
+        });
+    }
+    if others != 1 {
+        return;
+    }
+    stmts.remove(at);
+    for stmt in stmts.iter_mut() {
+        stmt.map_exprs(&mut |e| {
+            if *e == Expr::Local(local) {
+                *e = Expr::This;
+            }
+        });
+    }
 }
 
 /// `awaiter.GetResult()` as `await task`, for the task the awaiter was
@@ -1168,6 +1293,24 @@ fn fold_iterator_tries(stmts: &mut Vec<Stmt>, finally_bodies: &HashMap<String, V
             }
         }
     }
+}
+
+/// The locals `default` of a value type is stored in. The compiler lets go
+/// of a value that way, and where the source reads it afterwards the store
+/// is dropped all the same: it reads the zero of its declaration instead.
+fn set_to_default(stmts: &[Stmt]) -> HashSet<crate::assigned::Place> {
+    let mut found = HashSet::new();
+    for stmt in stmts {
+        stmt.walk_exprs(&mut |e| {
+            if let Expr::Assign(target, value) = e
+                && let Expr::Local(local) = target.as_ref()
+                && matches!(value.as_ref(), Expr::Default(_))
+            {
+                found.insert(crate::assigned::Place::Local(*local));
+            }
+        });
+    }
+    found
 }
 
 /// A hoisted local set to `null` right before a `yield break` or at the end

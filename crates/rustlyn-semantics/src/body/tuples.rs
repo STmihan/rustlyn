@@ -117,6 +117,17 @@ impl BodyBinder<'_> {
         mut effects: Vec<BoundExpression>,
         span: TextSpan,
     ) -> Option<BoundExpression> {
+        if super::own_type::waits_for_a_type(&value) {
+            let at = value.span;
+            let before = self.body.diagnostics.len();
+            self.with_a_type(value);
+            if self.body.diagnostics.len() > before {
+                self.report(ErrorCode::ErrDeconstructRequiresExpression, at, &[]);
+                self.report_untyped_targets(targets.as_deref().unwrap_or_default());
+            }
+            self.declare_left_behind(target);
+            return None;
+        }
         let taken_apart =
             targets.and_then(|mut targets| self.take_apart(target, &mut targets, value, span));
         let Some(taken_apart) = taken_apart else {
@@ -314,6 +325,7 @@ impl BodyBinder<'_> {
         span: TextSpan,
     ) -> Option<BoundExpression> {
         if is_value_conditional(&value) {
+            self.type_by_value(targets, &value.ty);
             return self.take_apart_branches(syntax, targets, value, span);
         }
         // `(x, y) = (1, 2)`: a tuple literal on the right is converted
@@ -322,6 +334,30 @@ impl BodyBinder<'_> {
         // evaluating it. Anything else converts only once taken apart.
         let value = self.fix_tuple_literal(targets, value);
         self.take_apart_in_phases(syntax, targets, value, span)
+    }
+
+    /// Gives each `var` the type the whole conditional has for it: neither
+    /// branch says on its own what `y` is in `var (x, y) = flag ? (1, null) :
+    /// Pair()`.
+    fn type_by_value(&self, targets: &mut [Target], ty: &Type) {
+        let Some(types) = self
+            .binder
+            .tuple_elements(ty)
+            .filter(|types| types.len() == targets.len())
+        else {
+            return;
+        };
+        for (target, ty) in targets.iter_mut().zip(types) {
+            match target {
+                Target::Nested { targets, .. } => self.type_by_value(targets, &ty),
+                Target::Declare { written, .. } | Target::Discard { written }
+                    if written.is_none() && !ty.is_error() && !matches!(ty, Type::Null) =>
+                {
+                    *written = Some(ty);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// `(x, y) = flag ? (1, 2) : default` takes each branch apart on its own
@@ -344,9 +380,27 @@ impl BodyBinder<'_> {
         else {
             return self.take_apart_in_phases(syntax, targets, value, span);
         };
-        let consequence = self.take_apart_branches(syntax, targets, *consequence, span)?;
-        let alternative = self.take_apart_branches(syntax, targets, *alternative, span)?;
-        let ty = consequence.ty.clone();
+        // A branch that throws gives nothing to take apart: `(int x, string
+        // y) = found ? pair : throw new E()`.
+        let mut branch = |this: &mut Self, value: BoundExpression| {
+            if throws(&value) {
+                Some(value)
+            } else {
+                this.take_apart_branches(syntax, targets, value, span)
+            }
+        };
+        let mut consequence = branch(self, *consequence)?;
+        let mut alternative = branch(self, *alternative)?;
+        let ty = if throws(&consequence) {
+            alternative.ty.clone()
+        } else {
+            consequence.ty.clone()
+        };
+        for value in [&mut consequence, &mut alternative] {
+            if throws(value) {
+                value.ty = ty.clone();
+            }
+        }
         Some(BoundExpression::new(
             BoundExpressionKind::Conditional {
                 condition,
@@ -627,25 +681,36 @@ impl BodyBinder<'_> {
                 value.span,
                 &[&shown, &targets.len().to_string()],
             );
-            for target in targets {
-                if let Target::Declare {
+            self.report_untyped_targets(targets);
+        }
+        None
+    }
+
+    /// CS8130 on each `var` whose type was to come from a value that cannot
+    /// be taken apart.
+    fn report_untyped_targets(&mut self, targets: &[Target]) {
+        for target in targets {
+            match target {
+                Target::Declare {
                     designation,
                     written: None,
                     ..
-                } = target
-                    && let Some(token) = designation
+                } => {
+                    if let Some(token) = designation
                         .child_tokens()
                         .find(|token| token.kind() == SyntaxKind::IdentifierToken)
-                {
-                    self.report(
-                        ErrorCode::ErrTypeInferenceFailedForImplicitlyTypedDeconstructionVariable,
-                        token.span(),
-                        &[token.value_text()],
-                    );
+                    {
+                        self.report(
+                            ErrorCode::ErrTypeInferenceFailedForImplicitlyTypedDeconstructionVariable,
+                            token.span(),
+                            &[token.value_text()],
+                        );
+                    }
                 }
+                Target::Nested { targets, .. } => self.report_untyped_targets(targets),
+                _ => {}
             }
         }
-        None
     }
 
     /// `receiver.Deconstruct(out a, out b)`, or the extension's call with the
@@ -1653,6 +1718,15 @@ fn is_value_conditional(value: &BoundExpression) -> bool {
     matches!(&value.kind, BoundExpressionKind::Conditional { consequence, alternative, .. }
         if !matches!(consequence.kind, BoundExpressionKind::RefArgument { .. })
             && !matches!(alternative.kind, BoundExpressionKind::RefArgument { .. }))
+}
+
+/// Whether a value is a `throw`, whatever type it was converted to.
+fn throws(value: &BoundExpression) -> bool {
+    match &value.kind {
+        BoundExpressionKind::Throw(_) => true,
+        BoundExpressionKind::Conversion { operand, .. } => throws(operand),
+        _ => false,
+    }
 }
 
 /// Whether evaluating an expression waits on an `await`: one inside a lambda

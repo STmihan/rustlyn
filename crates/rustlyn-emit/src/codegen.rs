@@ -108,6 +108,16 @@ pub(crate) enum Place {
         /// The receiver's type where the property is an extension block's
         /// (C# 14): what a generic block's accessors are instantiated for.
         extension_receiver: Option<Type>,
+        /// Set where a constructor writes a property with no setter whose
+        /// getter is written over `field`: it is read through the getter and
+        /// written to the field.
+        stored: Option<Token>,
+        /// The type parameter a static abstract property is reached through,
+        /// and the construction of the interface it is a member of.
+        constrained: Option<(SymbolId, Type)>,
+        /// The construction an indexer is a member of, where the receiver is
+        /// of a type parameter with several of its interface.
+        seen_as: Option<Type>,
     },
 }
 
@@ -252,6 +262,9 @@ pub(crate) struct BodyEmitter<'a, 'b> {
     /// The slot holding the class this method makes for its own variables
     /// when it starts, where it makes one: a lambda's or local function's.
     owned_slot: Option<u16>,
+    /// What would have been a state machine, had one been made for the body
+    /// being emitted: the member itself, or a closure of it.
+    unmade_machine: Option<MachineKey>,
     /// The spans of the scopes entered and not yet left, innermost last.
     entered: Vec<TextSpan>,
     /// Whether the display classes being set up leave `this` out for now:
@@ -587,6 +600,18 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             display: None,
             captures: Vec::new(),
             owned_slot: None,
+            unmade_machine: match &method.source {
+                MethodSource::Declared(member) => Some(MachineKey::Member(*member)),
+                MethodSource::Lambda { owner, index } => Some(MachineKey::Lambda {
+                    owner: *owner,
+                    index: *index,
+                }),
+                MethodSource::LocalFunction { owner, index } => Some(MachineKey::Function {
+                    owner: *owner,
+                    index: *index,
+                }),
+                _ => None,
+            },
             entered: Vec::new(),
             capture_loads: Vec::new(),
             iterator: None,
@@ -932,27 +957,29 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 }
             }
             MethodSource::StaticConstructor => this.emit_static_initializers(plan)?,
-            // `this` and every argument, as they came, to the member that
-            // answers for this one.
+            // `this`, where there is one, and every argument, as they came, to
+            // the member that answers for this one.
             MethodSource::Forwarding {
                 target,
                 implementation,
+                setter,
                 ..
             } => {
                 let target = match implementation {
                     Some(implementation) => {
                         let own = this.emitter.own_construction(plan.symbol);
-                        this.method_token_on(*implementation, own.as_ref())?
+                        this.forwarded_token(*implementation, own.as_ref(), *setter)?
                     }
                     None => *target,
                 };
-                let arguments = method.parameters.len();
-                for position in 0..=arguments {
+                let target = this.forwarded_instantiation(target, method)?;
+                let arguments = method.parameters.len() + usize::from(method.instance);
+                for position in 0..arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
                 }
                 let pushes = usize::from(!matches!(method.return_type, Type::Void));
                 this.stream
-                    .call_effect(Instruction::Call(target), arguments + 1, pushes);
+                    .call_effect(Instruction::Call(target), arguments, pushes);
             }
             // The same, to a base class's member: through its slot where it
             // has one, so that what overrides it further down answers.
@@ -980,6 +1007,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 });
                 let target = match setter {
                     None => this.method_token_on(*implementation, through.as_ref())?,
+                    Some(setter) if through.is_some() => {
+                        this.forwarded_token(*implementation, through.as_ref(), *setter)?
+                    }
                     Some(setter) => {
                         let planned = if *setter {
                             &this.emitter.setters
@@ -1010,8 +1040,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     && (modifiers.contains(Modifiers::VIRTUAL)
                         || modifiers.contains(Modifiers::ABSTRACT)
                         || modifiers.contains(Modifiers::OVERRIDE));
-                let arguments = method.parameters.len();
-                for position in 0..=arguments {
+                let target = this.forwarded_instantiation(target, method)?;
+                let arguments = method.parameters.len() + usize::from(method.instance);
+                for position in 0..arguments {
                     this.stream.emit(Instruction::LoadArgument(position as u16));
                 }
                 let pushes = usize::from(!matches!(method.return_type, Type::Void));
@@ -1020,7 +1051,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 } else {
                     Instruction::Call(target)
                 };
-                this.stream.call_effect(call, arguments + 1, pushes);
+                this.stream.call_effect(call, arguments, pushes);
             }
             // A written class constructor runs the field initializers first:
             // C# says they happen before its body, and there is only one
@@ -2925,6 +2956,17 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         self.emit_receiver(receiver)
     }
 
+    /// Whether a variable of this type holds its fields itself, so that a
+    /// field's address is an offset from the variable's.
+    ///
+    /// A `T` never does: only a class constraint gives it fields, so what
+    /// the variable holds is a reference to them. `is_value_type` answers
+    /// yes for that `T`, and an `ldflda` off the variable's own address
+    /// would write over the stack instead of the object.
+    fn stores_fields_inline(&self, ty: &Type) -> bool {
+        self.emitter.is_value_type(ty) && !matches!(ty, Type::TypeParameter(_))
+    }
+
     /// Whether an expression is a local the code may not assign, which a
     /// `using` or a `foreach` declares.
     fn is_readonly_local(&self, value: &BoundExpression) -> bool {
@@ -2970,7 +3012,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     && self.emitter.compilation.is_ref_readonly_field(*field))
                     || (!self.is_ref_field(*field)
                         && receiver.as_deref().is_some_and(|receiver| {
-                            self.emitter.is_value_type(&receiver.ty)
+                            self.stores_fields_inline(&receiver.ty)
                                 && (self.is_readonly_variable(receiver)
                                     || self.is_readonly_local(receiver))
                         }))
@@ -3240,7 +3282,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             BoundExpressionKind::Field {
                 receiver: Some(receiver),
                 field,
-            } if self.emitter.is_value_type(&receiver.ty) => {
+            } if self.stores_fields_inline(&receiver.ty) => {
                 let token = self.field_token_on(*field, Some(&receiver.ty))?;
                 let held = self.is_ref_field(*field);
                 self.address_of(receiver)?.map(|base| {
@@ -5140,7 +5182,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 // abstract getter, reached through the type parameter.
                 if receiver.as_deref().is_none_or(is_type_name)
                     && let Some((parameter, construction)) =
-                        self.static_abstract_property_constraint(*property)
+                        self.static_abstract_property_constraint(*property, receiver.as_deref())
                 {
                     let token = self.constrained_accessor(*property, &construction, false)?;
                     let constraint = self.emitter.type_token(&Type::TypeParameter(parameter))?;
@@ -5267,8 +5309,8 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 // The method was refused a state machine, or the `await` is
                 // somewhere the rewrite did not reach; the reason says which.
                 let refusal = self
-                    .owner
-                    .and_then(|owner| self.emitter.async_refusal(MachineKey::Member(owner)));
+                    .unmade_machine
+                    .and_then(|key| self.emitter.async_refusal(key));
                 return Err(EmitError::new(refusal.unwrap_or_else(|| {
                     format!(
                         "an `await` in a position the state machine does not reach{}",
@@ -5951,7 +5993,8 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 indexer,
                 arguments,
             } => {
-                let getter = self.emitter.read_accessor(*indexer, Some(&receiver.ty))?;
+                let (receiver, seen_as) = seen_through_constraint(receiver);
+                let getter = self.emitter.read_accessor(*indexer, Some(seen_as))?;
                 // A struct's indexer takes the address of its receiver and is
                 // called directly: `callvirt` on a value is not IL at all.
                 // A variable of a `T` that may be a class is kept as it was
@@ -6484,7 +6527,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             Some(S::Single) => Instruction::LoadElementR4,
             Some(S::Double) => Instruction::LoadElementR8,
             Some(S::String | S::Object) => Instruction::LoadElementRef,
-            _ if !matches!(element, Type::TypeParameter(_))
+            // A pointer is no value type to the language, and no object to
+            // the runtime either.
+            _ if !matches!(element, Type::TypeParameter(_) | Type::Pointer(_))
                 && element.is_reference_type(symbols) =>
             {
                 Instruction::LoadElementRef
@@ -6740,6 +6785,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // method of it, and whatever the call site named as a receiver is not
         // what it is called on: the class is where what it reads lives.
         let display_receiver = self.in_display(method);
+        let (receiver, seen_as) = match receiver.and_then(constrained_operand) {
+            Some(operand) => (Some(operand), receiver.map(|value| &value.ty)),
+            None => (receiver, None),
+        };
         let value_receiver = receiver
             .filter(|receiver| !is_type_name(receiver))
             .filter(|_| display_receiver.is_none());
@@ -6814,7 +6863,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // construction (§III.2.1), which is the only way to reach a static
         // virtual member.
         let constrained_static = if receiver.is_none_or(is_type_name) {
-            self.static_abstract_constraint(method)
+            self.static_abstract_constraint(method, receiver)
         } else {
             None
         };
@@ -6827,7 +6876,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         } else {
             None
         };
-        let through = receiver.map(|value| &value.ty).or(standing_in.as_ref());
+        let through = seen_as
+            .or(receiver.map(|value| &value.ty))
+            .or(standing_in.as_ref());
         let token = if let Some((_, construction)) = &constrained_type {
             self.constraint_member(method, construction)?
         } else if let Some((_, construction)) = &constrained_static {
@@ -6918,6 +6969,23 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             let target = self.instantiated(target, type_arguments)?;
             let constructor = self.delegate_constructor(delegate_type)?;
             self.push_holder(holder);
+            self.stream.emit(Instruction::LoadFunction(target));
+            self.stream
+                .call_effect(Instruction::NewObject(constructor), 2, 1);
+            return Ok(());
+        }
+        // `Func<int, U> f = U.Create;`: a static abstract method, whose
+        // address only the type argument can give.
+        if receiver.is_some_and(is_type_name)
+            && let Some((parameter, construction)) =
+                self.static_abstract_constraint(method, receiver)
+        {
+            let target = self.constraint_member(method, &construction)?;
+            let target = self.instantiated(target, type_arguments)?;
+            let constructor = self.delegate_constructor(delegate_type)?;
+            let constraint = self.emitter.type_token(&Type::TypeParameter(parameter))?;
+            self.stream.emit(Instruction::LoadNull);
+            self.stream.emit(Instruction::Constrained(constraint));
             self.stream.emit(Instruction::LoadFunction(target));
             self.stream
                 .call_effect(Instruction::NewObject(constructor), 2, 1);
@@ -7632,9 +7700,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 indexer,
                 arguments,
             } if matches!(self.emitter.type_of(*indexer), Type::ByRef(_)) => {
+                let (receiver, seen_as) = seen_through_constraint(receiver);
                 let getter = self
                     .emitter
-                    .property_accessor(*indexer, Some(&receiver.ty), false)?;
+                    .property_accessor(*indexer, Some(seen_as), false)?;
                 self.emit_receiver_for(receiver, *indexer)?;
                 for argument in arguments {
                     self.emit_expression(argument, true)?;
@@ -7699,10 +7768,13 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
     /// The width a reference to this type is read and written at.
     /// `this` as a value: the argument itself in a class, and what the
     /// argument points at in a struct, whose `this` is an address. A state
-    /// machine or display class made inside a struct keeps a copy.
+    /// machine or display class made inside a struct keeps a copy. The
+    /// method of a display class has that class for its `this`, whatever
+    /// the type around it is.
     pub(crate) fn push_this_value(&mut self) -> Result<(), EmitError> {
         self.stream.emit(Instruction::LoadArgument(0));
-        if self.instance && self.in_value_type {
+        let in_display = matches!(self.display, Some((_, DisplayAt::This)));
+        if self.instance && self.in_value_type && !in_display {
             let ty = self.self_type.clone();
             let kind = self.indirect_kind(&ty)?;
             self.stream.emit(Instruction::LoadIndirect(kind));
@@ -8830,6 +8902,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     Some(SpecialType::Int64 | SpecialType::UInt64) if source_unsigned => {
                         self.stream.emit(Instruction::ConvertU8);
                     }
+                    Some(SpecialType::UInt64) => self.stream.emit(Instruction::ConvertI8),
                     Some(SpecialType::Single | SpecialType::Double) if source_unsigned => {
                         self.stream.emit(Instruction::ConvertRUnsigned);
                         self.convert_number(target);
@@ -8861,6 +8934,15 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             match (source, destination) {
                 (Some(SpecialType::UInt32), Some(SpecialType::Int64 | SpecialType::UInt64)) => {
                     self.stream.emit(Instruction::ConvertU8);
+                    return Ok(());
+                }
+                // A signed integer widens by its sign whatever it becomes:
+                // `(ulong)(-2)` is `ulong.MaxValue - 1`.
+                (
+                    Some(SpecialType::SByte | SpecialType::Int16 | SpecialType::Int32),
+                    Some(SpecialType::UInt64),
+                ) => {
+                    self.stream.emit(Instruction::ConvertI8);
                     return Ok(());
                 }
                 (
@@ -10120,15 +10202,22 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 // constructor: there is no setter to call, and there was never
                 // meant to be one. The store goes to the field the property
                 // reads, which is what the language means by it.
+                let written = self.overridden_here(*property, receiver.as_deref());
                 if let Some(token) = self.backing_field_to_write(
-                    *property,
+                    written,
                     receiver.as_ref().map(|receiver| &receiver.ty),
-                )? {
+                )? && self.emitter.fields.contains_key(&written)
+                {
                     let owner =
-                        self.owner_reached(*property, receiver.as_deref().map(|value| &value.ty));
+                        self.owner_reached(written, receiver.as_deref().map(|value| &value.ty));
                     let receiver = receiver.as_deref().filter(|value| !is_type_name(value));
                     return self.field_place(token, receiver, owner);
                 }
+                let constrained = if receiver.as_deref().is_none_or(is_type_name) {
+                    self.static_abstract_property_constraint(*property, receiver.as_deref())
+                } else {
+                    None
+                };
                 let receiver_type = receiver.as_ref().map(|receiver| receiver.ty.clone());
                 let direct = receiver
                     .as_deref()
@@ -10148,6 +10237,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 };
                 let receiver_type = if extension { None } else { receiver_type };
                 let through = self.written_through(*property, &target.ty)?;
+                let stored = self.backing_field_to_write(written, receiver_type.as_ref())?;
                 Ok(Place::Property {
                     receiver,
                     arguments: Vec::new(),
@@ -10157,6 +10247,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     through,
                     direct,
                     extension_receiver,
+                    stored,
+                    constrained,
+                    seen_as: None,
                 })
             }
             BoundExpressionKind::IndexerAccess {
@@ -10165,6 +10258,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 arguments,
             } => {
                 let extension = self.emitter.is_extension_property(*indexer);
+                let (receiver, seen_as) = seen_through_constraint(receiver);
                 let held = if extension {
                     self.value_receiver(receiver, *indexer)?
                 } else {
@@ -10225,6 +10319,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     through,
                     direct: matches!(receiver.kind, BoundExpressionKind::Base),
                     extension_receiver: extension.then(|| receiver.ty.clone()),
+                    stored: None,
+                    constrained: None,
+                    seen_as: Some(seen_as.clone()).filter(|seen_as| *seen_as != receiver.ty),
                 })
             }
             // `t[Swap(ref t)..] = 42` through a `Slice` returning a
@@ -10322,6 +10419,40 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         }
     }
 
+    /// The property a store to `this.P` is to: the override the type being
+    /// emitted declares of a `P` with no setter, where it has one. A read
+    /// finds the override by dispatch, but a constructor writes its field.
+    fn overridden_here(&self, property: SymbolId, receiver: Option<&BoundExpression>) -> SymbolId {
+        let symbols = self.emitter.compilation.symbols();
+        let settable = |property: SymbolId| {
+            symbols
+                .get(property)
+                .as_property()
+                .is_none_or(|detail| detail.has_set || detail.has_init)
+        };
+        if settable(property)
+            || !receiver.is_some_and(|value| matches!(value.kind, BoundExpressionKind::This))
+        {
+            return property;
+        }
+        self.self_type
+            .symbol()
+            .and_then(|own| {
+                symbols
+                    .lookup(own, &symbols.get(property).name)
+                    .iter()
+                    .copied()
+                    .find(|candidate| {
+                        symbols
+                            .get(*candidate)
+                            .modifiers
+                            .contains(Modifiers::OVERRIDE)
+                            && !settable(*candidate)
+                    })
+            })
+            .unwrap_or(property)
+    }
+
     /// The backing field of a property that has no setter, which is where a
     /// store to it has to go.
     ///
@@ -10345,6 +10476,12 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         if detail.has_set || detail.has_init {
             return Ok(None);
         }
+        // `{ get => field; }` keeps its value in the field the binder
+        // declared for `field`.
+        let property = match detail.backing_field {
+            Some(field) if !self.emitter.fields.contains_key(&property) => field,
+            _ => property,
+        };
         if !self.emitter.fields.contains_key(&property) {
             return Ok(None);
         }
@@ -10400,6 +10537,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 property,
                 through,
                 extension_receiver,
+                seen_as,
                 ..
             } => {
                 self.push_property_receiver(receiver.as_ref(), receiver_type.as_ref());
@@ -10415,7 +10553,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 if through.is_some()
                     && let Ok(getter) = self.emitter.place_accessor(
                         *property,
-                        receiver_type.as_ref(),
+                        seen_as.as_ref().or(receiver_type.as_ref()),
                         extension_receiver.as_ref(),
                         false,
                     )
@@ -10764,24 +10902,24 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 through,
                 direct,
                 extension_receiver,
+                constrained,
+                seen_as,
                 ..
             } => {
                 // `T.Rw += 1`: the interface's static abstract accessor,
                 // reached through the type parameter like a read of it is.
-                if receiver.is_none()
-                    && through.is_none()
-                    && let Some((parameter, construction)) =
-                        self.static_abstract_property_constraint(*property)
+                if through.is_none()
+                    && let Some((parameter, construction)) = constrained
                 {
-                    let token = self.constrained_accessor(*property, &construction, false)?;
-                    let constraint = self.emitter.type_token(&Type::TypeParameter(parameter))?;
+                    let token = self.constrained_accessor(*property, construction, false)?;
+                    let constraint = self.emitter.type_token(&Type::TypeParameter(*parameter))?;
                     self.stream.emit(Instruction::Constrained(constraint));
                     self.stream.call_effect(Instruction::Call(token), 0, 1);
                     return Ok(());
                 }
                 let getter = self.emitter.place_accessor(
                     *property,
-                    receiver_type.as_ref(),
+                    seen_as.as_ref().or(receiver_type.as_ref()),
                     extension_receiver.as_ref(),
                     false,
                 )?;
@@ -10854,25 +10992,33 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 through,
                 direct,
                 extension_receiver,
+                stored,
+                constrained,
+                seen_as,
                 ..
             } => {
                 if let Some(kind) = through {
                     self.stream.emit(Instruction::StoreIndirect(*kind));
                     return Ok(());
                 }
-                if receiver.is_none()
-                    && let Some((parameter, construction)) =
-                        self.static_abstract_property_constraint(*property)
-                {
-                    let token = self.constrained_accessor(*property, &construction, true)?;
-                    let constraint = self.emitter.type_token(&Type::TypeParameter(parameter))?;
+                if let Some(field) = stored {
+                    self.stream.emit(if receiver.is_some() {
+                        Instruction::StoreField(*field)
+                    } else {
+                        Instruction::StoreStaticField(*field)
+                    });
+                    return Ok(());
+                }
+                if let Some((parameter, construction)) = constrained {
+                    let token = self.constrained_accessor(*property, construction, true)?;
+                    let constraint = self.emitter.type_token(&Type::TypeParameter(*parameter))?;
                     self.stream.emit(Instruction::Constrained(constraint));
                     self.stream.call_effect(Instruction::Call(token), 1, 0);
                     return Ok(());
                 }
                 let setter = self.emitter.place_accessor(
                     *property,
-                    receiver_type.as_ref(),
+                    seen_as.as_ref().or(receiver_type.as_ref()),
                     extension_receiver.as_ref(),
                     true,
                 )?;
@@ -11827,21 +11973,17 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // `I2<string, string>.E += h` names the construction the static
         // event is on, and there is nothing to load for that.
         if let Some(receiver) = receiver.filter(|_| !is_static) {
-            // A struct's accessor is called on the struct where it lives.
-            if self.emitter.is_value_type(&receiver.ty)
-                && !matches!(receiver.ty, Type::TypeParameter(_))
-            {
-                self.emit_member_receiver(receiver, event)?;
-            } else {
-                self.emit_expression(receiver, true)?;
-            }
+            // A struct's accessor is called on the struct where it lives,
+            // and a `T`'s through the address `constrained.` reads.
+            self.emit_member_receiver(receiver, event)?;
         }
         self.emit_expression(handler, true)?;
         // `T.E += h` where `T : I<T>` and `E` is a static abstract event: the
         // interface's accessor, reached through the type parameter.
         if is_static
             && receiver.is_none_or(is_type_name)
-            && let Some((parameter, construction)) = self.static_abstract_event_constraint(event)
+            && let Some((parameter, construction)) =
+                self.static_abstract_event_constraint(event, receiver)
             && let Some(accessor) = self
                 .emitter
                 .compilation
@@ -11883,6 +12025,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             matches!(receiver.kind, BoundExpressionKind::Base) || self.is_base_of(receiver)
         });
         let instruction = if instance && !through_base {
+            if let Some(ty @ Type::TypeParameter(_)) = &receiver_type {
+                let constraint = self.emitter.type_token(ty)?;
+                self.stream.emit(Instruction::Constrained(constraint));
+            }
             Instruction::CallVirtual(token)
         } else {
             Instruction::Call(token)
@@ -12137,7 +12283,11 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
     /// where T : IAdditionOperators<T, T, T>`, the `T` and that construction.
     /// The constraint may be inherited: `T : INumber<T>` reaches the same
     /// interface through what `INumber<T>` extends.
-    fn static_abstract_constraint(&self, method: SymbolId) -> Option<(SymbolId, Type)> {
+    fn static_abstract_constraint(
+        &self,
+        method: SymbolId,
+        on: Option<&BoundExpression>,
+    ) -> Option<(SymbolId, Type)> {
         let symbols = self.emitter.compilation.symbols();
         let symbol = symbols.get(method);
         let container = symbol.container?;
@@ -12156,14 +12306,18 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         {
             return None;
         }
-        self.constraint_naming(container)
+        self.constraint_naming(container, on)
     }
 
     /// The same for a static abstract or virtual property, whose accessor
     /// symbols exist only where the interface wrote a body for them: the
     /// property itself says it is static and abstract, or its accessors do
     /// where it was read from metadata.
-    fn static_abstract_property_constraint(&self, property: SymbolId) -> Option<(SymbolId, Type)> {
+    fn static_abstract_property_constraint(
+        &self,
+        property: SymbolId,
+        on: Option<&BoundExpression>,
+    ) -> Option<(SymbolId, Type)> {
         let symbols = self.emitter.compilation.symbols();
         let symbol = symbols.get(property);
         let container = symbol.container?;
@@ -12181,11 +12335,15 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         {
             return None;
         }
-        self.constraint_naming(container)
+        self.constraint_naming(container, on)
     }
 
     /// The same for a static abstract or virtual event.
-    fn static_abstract_event_constraint(&self, event: SymbolId) -> Option<(SymbolId, Type)> {
+    fn static_abstract_event_constraint(
+        &self,
+        event: SymbolId,
+        on: Option<&BoundExpression>,
+    ) -> Option<(SymbolId, Type)> {
         let symbols = self.emitter.compilation.symbols();
         let symbol = symbols.get(event);
         let container = symbol.container?;
@@ -12203,7 +12361,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         {
             return None;
         }
-        self.constraint_naming(container)
+        self.constraint_naming(container, on)
     }
 
     /// The accessor of a static abstract or virtual property as a
@@ -12224,8 +12382,28 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
 
     /// The type parameter in scope whose constraints include `container`,
     /// and the construction of it they name.
-    fn constraint_naming(&self, container: SymbolId) -> Option<(SymbolId, Type)> {
+    ///
+    /// `T : INumber<T>` and `U : INumber<U>` both do, and so may one `T :
+    /// IOne<int>, IOne<string>` twice: `on`, the type the member was reached
+    /// on, names the parameter and carries the construction as its type.
+    fn constraint_naming(
+        &self,
+        container: SymbolId,
+        on: Option<&BoundExpression>,
+    ) -> Option<(SymbolId, Type)> {
         let symbols = self.emitter.compilation.symbols();
+        let named = on.and_then(|on| match (&on.kind, &on.ty) {
+            (_, Type::TypeParameter(parameter)) => Some(*parameter),
+            (BoundExpressionKind::TypeExpression(symbol), _)
+                if symbols.get(*symbol).as_type_parameter().is_some() =>
+            {
+                Some(*symbol)
+            }
+            _ => None,
+        });
+        let construction = on
+            .map(|on| &on.ty)
+            .filter(|ty| ty.symbol() == Some(container));
         let mut candidates: Vec<SymbolId> = self.emitter.method_generics.clone();
         if let Some(site) = self
             .owner
@@ -12235,26 +12413,36 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             candidates.extend(detail.type_parameters.iter().copied());
         }
         candidates.extend(self.emitter.display_generics.iter().copied());
-        for parameter in candidates {
-            let mut pending: Vec<Type> = self.emitter.binder.base_types_of(parameter);
-            let mut seen = std::collections::HashSet::new();
-            while let Some(current) = pending.pop() {
-                if !seen.insert(current.clone()) {
-                    continue;
-                }
-                if current.symbol() == Some(container) {
-                    return Some((parameter, current));
-                }
-                let Some(declared) = current.symbol() else {
-                    continue;
-                };
-                let substitution = self.emitter.binder.type_substitution(&current);
-                for base in self.emitter.binder.base_types_of(declared) {
-                    pending.push(base.substitute(&substitution));
-                }
+        // Of several constructions the first is what the binder means where it
+        // names none.
+        let constructions = |parameter: SymbolId| {
+            self.emitter
+                .binder
+                .constructions_of(&Type::TypeParameter(parameter), container)
+        };
+        if let Some(parameter) = named {
+            let found = constructions(parameter);
+            let meant = construction.and_then(|construction| {
+                found
+                    .iter()
+                    .find(|ty| self.emitter.binder.identity_converts(construction, ty))
+            });
+            if let Some(ty) = meant.or(found.first()) {
+                return Some((parameter, ty.clone()));
             }
         }
-        None
+        let mut first = None;
+        for parameter in candidates {
+            for ty in constructions(parameter) {
+                if construction.is_none_or(|construction| {
+                    self.emitter.binder.identity_converts(construction, &ty)
+                }) {
+                    return Some((parameter, ty));
+                }
+                first.get_or_insert((parameter, ty));
+            }
+        }
+        first
     }
 
     /// The type a static abstract or virtual interface member is called on
@@ -12378,6 +12566,41 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             self.emitter.check_not_static_generic(method)?;
         }
         self.method_token(method)
+    }
+
+    /// The method, or the accessor of the property, a forwarding method calls
+    /// through a construction of the type that declares it.
+    fn forwarded_token(
+        &mut self,
+        implementation: SymbolId,
+        through: Option<&Type>,
+        setter: bool,
+    ) -> Result<Token, EmitError> {
+        let symbols = self.emitter.compilation.symbols();
+        if symbols.get(implementation).kind == SymbolKind::Property {
+            self.emitter
+                .property_accessor(implementation, through, setter)
+        } else {
+            self.method_token_on(implementation, through)
+        }
+    }
+
+    /// What a forwarding method calls: the method given, with the forwarder's
+    /// own type parameters for its type arguments where it is generic.
+    fn forwarded_instantiation(
+        &mut self,
+        target: Token,
+        forwarder: &MethodPlan,
+    ) -> Result<Token, EmitError> {
+        if forwarder.type_parameters.is_empty() {
+            return Ok(target);
+        }
+        let arguments: Vec<Type> = forwarder
+            .type_parameters
+            .iter()
+            .map(|parameter| Type::TypeParameter(*parameter))
+            .collect();
+        self.emitter.method_instantiation(target, &arguments)
     }
 
     /// The parameterless constructor of a type the language names by its
@@ -12656,6 +12879,31 @@ fn constant_condition(condition: &BoundExpression) -> Option<bool> {
 
 fn is_type_name(expression: &BoundExpression) -> bool {
     matches!(expression.kind, BoundExpressionKind::TypeExpression(_))
+}
+
+/// A receiver, and the type its member is looked up on: they differ where
+/// the binder said which construction of an interface a type parameter's
+/// value is taken for (see [`constrained_operand`]).
+fn seen_through_constraint(receiver: &BoundExpression) -> (&BoundExpression, &Type) {
+    (
+        constrained_operand(receiver).unwrap_or(receiver),
+        &receiver.ty,
+    )
+}
+
+/// The value of a type parameter behind a call's receiver that the binder
+/// made one of its interfaces, to say which construction the method is of:
+/// `t.M("")` on a `T : IOne<int>, IOne<string>`. The call is made on the
+/// variable, `constrained.`, and not on a box of what it holds.
+pub(crate) fn constrained_operand(receiver: &BoundExpression) -> Option<&BoundExpression> {
+    match &receiver.kind {
+        BoundExpressionKind::Conversion {
+            operand,
+            conversion: ConversionKind::Boxing,
+            written: false,
+        } if matches!(operand.ty, Type::TypeParameter(_)) => Some(operand),
+        _ => None,
+    }
 }
 
 /// Whether a type names a type parameter of some method other than this one.

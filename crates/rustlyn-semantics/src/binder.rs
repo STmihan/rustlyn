@@ -119,6 +119,9 @@ pub struct Binder<'a> {
     compilation: &'a Compilation,
     /// A file being edited, which the compilation has the old text of.
     speculation: Option<std::sync::Arc<Speculation>>,
+    /// Whether a body may ask what is obsolete or experimental: not while
+    /// that is being found out, from attributes whose arguments are bound.
+    knows_notices: bool,
     /// One ephemerally parsed tree for bulk scans (e.g. building the
     /// derivation map) that avoids populating `Trees`' LRU cache or
     /// `Compilation::imports` across tens of thousands of files.
@@ -385,6 +388,7 @@ impl<'a> Binder<'a> {
         Self {
             compilation,
             speculation: None,
+            knows_notices: true,
             ephemeral: None,
         }
     }
@@ -401,6 +405,7 @@ impl<'a> Binder<'a> {
         Self {
             compilation,
             speculation: None,
+            knows_notices: true,
             ephemeral: Some(EphemeralTree {
                 tree,
                 root,
@@ -415,6 +420,7 @@ impl<'a> Binder<'a> {
         Self {
             compilation,
             speculation: Some(std::sync::Arc::new(speculation)),
+            knows_notices: true,
             ephemeral: None,
         }
     }
@@ -1199,6 +1205,70 @@ impl<'a> Binder<'a> {
         self.static_imports(context, name).into_iter().next()
     }
 
+    /// The member `using static` makes of a name that is not called, unless
+    /// a place nearer than the `using` gives a type, a type parameter or a
+    /// namespace that name, or an alias beside it does (§12.8.4). With `using static Prelude;` above a `namespace N` that
+    /// has a class `Seq`, the `Seq` of `Seq.Empty` is the class, whatever
+    /// method `Prelude.Seq` there is. Only a generic method has type
+    /// arguments to be written.
+    #[must_use]
+    pub(crate) fn nearest_static_import(
+        &self,
+        context: &Context,
+        name: &str,
+        arity: usize,
+    ) -> Option<SymbolId> {
+        let symbols = self.compilation.symbols();
+        for scope in &context.scopes {
+            let nested = scope
+                .ty
+                .is_some_and(|ty| self.lookup_type_in_hierarchy(ty, name, arity, 0).is_some());
+            let parameter = arity == 0
+                && [scope.member, scope.ty].into_iter().flatten().any(|owner| {
+                    symbols
+                        .lookup(owner, name)
+                        .iter()
+                        .any(|id| symbols.get(*id).kind == SymbolKind::TypeParameter)
+                });
+            // An alias is asked before anything imported beside it.
+            let alias = arity == 0
+                && scope.imports.iter().any(
+                    |import| matches!(import, Import::Alias { name: alias, .. } if alias == name),
+                );
+            let declared = scope.namespace.is_some_and(|namespace| {
+                self.compilation
+                    .lookup_type_from(namespace, name, arity, context.tree)
+                    .is_some()
+                    || (arity == 0
+                        && symbols
+                            .lookup_namespace(namespace, name)
+                            .is_some_and(|found| {
+                                self.compilation.sees_namespace(found, context.tree)
+                            }))
+            });
+            if nested || parameter || declared || alias {
+                return None;
+            }
+            let imported = scope.imports.iter().find_map(|import| {
+                let Import::Static(ty) = import else {
+                    return None;
+                };
+                self.lookup_member(*ty, name).into_iter().find(|id| {
+                    let symbol = symbols.get(*id);
+                    symbol.modifiers.contains(Modifiers::STATIC)
+                        && (arity == 0
+                            || symbol
+                                .as_method()
+                                .is_some_and(|method| method.type_parameters.len() == arity))
+                })
+            });
+            if imported.is_some() {
+                return imported;
+            }
+        }
+        None
+    }
+
     /// All of them, which is what an overload set needs.
     #[must_use]
     pub fn static_imports(&self, context: &Context, name: &str) -> Vec<SymbolId> {
@@ -1328,6 +1398,7 @@ impl<'a> Binder<'a> {
         }
         let symbols = self.compilation.symbols();
         let mut found: Vec<SymbolId> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for scope in &context.scopes {
             let mut namespaces: Vec<SymbolId> = scope.namespace.into_iter().collect();
             let mut classes: Vec<SymbolId> = Vec::new();
@@ -1349,7 +1420,7 @@ impl<'a> Binder<'a> {
                         .get(container)
                         .container
                         .is_some_and(|namespace| namespaces.contains(&namespace));
-                if visible && !found.contains(method) {
+                if visible && seen.insert(*method) {
                     found.push(*method);
                 }
             }
@@ -1958,6 +2029,23 @@ impl<'a> Binder<'a> {
             Type::Error => None,
             ty => Some(ty),
         }
+    }
+
+    /// The binder that finds out what is obsolete or experimental, for the
+    /// attributes of one file.
+    pub(crate) fn before_notices(
+        compilation: &'a Compilation,
+        tree: usize,
+        root: SyntaxNode,
+    ) -> Self {
+        let mut binder = Self::with_ephemeral_tree(compilation, tree, root);
+        binder.knows_notices = false;
+        binder
+    }
+
+    /// Whether what is obsolete or experimental can be asked for.
+    pub(crate) const fn knows_notices(&self) -> bool {
+        self.knows_notices
     }
 
     /// Binds an attribute written on a declaration: which constructor of
@@ -3283,7 +3371,7 @@ fn identifier_text(node: &SyntaxNode) -> Option<String> {
 }
 
 /// How many type arguments a name was written with.
-fn type_argument_count(node: &SyntaxNode) -> usize {
+pub(crate) fn type_argument_count(node: &SyntaxNode) -> usize {
     node.child_of_kind(SyntaxKind::TypeArgumentList)
         .map_or(0, |list| {
             list.children()

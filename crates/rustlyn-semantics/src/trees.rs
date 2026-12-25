@@ -7,13 +7,15 @@
 //! signature to resolve, or a project-wide reference scan. Most files of a
 //! large project are never asked about in a session, and even when a bulk scan
 //! touches thousands of files, parsed trees live in a bounded sharded LRU cache
-//! so memory stays capped instead of growing to gigabytes.
+//! so memory stays capped instead of growing to gigabytes. Work on the whole
+//! program at once is the exception (see [`Trees::keep_all`]).
 //!
 //! Parsing is deterministic, so a tree re-parsed after eviction is identical
 //! to the tree the declarations were made from: the same text under the same
 //! options gives the same spans.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rustlyn_syntax::{LanguageVersion, ParseOptions, SyntaxTree, parse_with};
@@ -51,6 +53,30 @@ struct Shard {
 pub struct Trees {
     slots: Vec<Slot>,
     cache: Box<[Mutex<Shard>]>,
+    /// How many [`KeptTrees`] there are: none is evicted while there is one.
+    keeping: AtomicUsize,
+}
+
+/// While it lives, every tree parsed is kept: see [`Trees::keep_all`].
+#[must_use = "the trees are kept for as long as this lives"]
+#[derive(Debug)]
+pub struct KeptTrees<'a>(&'a Trees);
+
+impl Drop for KeptTrees<'_> {
+    fn drop(&mut self) {
+        if self.0.keeping.fetch_sub(1, Ordering::AcqRel) > 1 {
+            return;
+        }
+        let mut evicted = Vec::new();
+        for shard in &self.0.cache {
+            let mut shard = shard
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let beyond = shard.entries.len().saturating_sub(TREES_PER_SHARD);
+            evicted.extend(shard.entries.drain(..beyond).map(|(_, tree)| tree));
+        }
+        drop_trees_parallel(evicted);
+    }
 }
 
 impl Default for Trees {
@@ -58,6 +84,7 @@ impl Default for Trees {
         Self {
             slots: Vec::new(),
             cache: empty_cache(),
+            keeping: AtomicUsize::new(0),
         }
     }
 }
@@ -91,6 +118,7 @@ impl Trees {
         Self {
             slots,
             cache: empty_cache(),
+            keeping: AtomicUsize::new(0),
         }
     }
 
@@ -128,6 +156,7 @@ impl Trees {
         Self {
             slots,
             cache: empty_cache(),
+            keeping: AtomicUsize::new(0),
         }
     }
 
@@ -160,6 +189,7 @@ impl Trees {
                 })
                 .collect(),
             cache: empty_cache(),
+            keeping: AtomicUsize::new(0),
         }
     }
 
@@ -171,6 +201,22 @@ impl Trees {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
+    }
+
+    /// Keeps every tree that is parsed until what this returns is dropped,
+    /// and then as many as ever.
+    ///
+    /// Emitting a program, or binding all of it, comes back to the same files
+    /// over and over: to their signatures from every body that names them.
+    /// With more files than the cache holds each visit would parse the file
+    /// again, which takes several times as long as all the rest.
+    pub fn keep_all(&self) -> KeptTrees<'_> {
+        self.keeping.fetch_add(1, Ordering::AcqRel);
+        KeptTrees(self)
+    }
+
+    fn keeps_all(&self) -> bool {
+        self.keeping.load(Ordering::Acquire) > 0
     }
 
     /// Tree `index`, parsed into the bounded LRU cache if not already present.
@@ -207,7 +253,7 @@ impl Trees {
                 evicted = Some(parsed);
                 existing
             } else {
-                evicted = if shard.entries.len() >= TREES_PER_SHARD {
+                evicted = if shard.entries.len() >= TREES_PER_SHARD && !self.keeps_all() {
                     Some(shard.entries.remove(0).1)
                 } else {
                     None
@@ -222,9 +268,14 @@ impl Trees {
     }
 
     /// Tree `index`, reusing a pinned or cached tree if present, or parsing an
-    /// uncached ephemeral tree without mutating the LRU cache.
+    /// uncached ephemeral tree without mutating the LRU cache — unless all are
+    /// being kept.
     #[must_use]
     pub fn get_ephemeral(&self, index: usize) -> Option<SyntaxTree> {
+        // It will be asked for again.
+        if self.keeps_all() {
+            return self.get(index);
+        }
         let slot = self.slots.get(index)?;
         if let Some(tree) = &slot.pinned {
             return Some(tree.clone());
@@ -376,7 +427,11 @@ impl Trees {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { slots, cache }
+        Self {
+            slots,
+            cache,
+            keeping: AtomicUsize::new(0),
+        }
     }
 
     /// Every tree, parsing each that is not pinned or cached.
@@ -442,6 +497,34 @@ mod tests {
         let ephemeral = trees.get_ephemeral(0).expect("ephemeral tree 0");
         assert!(ephemeral.source().text().contains("C0"));
         assert!(!trees.is_parsed(0), "ephemeral read does not cache");
+    }
+
+    #[test]
+    fn every_tree_is_kept_while_the_whole_program_is_worked_on() {
+        let count = CACHE_SHARDS * TREES_PER_SHARD + 40;
+        let options = Arc::new(ParseOptions::default());
+        let sources = (0..count)
+            .map(|index| {
+                let text = format!("class C{index} {{ }}");
+                (SourceText::new("C.cs", text), options.clone())
+            })
+            .collect();
+        let trees = Trees::unparsed(sources);
+        let whole = trees.keep_all();
+        let nested = trees.keep_all();
+        for index in 0..count {
+            let _ = trees.get(index);
+        }
+        assert_eq!(trees.cached_count(), count);
+        drop(nested);
+        assert_eq!(
+            trees.cached_count(),
+            count,
+            "the outer one still holds them"
+        );
+        drop(whole);
+        assert_eq!(trees.cached_count(), CACHE_SHARDS * TREES_PER_SHARD);
+        assert!(trees.is_parsed(count - 1), "the last used stay");
     }
 
     #[test]

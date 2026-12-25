@@ -20,8 +20,10 @@
 //! 4. [`print`] names the locals, decides where each is declared, and
 //!    writes the text; [`members`] does the same for the declarations.
 
+pub mod assigned;
 pub mod closures;
 pub mod data;
+pub mod expression_trees;
 pub mod fit;
 pub mod int_switches;
 pub mod ir;
@@ -80,6 +82,8 @@ pub struct Decompiled<'a> {
     pub param_names: Vec<String>,
     /// Names the simplifier suggests for locals it made or renamed.
     pub local_hints: HashMap<u16, String>,
+    /// The variables the IL reads the zero of that it starts them with.
+    pub zeroed: std::collections::HashSet<assigned::Place>,
     /// Whether the method carries an `AsyncStateMachine` attribute.
     pub is_async: bool,
     /// Whether the constructor's base call has no arguments.
@@ -93,7 +97,20 @@ impl<'a> Decompiled<'a> {
         let mut printer =
             print::Printer::new(&self.ctx, self.param_names.clone(), &self.slot_types);
         printer.hints = self.local_hints.clone();
+        printer.zeroed = self.zeroed.clone();
         printer
+    }
+
+    /// The stack slots with their types, in the order they were made: what
+    /// is numbered after them comes out the same every time.
+    pub(crate) fn slots_in_order(&self) -> Vec<(u32, TypeSig)> {
+        let mut slots: Vec<_> = self
+            .slot_types
+            .iter()
+            .map(|(id, ty)| (*id, ty.clone()))
+            .collect();
+        slots.sort_unstable_by_key(|(id, _)| *id);
+        slots
     }
 
     /// The type a field token of this assembly belongs to.
@@ -332,11 +349,15 @@ pub fn decompile_body<'a>(
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
+    if resolver.assembly.heaps().string(method.number(3)) != ".cctor" {
+        closures::say_new_delegates(resolver, &mut stmts);
+    }
     let typer = simplify::Typer {
         ctx: &ctx,
         slot_types: &blocks.slot_types,
         extra_locals: std::cell::RefCell::new(Vec::new()),
         hints: std::cell::RefCell::new(HashMap::new()),
+        zeroed: std::cell::RefCell::new(assigned::read_unassigned(&stmts)),
     };
     simplify::simplify(&typer, &mut stmts);
     if debug {
@@ -345,14 +366,27 @@ pub fn decompile_body<'a>(
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
-    closures::inline(&typer, options, &mut stmts);
+    expression_trees::fold(&typer, &mut stmts);
+    // A state machine's own statements are in its `MoveNext`, and so is all
+    // the method declares.
+    let is_machine = [
+        "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
+        "System.Runtime.CompilerServices.IteratorStateMachineAttribute",
+        "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute",
+    ]
+    .iter()
+    .any(|name| resolver.has_attribute(Token::new(table::METHOD_DEF, method_row), name));
+    let whole = (options.depth == 0 && !is_machine).then_some(method_row);
+    closures::inline(&typer, options, whole, &mut stmts);
     if debug {
         eprintln!("-- closures");
         for stmt in &stmts {
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
+    let aside = expression_trees::set_aside(&mut stmts);
     simplify::simplify_final(&typer, &mut stmts);
+    expression_trees::put_back(&mut stmts, &aside);
     if debug {
         eprintln!("-- final");
         for stmt in &stmts {
@@ -365,6 +399,7 @@ pub fn decompile_body<'a>(
     simplify::retype_span_strings(&typer, &stmts, &mut retyped, &mut slot_types);
     simplify::retype_object_slots(&typer, &stmts, &mut slot_types);
     let local_hints = typer.hints.into_inner();
+    let zeroed = typer.zeroed.into_inner();
     let mut ctx = ctx;
     ctx.locals = retyped;
     if matches!(stmts.last(), Some(Stmt::Return(None))) {
@@ -372,6 +407,9 @@ pub fn decompile_body<'a>(
     }
     join_final_branches(&mut stmts);
     hoist_local_functions(&mut stmts);
+    if options.depth == 0 {
+        note_named_types(resolver, options, method_row, &stmts);
+    }
     let is_async = resolver.has_attribute(
         Token::new(table::METHOD_DEF, method_row),
         "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
@@ -384,11 +422,39 @@ pub fn decompile_body<'a>(
         stmts,
         param_names: param_names(resolver, method_row, sig.parameters.len()),
         local_hints,
+        zeroed,
         ctx,
         slot_types,
         is_async,
         base_call_is_trivial,
     })
+}
+
+/// Notes each nested type a body names: one the compiler made may otherwise
+/// be left out as folded away.
+fn note_named_types(resolver: Resolver<'_>, options: &Options, method_row: u32, stmts: &[Stmt]) {
+    let mut consumed = options.consumed.borrow_mut();
+    let mut note = |ty: &TypeSig| {
+        let token = match ty {
+            TypeSig::Class(token) | TypeSig::ValueType(token) => *token,
+            TypeSig::Generic { definition, .. } => match definition.as_ref() {
+                TypeSig::Class(token) | TypeSig::ValueType(token) => *token,
+                _ => return,
+            },
+            _ => return,
+        };
+        if token.table() == table::TYPE_DEF && resolver.enclosing_type(token.row()).is_some() {
+            consumed.named.insert((token.row(), method_row));
+        }
+    };
+    for stmt in stmts {
+        stmt.walk_exprs(&mut |expr| match expr {
+            ir::Expr::Field { field, .. } => note(&field.declaring),
+            ir::Expr::New { ctor, .. } => note(&ctor.declaring),
+            ir::Expr::TypeOf(ty) => note(ty),
+            _ => {}
+        });
+    }
 }
 
 /// A local function a pass moved into a block, with the statements it

@@ -203,6 +203,23 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
         **right = cast(TypeSig::Object, inner);
         return;
     }
+    // An operator on boxes is one `object` declares: without the box it is
+    // the number's.
+    if let Expr::Binary(op, left, right) = expr
+        && !matches!(op, BinOp::Coalesce | BinOp::LogicalAnd | BinOp::LogicalOr)
+        && (matches!(left.as_ref(), Expr::Box(..)) || matches!(right.as_ref(), Expr::Box(..)))
+        && ![&*left, &*right]
+            .iter()
+            .any(|side| typer.type_of(side) == Some(TypeSig::String))
+    {
+        for side in [left, right] {
+            if matches!(side.as_ref(), Expr::Box(..)) {
+                let boxed = std::mem::replace(side.as_mut(), Expr::Int(0));
+                **side = cast(TypeSig::Object, boxed);
+            }
+        }
+        return;
+    }
     // What is tested is a `bool`.
     match expr {
         Expr::Conditional(condition, ..) | Expr::Unary(crate::ir::UnOp::Not, condition) => {
@@ -237,6 +254,28 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
             enum_operand(typer, left, &b);
             return;
         }
+    }
+    // The sum of two of an enum, as a lifted `e + n` is compiled: C# adds a
+    // number to one.
+    if let Expr::Binary(BinOp::Add, left, right) = expr
+        && let (Some(a), Some(b)) = (
+            typer.type_of(left).map(dereferenced),
+            typer.type_of(right).map(dereferenced),
+        )
+        && typer.ctx.resolver.enum_underlying(&a).is_some()
+        && typer.ctx.resolver.enum_underlying(&b).is_some()
+    {
+        as_number(typer, right);
+        return;
+    }
+    // Bits of a `nint` and a `nuint`: C# wants one type for both.
+    if let Expr::Binary(BinOp::And | BinOp::Or | BinOp::Xor, left, right) = expr
+        && typer.type_of(left) == Some(TypeSig::IntPtr)
+        && typer.type_of(right) == Some(TypeSig::UIntPtr)
+    {
+        let inner = std::mem::replace(right.as_mut(), Expr::Int(0));
+        **right = cast(TypeSig::IntPtr, inner);
+        return;
     }
     if let Expr::Binary(
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor,
@@ -323,6 +362,8 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
             && matches!(op, crate::ir::Cmp::Eq | crate::ir::Cmp::Ne)
             && !matches!(left.as_ref(), Expr::Null)
             && !matches!(right.as_ref(), Expr::Null)
+            // The operator its constraint declares.
+            && !matches!(left.as_ref(), Expr::OperatorCast(..))
         {
             for side in [left, right] {
                 if !matches!(side.as_ref(), Expr::Cast(TypeSig::Object, _)) {
@@ -416,16 +457,21 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
             }
             return;
         }
-        let pair = (a == TypeSig::UInt64 && b == TypeSig::Int64)
-            || (a == TypeSig::Int64 && b == TypeSig::UInt64);
-        if !pair {
-            return;
-        }
+        // `nuint` and `nint` neither.
+        let (unsigned, signed) = match (&a, &b) {
+            (TypeSig::UInt64, TypeSig::Int64) | (TypeSig::Int64, TypeSig::UInt64) => {
+                (TypeSig::UInt64, TypeSig::Int64)
+            }
+            (TypeSig::UIntPtr, TypeSig::IntPtr) | (TypeSig::IntPtr, TypeSig::UIntPtr) => {
+                (TypeSig::UIntPtr, TypeSig::IntPtr)
+            }
+            _ => return,
+        };
         let to_unsigned = *unordered || matches!(op, crate::ir::Cmp::Eq | crate::ir::Cmp::Ne);
         let (from, to) = if to_unsigned {
-            (TypeSig::Int64, TypeSig::UInt64)
+            (signed, unsigned)
         } else {
-            (TypeSig::UInt64, TypeSig::Int64)
+            (unsigned, signed)
         };
         for side in [left, right] {
             if typer.type_of(side).as_ref() == Some(&from) {
@@ -446,7 +492,12 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
             target,
             value,
         ) => {
-            if let Some(ty) = typer.type_of(target).map(dereferenced) {
+            if let Some(ty) = typer
+                .type_of(target)
+                .map(dereferenced)
+                // A pointer is moved by a number.
+                .filter(|ty| !matches!(ty, TypeSig::Pointer(_)))
+            {
                 // `e += 1` on an enum adds a number.
                 let ty = match typer.ctx.resolver.enum_underlying(&ty) {
                     Some(underlying) if matches!(op, BinOp::Add | BinOp::Sub) => {
@@ -473,6 +524,33 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
             }
         }
         Expr::Assign(target, value) => {
+            // `ref T r = ref *p`: to IL a pointer is a reference already.
+            if let Some(TypeSig::ByRef(place)) = typer.type_of(target)
+                && !matches!(*place, TypeSig::Pointer(_))
+                && matches!(typer.type_of(value), Some(TypeSig::Pointer(_)))
+            {
+                let pointer = std::mem::replace(value.as_mut(), Expr::Int(0));
+                **value = Expr::unary(
+                    crate::ir::UnOp::AddressOf,
+                    Expr::unary(crate::ir::UnOp::Deref, pointer),
+                );
+                return;
+            }
+            // What a reference refers to, where its value is wanted.
+            if let Expr::Unary(crate::ir::UnOp::AddressOf, place) = value.as_mut()
+                && typer.type_of(target).is_some_and(|ty| {
+                    !matches!(
+                        ty,
+                        TypeSig::ByRef(_)
+                            | TypeSig::Pointer(_)
+                            | TypeSig::IntPtr
+                            | TypeSig::UIntPtr
+                    ) && typer.type_of(place).as_ref() == Some(&ty)
+                })
+            {
+                let place = std::mem::replace(place.as_mut(), Expr::Int(0));
+                **value = place;
+            }
             // A store through a `ref` or `out` parameter is of its element.
             if let Some(ty) = typer.type_of(target) {
                 let ty = match ty {
@@ -499,7 +577,7 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
                 && typer.ctx.resolver.is_interface(&method.declaring)
                 && let Some(ty) = typer.type_of(receiver)
                 && !typer.ctx.resolver.is_interface(&ty)
-                && (typer.ctx.resolver.implements_explicitly(&ty, &method.name)
+                && (typer.ctx.resolver.implements_explicitly(&ty, &method.name, Some(method))
                     // An array implements the collection interfaces
                     // explicitly.
                     || matches!(ty, TypeSig::Vector(_) | TypeSig::Array { .. }))
@@ -573,11 +651,13 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
                 && typer.ctx.resolver.is_interface(declaring)
                 && let Some(ty) = typer.type_of(receiver)
                 && !typer.ctx.resolver.is_interface(&ty)
-                && (typer
-                    .ctx
-                    .resolver
-                    .implements_explicitly(&ty, &format!("get_{name}"))
-                    || matches!(ty, TypeSig::Vector(_) | TypeSig::Array { .. }))
+                && (["get_", "set_", "add_"].iter().all(|accessor| {
+                    typer.ctx.resolver.implements_explicitly(
+                        &ty,
+                        &format!("{accessor}{name}"),
+                        None,
+                    )
+                }) || matches!(ty, TypeSig::Vector(_) | TypeSig::Array { .. }))
             {
                 let inner = std::mem::replace(receiver.as_mut(), Expr::Int(0));
                 **receiver = cast(declaring.clone(), inner);
@@ -652,6 +732,20 @@ fn pick_overload(
     param: &TypeSig,
 ) {
     let resolver = typer.ctx.resolver;
+    // A constant or a box given as an `object`, where its own type has an
+    // overload that C# would rather take.
+    if *param == TypeSig::Object {
+        let given = match arg {
+            Expr::Str(_) => Some(TypeSig::String),
+            Expr::Box(ty, _) => Some(ty.clone()),
+            _ => None,
+        };
+        if given.is_some_and(|ty| resolver.another_overload_takes(method, at, &ty)) {
+            let inner = std::mem::replace(arg, Expr::Int(0));
+            *arg = cast(TypeSig::Object, inner);
+            return;
+        }
+    }
     if arg.is_constant()
         || matches!(
             arg,

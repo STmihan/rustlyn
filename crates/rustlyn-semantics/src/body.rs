@@ -40,12 +40,14 @@ mod foreach;
 mod inference;
 mod instance_operators;
 mod interpolation;
+mod lambda_errors;
 mod lambdas;
 mod members;
 mod names;
 mod natural;
 mod operators;
 mod overloads;
+mod own_type;
 mod patterns;
 mod pointers;
 mod queries;
@@ -175,6 +177,9 @@ pub struct BodyBinder<'a> {
     /// Whether this binding is an editor's: a lambda no delegate took is
     /// bound all the same (see `recover_lambdas_in`).
     recover_lambdas: bool,
+    /// How many lambdas are being bound only to see what they return, one
+    /// inside another: what such a binding reports is thrown away.
+    probing: usize,
     /// Whether the call being resolved has one candidate to choose among, so
     /// that inferred type arguments breaking its constraints are an error to
     /// report on the call and not a reason to find no method at all.
@@ -217,6 +222,9 @@ struct LambdaFrame {
     /// What a `return` inside the lambda has to produce, which is the
     /// delegate's return type and not the enclosing method's.
     return_type: Type,
+    /// The task an `async` lambda makes around that, which is what its
+    /// delegate returns.
+    task_type: Option<Type>,
     captured: Vec<LocalId>,
     captured_parameters: Vec<SymbolId>,
     captures_this: bool,
@@ -445,9 +453,15 @@ impl Bound {
     }
 }
 
+/// A candidate, and which construction of the interface declaring it the call
+/// reaches it through, where the receiver has several: an `IBoth : IOne<int>,
+/// IOne<string>` has two `IOne<T>.M(T)`, told apart by nothing else. `None`
+/// is the construction the receiver's type alone leads to.
+type Seen = (SymbolId, Option<Type>);
+
 /// A candidate settled through its lambdas, ready to be committed to.
 struct ThroughLambdas {
-    candidate: SymbolId,
+    candidate: Seen,
     type_parameters: Vec<SymbolId>,
     /// The parameters with every type argument filled in.
     parameters: Vec<Type>,
@@ -494,6 +508,14 @@ struct Resolved {
     type_arguments: Vec<Type>,
     /// The same, as a substitution to apply to the signature.
     substitution: HashMap<SymbolId, Type>,
+    /// The construction the method is reached through; see [`Seen`].
+    through: Option<Type>,
+}
+
+impl Resolved {
+    fn seen(&self) -> Seen {
+        (self.method, self.through.clone())
+    }
 }
 
 impl<'a> BodyBinder<'a> {
@@ -552,6 +574,7 @@ impl<'a> BodyBinder<'a> {
             syntax_found: std::cell::RefCell::new(HashMap::new()),
             answers_read: std::cell::Cell::new(usize::MAX),
             recover_lambdas: false,
+            probing: 0,
             lenient_constraints: std::cell::Cell::new(false),
             lambda_guesses: HashMap::new(),
             local_references: Vec::new(),
@@ -1088,23 +1111,6 @@ fn member_parameters(symbols: &crate::symbol::Symbols, member: SymbolId) -> Opti
                 .as_property()
                 .map(|detail| detail.parameters.as_slice())
         })
-}
-
-/// Whether the call site already passed the array itself.
-fn passes_the_array(
-    binder: &Binder<'_>,
-    arguments: &[BoundExpression],
-    parameters: &[Type],
-) -> bool {
-    arguments.len() == parameters.len()
-        && arguments
-            .last()
-            .zip(parameters.last())
-            .is_some_and(|(argument, parameter)| {
-                // A lambda has no type yet, and is never the collection.
-                !matches!(argument.kind, BoundExpressionKind::UnboundLambda(_))
-                    && binder.converts_implicitly(&argument.ty, parameter)
-            })
 }
 
 /// Whether a type is a construction of a generic definition.

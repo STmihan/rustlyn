@@ -318,10 +318,21 @@ impl BodyBinder<'_> {
         {
             return None;
         }
+        // The group is of the methods that extend the receiver, of all that
+        // go by the name; where none does, they are what the error is about.
+        let extending: Vec<SymbolId> = extensions
+            .iter()
+            .copied()
+            .filter(|method| self.extends(*method, &receiver.ty))
+            .collect();
         Some(BoundExpression::new(
             BoundExpressionKind::MethodGroup {
                 receiver: Some(Box::new(receiver.clone())),
-                candidates: extensions,
+                candidates: if extending.is_empty() {
+                    extensions
+                } else {
+                    extending
+                },
             },
             Type::Error,
             span,
@@ -675,6 +686,67 @@ impl BodyBinder<'_> {
             self.this_type(),
             span,
         )))
+    }
+
+    /// Reports a property or an event that an interface or a type parameter
+    /// has twice (CS0229): of two constructions of one interface, or of two
+    /// interfaces neither of which hides the other's.
+    fn report_ambiguous_member(
+        &mut self,
+        found: SymbolId,
+        name: &str,
+        receiver: &Type,
+        at: TextSpan,
+    ) -> bool {
+        let is_value = |kind: SymbolKind| matches!(kind, SymbolKind::Property | SymbolKind::Event);
+        let symbols = self.binder.compilation().symbols();
+        let interface =
+            |symbol: SymbolId| symbols.get(symbol).type_kind() == Some(TypeKind::Interface);
+        let Some(container) = symbols
+            .get(found)
+            .container
+            .filter(|container| interface(*container))
+        else {
+            return false;
+        };
+        if !is_value(self.kind_of(found)) {
+            return false;
+        }
+        let constructions = self.binder.constructions_of(receiver, container);
+        let rival = match constructions.get(1) {
+            Some(second) => Some((found, second.clone())),
+            // The lookup stops at the first of them.
+            None => receiver
+                .symbol()
+                .map(|symbol| self.base_interfaces(symbol))
+                .unwrap_or_default()
+                .into_iter()
+                .flat_map(|base| symbols.lookup(base, name).iter().copied())
+                .find(|other| {
+                    *other != found
+                        && is_value(self.kind_of(*other))
+                        && self.of_unrelated_interfaces(found, *other)
+                })
+                .and_then(|other| {
+                    let container = symbols.get(other).container?;
+                    Some((other, self.binder.constructed_from(receiver, container)?))
+                }),
+        };
+        let Some((other, second)) = rival else {
+            return false;
+        };
+        let first = constructions.first().cloned().unwrap_or(Type::Error);
+        let display = |member: SymbolId, through: &Type| {
+            crate::checks::member_display(
+                self.binder.compilation(),
+                member,
+                &self.substitution_for(member, through),
+                None,
+            )
+        };
+        let (first, second) = (display(found, &first), display(other, &second));
+        self.report(ErrorCode::ErrAmbigMember, at, &[&first, &second]);
+        true
     }
 
     /// The receiver of a static member, as the type it names.
@@ -1078,6 +1150,9 @@ impl BodyBinder<'_> {
                     .or_else(|| members.first().copied())
             }
             && self.kind_of(found) != SymbolKind::NamedType
+            // Nor is anything but a method written with type arguments:
+            // `Change<V>.None` beside an event `Change` is the type's.
+            && (!generic || self.kind_of(found) == SymbolKind::Method)
         {
             self.body
                 .references
@@ -1106,7 +1181,14 @@ impl BodyBinder<'_> {
         }
 
         // `using static Math;` makes `Abs` a name in its own right.
-        if let Some(found) = self.binder.static_import(&self.context, &name) {
+        let imported = if self.invoked {
+            self.binder.static_import(&self.context, &name)
+        } else {
+            let arity = crate::binder::type_argument_count(node);
+            self.binder
+                .nearest_static_import(&self.context, &name, arity)
+        };
+        if let Some(found) = imported {
             self.body
                 .references
                 .insert(span, BoundSymbol::Declared(found));
@@ -1721,6 +1803,9 @@ impl BodyBinder<'_> {
             .insert(right.span(), BoundSymbol::Declared(found));
         self.check_static_access(found, &receiver, right);
         self.check_accessible(found, name, right.span());
+        if self.report_ambiguous_member(found, name, &receiver.ty, right.span()) {
+            return BoundExpression::error(span);
+        }
         let ty = if self.kind_of(found) == SymbolKind::NamedType {
             self.nested_construction(found, &receiver.ty, right)
         } else {
@@ -2113,30 +2198,27 @@ impl BodyBinder<'_> {
         generics: &[SymbolId],
     ) -> bool {
         let mut extended = self.resolve_extended(extended);
-        if !generics.is_empty() && !matches!(extended, Type::TypeParameter(_)) {
-            let mut inferred = HashMap::new();
-            self.infer_into(&extended, receiver, generics, &mut inferred);
-            // Where the receiver does not say what they all are, the block
-            // is judged as written, and the call says it cannot tell.
-            if generics
-                .iter()
-                .all(|generic| inferred.contains_key(generic))
-                && self.satisfies_constraints(generics, &inferred)
-            {
-                extended = extended.substitute(&inferred);
-            }
+        // Inference puts nothing else in the place of either of these.
+        if matches!(extended, Type::TypeParameter(_)) {
+            return true;
         }
         if extended.symbol() == receiver.symbol() && receiver.symbol().is_some() {
             return true;
         }
-        match extended {
-            Type::TypeParameter(_) => true,
-            Type::Error => false,
-            extended => {
-                self.binder.converts_implicitly(receiver, &extended)
-                    && self.receiver_converts(receiver, &extended)
+        if extended.is_error() || self.never_implements(receiver, &extended) {
+            return false;
+        }
+        if !generics.is_empty() {
+            let mut inferred = HashMap::new();
+            self.infer_into(&extended, receiver, generics, &mut inferred);
+            // One the receiver does not mention, the `B` of an
+            // `extension<A, B>(K<Op, A>)`, is left for the call to say.
+            if self.satisfies_constraints(generics, &inferred) {
+                extended = extended.substitute(&inferred);
             }
         }
+        self.binder.converts_implicitly(receiver, &extended)
+            && self.receiver_converts(receiver, &extended)
     }
 
     /// Of a method's type parameters, those its extension block (C# 14)
@@ -2156,8 +2238,14 @@ impl BodyBinder<'_> {
     }
 
     pub(super) fn resolve_extended(&self, extended: crate::symbol::TypeSyntaxRef) -> Type {
+        let compilation = self.binder.compilation();
+        if let Some(known) = compilation.cached_extended_type(extended.0) {
+            return known;
+        }
         let mut sink = Diagnostics::new();
-        self.binder.resolve_type_ref(extended, &mut sink)
+        let ty = self.binder.resolve_type_ref(extended, &mut sink);
+        compilation.cache_extended_type(extended.0, ty.clone());
+        ty
     }
 
     /// `x[i]` reaching an indexer an extension block (C# 14) declared for
@@ -2214,7 +2302,7 @@ impl BodyBinder<'_> {
         if unique
             && self
                 .certain_rival(
-                    resolved.method,
+                    &resolved.seen(),
                     &candidates,
                     &arguments,
                     &Type::Void,

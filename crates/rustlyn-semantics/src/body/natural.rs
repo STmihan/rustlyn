@@ -1198,7 +1198,7 @@ impl BodyBinder<'_> {
                     self.lambda_fits(value, &taken)
                 } else {
                     let (candidates, closed) = group.as_ref()?;
-                    self.group_fits(candidates, *closed, &taken)
+                    self.group_fits(candidates, *closed, &[], &taken)
                 };
                 if fits {
                     return Some((operator, taken));

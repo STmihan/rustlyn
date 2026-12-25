@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 use rustlyn_metadata::signature::TypeSig;
 use rustlyn_metadata::{Token, table};
 
+use crate::assigned::Place;
 use crate::ir::{BinOp, Body, Expr, Stmt};
-use crate::names::Resolver;
+use crate::names::{MethodRef, Resolver};
 use crate::simplify::Typer;
 use crate::{Options, decompile_body};
 
@@ -26,6 +27,10 @@ use crate::{Options, decompile_body};
 pub struct Consumed {
     pub methods: HashSet<u32>,
     pub types: HashSet<u32>,
+    /// The types of the compiler's a body still names once all that could be
+    /// was folded, with the method whose body it is: they are written however
+    /// little is left of them, if that method is.
+    pub named: HashSet<(u32, u32)>,
     /// The lifted methods being folded right now, so that one calling
     /// itself is folded once rather than without end.
     pub in_progress: HashSet<u32>,
@@ -55,13 +60,102 @@ impl Consumed {
     }
 }
 
-/// Folds the closures of a body back into lambdas.
-pub fn inline(typer: &Typer<'_, '_>, options: &Options, stmts: &mut Vec<Stmt>) {
+/// Says the type of a delegate made of a lambda where a member is called on
+/// it: `((Func<int>)(() => 1)).Method`. One of a type the compiler made up is
+/// said to be what declares the member, `Delegate`.
+fn say_receiver_type(resolver: Resolver<'_>, expr: &mut Expr) {
+    let (receiver, declaring) = match expr {
+        Expr::Call {
+            receiver: Some(receiver),
+            method,
+            ..
+        } => (receiver, &method.declaring),
+        Expr::Property {
+            receiver: Some(receiver),
+            declaring,
+            ..
+        } => (receiver, &*declaring),
+        _ => return,
+    };
+    let made = match receiver.as_ref() {
+        // The delegate kept in a field of the class the lambda is in.
+        Expr::Binary(BinOp::Coalesce, _, right) => match right.as_ref() {
+            Expr::Assign(_, value) => value.as_ref(),
+            _ => return,
+        },
+        other => other,
+    };
+    if let Expr::Delegate { ty, method, .. } = made
+        && method.name.contains(">b__")
+    {
+        let ty = if resolver.mentions_anonymous(ty) {
+            declaring.clone()
+        } else {
+            ty.clone()
+        };
+        let inner = std::mem::replace(receiver.as_mut(), Expr::Null);
+        **receiver = Expr::OperatorCast(ty, Box::new(inner));
+    }
+}
+
+/// Marks the delegates made anew of static methods, `new D(M)`.
+///
+/// C# 11 keeps the delegate `M` alone converts to and gives the same one the
+/// next time; what is made without a cache was asked for by `new`. The cached
+/// ones lose the mark when their cache is folded. An assembly with no caches
+/// is of an older compiler, and says nothing.
+pub fn say_new_delegates(resolver: Resolver<'_>, stmts: &mut [Stmt]) {
+    if !resolver.caches_method_groups() {
+        return;
+    }
+    for stmt in stmts {
+        stmt.map_exprs(&mut |expr| {
+            let Expr::Delegate { ty, target, method } = &*expr else {
+                return;
+            };
+            if target.is_some() || method.sig.instance || method.name.starts_with('<') {
+                return;
+            }
+            let ctor = MethodRef {
+                token: Token(0),
+                name: ".ctor".into(),
+                declaring: ty.clone(),
+                sig: rustlyn_metadata::signature::MethodSig {
+                    instance: true,
+                    arity: 0,
+                    returns: TypeSig::Void,
+                    returns_required: Vec::new(),
+                    parameters: vec![ty.clone()],
+                    parameters_required: vec![Vec::new()],
+                    sentinel: None,
+                    returns_modifiers: Vec::new(),
+                    parameters_modifiers: vec![Vec::new()],
+                },
+                type_args: Vec::new(),
+                out_params: Vec::new(),
+                param_names: Vec::new(),
+                param_defaults: Vec::new(),
+                is_extension: false,
+                is_virtual: false,
+            };
+            *expr = Expr::New {
+                ctor,
+                args: vec![expr.clone()],
+                initializer: Vec::new(),
+            };
+        });
+    }
+}
+
+/// Folds the closures of a body back into lambdas. `whole` is the method the
+/// body is all of: the local functions nothing in it calls are declared too.
+pub fn inline(typer: &Typer<'_, '_>, options: &Options, whole: Option<u32>, stmts: &mut Vec<Stmt>) {
     if options.depth > 4 || !options.lambdas {
         return;
     }
     let resolver = typer.ctx.resolver;
     promote_display_slots(typer, stmts);
+    stmts.retain(|stmt| !matches!(stmt, Stmt::Checked(body) if body.is_empty()));
     let mut pass = Pass {
         resolver,
         typer,
@@ -70,6 +164,7 @@ pub fn inline(typer: &Typer<'_, '_>, options: &Options, stmts: &mut Vec<Stmt>) {
         displays: HashMap::new(),
         aliases: HashMap::new(),
         local_functions: Vec::new(),
+        static_functions: HashSet::new(),
         next_lambda: 0,
         changed: false,
     };
@@ -77,7 +172,15 @@ pub fn inline(typer: &Typer<'_, '_>, options: &Options, stmts: &mut Vec<Stmt>) {
     pass.absorb_field_stores(stmts);
     pass.absorb_aliases(stmts);
     pass.rewrite(stmts);
-    let functions = std::mem::take(&mut pass.local_functions);
+    if let Some(method_row) = whole {
+        pass.uncalled_functions(method_row);
+    }
+    let mut functions = std::mem::take(&mut pass.local_functions);
+    for (row, function) in &mut functions {
+        if let Stmt::LocalFunction { declared, .. } = function {
+            declared.is_static |= pass.static_functions.contains(row);
+        }
+    }
     if !functions.is_empty() {
         // Declared at the end of the body, before its final `return`.
         let at = if matches!(stmts.last(), Some(Stmt::Return(None))) {
@@ -121,6 +224,9 @@ struct Pass<'p, 'c, 'a> {
     aliases: HashMap<u16, Expr>,
     /// Local functions folded back, by method row, in order of first call.
     local_functions: Vec<(u32, Stmt)>,
+    /// The local functions a delegate is cached of, which are the `static`
+    /// ones.
+    static_functions: HashSet<u32>,
     next_lambda: u32,
     changed: bool,
 }
@@ -307,6 +413,9 @@ impl Pass<'_, '_, '_> {
         }
         let ty = crate::stack::substitute(&field.ty, &field.declaring, &[]);
         let local = self.typer.new_local(ty);
+        // The IL starts a field with a zero, and may read it on a way C#
+        // cannot tell never happens.
+        self.typer.zeroed.borrow_mut().insert(Place::Local(local));
         let hint = field
             .name
             .trim_start_matches('<')
@@ -325,6 +434,8 @@ impl Pass<'_, '_, '_> {
     /// Rewrites field accesses and delegate constructions, everywhere.
     fn rewrite(&mut self, stmts: &mut [Stmt]) {
         for stmt in stmts.iter_mut() {
+            let resolver = self.resolver;
+            stmt.map_exprs_top_down(&mut |expr| say_receiver_type(resolver, expr));
             stmt.map_exprs(&mut |expr| self.rewrite_expr(expr));
         }
     }
@@ -356,15 +467,28 @@ impl Pass<'_, '_, '_> {
         {
             // `<>O.<0>__M ?? (<>O.<0>__M = M)`: a method group cached in a
             // class of its own, which goes with it.
+            let cached = match value.as_ref() {
+                Expr::New { args, .. } => match args.as_slice() {
+                    [made @ Expr::Delegate { .. }] => Some(made.clone()),
+                    _ => None,
+                },
+                made @ Expr::Delegate { .. } => Some(made.clone()),
+                _ => None,
+            };
             let method_group_cache = field.name.starts_with('<')
                 && field.name.contains(">__")
-                && matches!(value.as_ref(), Expr::Delegate { .. })
+                && cached.is_some()
                 && self.cache_class_row(&field.declaring).is_some();
             if field.name.starts_with("<>9__") || method_group_cache {
                 if method_group_cache && let Some(row) = self.cache_class_row(&field.declaring) {
                     self.options.consumed.borrow_mut().types.insert(row);
                 }
-                let value = (**value).clone();
+                if let Expr::Delegate { method, .. } = value.as_ref()
+                    && let Some(row) = self.own_method_row(method)
+                {
+                    self.static_functions.insert(row);
+                }
+                let value = cached.unwrap_or_else(|| (**value).clone());
                 *expr = value;
                 self.changed = true;
             }
@@ -518,6 +642,63 @@ impl Pass<'_, '_, '_> {
         }
     }
 
+    /// Declares the local functions of a method that nothing calls: lifted
+    /// out of it, they are found by its name alone.
+    fn uncalled_functions(&mut self, method_row: u32) {
+        let heaps = self.resolver.assembly.heaps();
+        let name_of = |row: u32| {
+            self.resolver
+                .assembly
+                .table(table::METHOD_DEF)
+                .row(row)
+                .map_or("", |method| heaps.string(method.number(3)))
+        };
+        let method_name = name_of(method_row);
+        let Some(owner) = self.resolver.method_owner(method_row) else {
+            return;
+        };
+        let own = self.resolver.methods_of(owner);
+        // Of two methods of one name, there is no telling whose it was.
+        if method_name.starts_with('<')
+            || own
+                .iter()
+                .filter(|(row, _)| name_of(*row) == method_name)
+                .count()
+                != 1
+        {
+            return;
+        }
+        let prefix = format!("<{method_name}>g__");
+        let mut found: Vec<(u32, Option<u16>)> = own.iter().map(|(row, _)| (*row, None)).collect();
+        for (local, display) in &self.displays {
+            let methods = self.resolver.methods_of(*display);
+            found.extend(methods.iter().map(|(row, _)| (*row, Some(*local))));
+        }
+        found.retain(|(row, _)| {
+            name_of(*row).starts_with(&prefix)
+                && !self.options.consumed.borrow().methods.contains(row)
+                && self
+                    .resolver
+                    .method_ref(Token::new(table::METHOD_DEF, *row))
+                    .is_some_and(|method| {
+                        !method.sig.parameters.iter().any(|ty| {
+                            let ty = match ty {
+                                TypeSig::ByRef(inner) => inner.as_ref(),
+                                other => other,
+                            };
+                            self.display_row(ty).is_some()
+                        })
+                    })
+        });
+        found.sort_unstable();
+        found.dedup_by_key(|(row, _)| *row);
+        for (row, receiver) in found {
+            if let Some(name) = local_function_name(name_of(row)) {
+                self.changed |= self.local_function(row, &name, receiver, &[], &[]);
+            }
+        }
+    }
+
     /// Declares a lifted local function once, transplanting its body the
     /// way a lambda's is; says whether the call can be rewritten.
     fn local_function(
@@ -579,10 +760,14 @@ impl Pass<'_, '_, '_> {
         self.local_functions.push((method_row, Stmt::Break));
         let owner = self.resolver.method_owner(method_row).unwrap_or(0);
         let this_display = self.display_row(&self.resolver.declared_type_sig(owner));
+        let inner_slots = inner.slots_in_order();
         let mut stmts = inner.stmts;
         let mut locals: HashMap<u16, u16> = HashMap::new();
         for (at, ty) in inner.ctx.locals.iter().enumerate() {
             let local = self.typer.new_local(ty.clone());
+            if inner.zeroed.contains(&Place::Local(at as u16)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
             if let Some(hint) = inner.local_hints.get(&(at as u16)) {
                 self.typer.hints.borrow_mut().insert(local, hint.clone());
             }
@@ -596,6 +781,13 @@ impl Pass<'_, '_, '_> {
             .method_ref(Token::new(table::METHOD_DEF, method_row))
             .map(|method| method.out_params)
             .unwrap_or_default();
+        let mut declared =
+            crate::members::declared_of(self.resolver, method_row, &inner.ctx.generics);
+        let mut at = 0;
+        declared.params.retain(|_| {
+            at += 1;
+            !display_args.contains(&(at - 1))
+        });
         let mut arg_map: HashMap<u16, Expr> = HashMap::new();
         for (at, ty) in inner.ctx.params.iter().enumerate() {
             if display_args.contains(&at) {
@@ -627,8 +819,12 @@ impl Pass<'_, '_, '_> {
             outs.push(declared_outs.get(at).copied().unwrap_or(false));
         }
         let mut slots: HashMap<u32, u16> = HashMap::new();
-        for (id, ty) in &inner.slot_types {
-            slots.insert(*id, self.typer.new_local(ty.clone()));
+        for (id, ty) in inner_slots {
+            let local = self.typer.new_local(ty.clone());
+            if inner.zeroed.contains(&Place::Slot(id)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
+            slots.insert(id, local);
         }
         for stmt in &mut stmts {
             stmt.map_exprs(&mut |expr| match expr {
@@ -687,6 +883,7 @@ impl Pass<'_, '_, '_> {
                     .to_vec(),
                 params,
                 outs,
+                declared: Box::new(declared),
                 returns,
                 constraints: crate::members::constraint_clauses(
                     self.resolver,
@@ -784,12 +981,16 @@ impl Pass<'_, '_, '_> {
             .in_progress
             .remove(&method_row);
         let inner = inner?;
+        let inner_slots = inner.slots_in_order();
         let mut stmts = inner.stmts;
 
         // The lifted method's variables become the enclosing method's.
         let mut locals: HashMap<u16, u16> = HashMap::new();
         for (at, ty) in inner.ctx.locals.iter().enumerate() {
             let local = self.typer.new_local(in_method(ty));
+            if inner.zeroed.contains(&Place::Local(at as u16)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
             if let Some(hint) = inner.local_hints.get(&(at as u16)) {
                 self.typer.hints.borrow_mut().insert(local, hint.clone());
             }
@@ -806,8 +1007,12 @@ impl Pass<'_, '_, '_> {
             params.push(local);
         }
         let mut slots: HashMap<u32, u16> = HashMap::new();
-        for (id, ty) in &inner.slot_types {
-            slots.insert(*id, self.typer.new_local(in_method(ty)));
+        for (id, ty) in inner_slots {
+            let local = self.typer.new_local(in_method(&ty));
+            if inner.zeroed.contains(&Place::Slot(id)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
+            slots.insert(id, local);
         }
         let this_display = display.as_ref().map(|(row, _)| *row);
         let direct: HashMap<String, Expr> = display
@@ -895,6 +1100,11 @@ impl Pass<'_, '_, '_> {
             id,
             params,
             outs,
+            declared: Box::new(crate::members::declared_of(
+                self.resolver,
+                method_row,
+                &self.typer.ctx.generics,
+            )),
             body: Box::new(body),
         })
     }
@@ -954,6 +1164,43 @@ fn remove_display_constructions(stmts: &mut Vec<Stmt>, displays: &HashMap<u16, u
 /// A display instance the compiler kept on the stack is a local all the
 /// same: the pass follows locals.
 fn promote_display_slots(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
+    // One that only holds what a local does is that local.
+    let mut copies: HashMap<u32, Option<u16>> = HashMap::new();
+    for stmt in stmts.iter() {
+        stmt.walk_exprs(&mut |expr| {
+            if let Expr::Assign(target, value) = expr
+                && let Expr::Slot(id) = target.as_ref()
+            {
+                let held = match value.as_ref() {
+                    Expr::Local(local)
+                        if typer
+                            .type_of(value)
+                            .is_some_and(|ty| display_row(typer.ctx.resolver, &ty).is_some()) =>
+                    {
+                        Some(*local)
+                    }
+                    _ => None,
+                };
+                copies
+                    .entry(*id)
+                    .and_modify(|known| *known = None)
+                    .or_insert(held);
+            }
+        });
+    }
+    copies.retain(|_, held| held.is_some());
+    if !copies.is_empty() {
+        for stmt in stmts.iter_mut() {
+            stmt.map_exprs(&mut |expr| {
+                if let Expr::Slot(id) = expr
+                    && let Some(Some(local)) = copies.get(id)
+                {
+                    *expr = Expr::Local(*local);
+                }
+            });
+        }
+        drop_self_stores(stmts);
+    }
     let mut found: Vec<(u32, TypeSig)> = Vec::new();
     for stmt in stmts.iter() {
         stmt.walk_exprs(&mut |expr| {
@@ -972,7 +1219,13 @@ fn promote_display_slots(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
     }
     let locals: HashMap<u32, u16> = found
         .into_iter()
-        .map(|(id, ty)| (id, typer.new_local(ty)))
+        .map(|(id, ty)| {
+            let local = typer.new_local(ty);
+            if typer.zeroed.borrow().contains(&Place::Slot(id)) {
+                typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
+            (id, local)
+        })
         .collect();
     for stmt in stmts.iter_mut() {
         stmt.map_exprs(&mut |expr| {
@@ -982,6 +1235,25 @@ fn promote_display_slots(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
                 *expr = Expr::Local(*local);
             }
         });
+    }
+}
+
+/// Empties the stores `x = x` a slot made into the local it copied leaves.
+fn drop_self_stores(stmts: &mut [Stmt]) {
+    for stmt in stmts.iter_mut() {
+        if matches!(&*stmt, Stmt::Expr(Expr::Assign(target, value))
+            if target == value && matches!(target.as_ref(), Expr::Local(_)))
+        {
+            *stmt = Stmt::Checked(Vec::new());
+            continue;
+        }
+        for block in stmt.blocks_mut() {
+            block.retain(|stmt| {
+                !matches!(stmt, Stmt::Expr(Expr::Assign(target, value))
+                    if target == value && matches!(target.as_ref(), Expr::Local(_)))
+            });
+            drop_self_stores(block);
+        }
     }
 }
 

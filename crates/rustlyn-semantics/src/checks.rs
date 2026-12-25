@@ -77,6 +77,20 @@ impl Compilation {
     }
 }
 
+/// What an attribute is on, for telling whether it is there twice.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Attributed {
+    /// `[assembly: X]`, in whatever file of the assembly.
+    Assembly(u16),
+    /// A declaration in parts: the parts' attributes are one list.
+    Symbol(SymbolId),
+    /// A partial member, by the type it is in and how it is written: only one
+    /// of its parts is known as the symbol's.
+    Part(SymbolId, String),
+    /// Any other, by where it is.
+    Node(usize, u32, u32),
+}
+
 struct Checker<'a> {
     compilation: &'a Compilation,
     binder: Binder<'a>,
@@ -428,6 +442,7 @@ impl Checker<'_> {
         for tree in trees {
             self.attributes_in(tree);
             self.attribute_targets_in(tree);
+            self.duplicate_attributes_in(tree);
             self.pointers_in(tree);
             self.duplicate_modifiers_in(tree);
             self.misplaced_modifiers_in(tree);
@@ -471,7 +486,10 @@ impl Checker<'_> {
             let mut seen: Vec<String> = Vec::new();
             for token in declaration.child_tokens() {
                 let text = token.text().to_string();
-                if !MODIFIERS.contains(&text.as_str()) {
+                // `async Task async()` names the function so.
+                if token.kind() == SyntaxKind::IdentifierToken
+                    || !MODIFIERS.contains(&text.as_str())
+                {
                     continue;
                 }
                 if seen.contains(&text) {
@@ -639,6 +657,279 @@ impl Checker<'_> {
         }
     }
 
+    /// CS0579: an attribute given twice to one thing, where its class does
+    /// not allow that. The parts of a partial type or method, and the files
+    /// of an assembly, are looked at together.
+    fn duplicate_attributes_in(&mut self, tree: usize) {
+        let mut seen = std::collections::HashSet::new();
+        let mut repeated = Vec::new();
+        let here = self.attributes_of(tree);
+        // The files before this one that say something of the same things.
+        let mut earlier = std::collections::BTreeSet::new();
+        for (owner, ..) in &here {
+            match owner {
+                Attributed::Symbol(symbol) | Attributed::Part(symbol, _) => earlier.extend(
+                    self.compilation
+                        .symbols()
+                        .get(*symbol)
+                        .locations
+                        .iter()
+                        .map(|location| location.tree)
+                        .filter(|at| *at < tree),
+                ),
+                Attributed::Assembly(assembly) => {
+                    earlier.extend((self.compilation.corlib_trees..tree).filter(|at| {
+                        self.compilation.tree_assembly(*at) == *assembly
+                            && (crate::obsolete::says(self.compilation, *at, "[assembly:")
+                                || crate::obsolete::says(self.compilation, *at, "[module:"))
+                    }));
+                }
+                Attributed::Node(..) => {}
+            }
+        }
+        for before in earlier {
+            for (owner, target, class, _) in self.attributes_of(before) {
+                seen.insert((owner, target, class));
+            }
+        }
+        for (owner, target, class, name) in here {
+            if !seen.insert((owner, target, class)) && !self.allows_multiple(class) {
+                repeated.push(name);
+            }
+        }
+        for name in repeated {
+            let shown = attribute_display(&name);
+            self.report(
+                Location::new(tree, name.span()),
+                ErrorCode::ErrDuplicateAttribute,
+                &[&shown],
+            );
+        }
+    }
+
+    /// Every attribute of a file whose class is known: what it is on, which
+    /// part of that it is aimed at, its class and its name.
+    fn attributes_of(&self, tree: usize) -> Vec<(Attributed, String, SymbolId, SyntaxNode)> {
+        let Some(root) = self.binder.tree_root(tree) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for list in root
+            .descendants()
+            .filter(|node| node.kind() == SyntaxKind::AttributeList)
+        {
+            let Some(declaration) = list.parent() else {
+                continue;
+            };
+            let valid = attribute_locations(declaration);
+            let aimed = list
+                .child_of_kind(SyntaxKind::AttributeTargetSpecifier)
+                .and_then(|specifier| specifier.first_token())
+                .map(|token| token.value_text().to_string());
+            // One aimed at nothing the declaration has is not there at all.
+            if let (Some(aimed), Some(valid)) = (&aimed, &valid)
+                && !valid.contains(&aimed.as_str())
+            {
+                continue;
+            }
+            let target = aimed.unwrap_or_else(|| match declaration.kind() {
+                SyntaxKind::EventFieldDeclaration => "event".to_string(),
+                SyntaxKind::PropertyDeclaration => "property".to_string(),
+                SyntaxKind::Parameter => "param".to_string(),
+                _ => valid
+                    .and_then(|valid| valid.first().map(ToString::to_string))
+                    .unwrap_or_default(),
+            });
+            let owner = if declaration.kind() == SyntaxKind::CompilationUnit {
+                Attributed::Assembly(self.compilation.tree_assembly(tree))
+            } else {
+                self.partial_member(tree, declaration)
+                    .or_else(|| {
+                        self.binder
+                            .declared_symbol_at(tree, declaration)
+                            .map(Attributed::Symbol)
+                    })
+                    .unwrap_or_else(|| {
+                        let span = declaration.span();
+                        Attributed::Node(tree, span.start(), span.end())
+                    })
+            };
+            for attribute in list
+                .children()
+                .filter(|node| node.kind() == SyntaxKind::Attribute)
+            {
+                let Some(name) = attribute
+                    .children()
+                    .find(|child| child.kind().is_type_node())
+                else {
+                    continue;
+                };
+                let bound = self.binder.bind_attribute(tree, declaration, &attribute);
+                if let Some(bound) = bound
+                    && bound.constructor.is_some()
+                    && let Some(class) = bound.ty.symbol()
+                {
+                    found.push((owner.clone(), target.clone(), class, name));
+                }
+            }
+        }
+        found
+    }
+
+    /// What says that two parts are of one partial method or property: its
+    /// type, its name and its parameters' types as written.
+    fn partial_member(&self, tree: usize, declaration: &SyntaxNode) -> Option<Attributed> {
+        if !matches!(
+            declaration.kind(),
+            SyntaxKind::MethodDeclaration
+                | SyntaxKind::PropertyDeclaration
+                | SyntaxKind::IndexerDeclaration
+                | SyntaxKind::ConstructorDeclaration
+        ) || !declaration
+            .child_tokens()
+            .any(|token| token.text() == "partial")
+        {
+            return None;
+        }
+        let container = self
+            .binder
+            .declared_symbol_at(tree, declaration.parent()?)?;
+        let mut written = declaration
+            .child_tokens()
+            .filter(|token| token.kind() == SyntaxKind::IdentifierToken)
+            .last()
+            .map_or(String::new(), |token| token.value_text().to_string());
+        let generic = declaration
+            .child_of_kind(SyntaxKind::TypeParameterList)
+            .map_or(0, |list| list.children().count());
+        written.push_str(&format!("`{generic}"));
+        for parameter in declaration
+            .child_of_kind(SyntaxKind::ParameterList)
+            .or_else(|| declaration.child_of_kind(SyntaxKind::BracketedParameterList))
+            .into_iter()
+            .flat_map(|list| list.children())
+        {
+            let ty = parameter
+                .children()
+                .find(|child| child.kind().is_type_node());
+            written.push(',');
+            written.extend(ty.map(|ty| ty.text().split_whitespace().collect::<String>()));
+        }
+        Some(Attributed::Part(container, written))
+    }
+
+    /// Whether an attribute class may be given twice to one thing: what the
+    /// nearest `[AttributeUsage]` on it or on a class it is derived from
+    /// says of `AllowMultiple`.
+    fn allows_multiple(&self, class: SymbolId) -> bool {
+        let mut current = Some(class);
+        while let Some(class) = current {
+            if let Some(allowed) = self.own_allow_multiple(class) {
+                return allowed;
+            }
+            current = self
+                .binder
+                .base_class_of(class)
+                .and_then(|base| base.symbol());
+        }
+        false
+    }
+
+    fn own_allow_multiple(&self, class: SymbolId) -> Option<bool> {
+        if self.compilation.is_from_metadata(class) {
+            return self.compilation.loaded.allow_multiple.get(&class).copied();
+        }
+        // The attributes of the stand-in for the core library declare no
+        // usage; `Attribute` itself has none to declare.
+        if self.compilation.is_from_corlib(class) {
+            let is_attribute = self.compilation.symbols().get(class).name == "Attribute";
+            return Some(!is_attribute);
+        }
+        for (tree, span) in self.compilation.declaration_nodes(class) {
+            let Some(node) = self
+                .binder
+                .tree_root(*tree)
+                .and_then(|root| root.find_node(*span))
+            else {
+                continue;
+            };
+            for attribute in node
+                .children()
+                .filter(|child| child.kind() == SyntaxKind::AttributeList)
+                .flat_map(|list| list.children())
+                .filter(|child| child.kind() == SyntaxKind::Attribute)
+            {
+                let Some(bound) = self.binder.bind_attribute(*tree, &node, &attribute) else {
+                    continue;
+                };
+                // One that names no type, for want of a reference, may have
+                // said that it can be: nothing is held against it.
+                if bound.ty.is_error()
+                    && attribute
+                        .children()
+                        .find(|child| child.kind().is_type_node())
+                        .is_some_and(|name| {
+                            matches!(
+                                name.text().trim().rsplit(['.', ':']).next(),
+                                Some("AttributeUsage" | "AttributeUsageAttribute")
+                            )
+                        })
+                {
+                    return Some(true);
+                }
+                let symbols = self.compilation.symbols();
+                if bound
+                    .ty
+                    .symbol()
+                    .is_none_or(|ty| symbols.qualified_name(ty) != "System.AttributeUsageAttribute")
+                {
+                    continue;
+                }
+                return Some(bound.named.iter().any(|(member, value)| {
+                    symbols.get(*member).name == "AllowMultiple"
+                        && self.binder.folded(value) == Some(ConstantValue::Boolean(true))
+                }));
+            }
+        }
+        None
+    }
+
+    /// CS9211: `[Experimental("not an id")]`, at the id.
+    fn experimental_id(
+        &mut self,
+        tree: usize,
+        attribute: &SyntaxNode,
+        bound: &crate::bound::BoundAttribute,
+    ) {
+        let is_experimental = bound.ty.symbol().is_some_and(|class| {
+            self.compilation.symbols().qualified_name(class)
+                == crate::obsolete::EXPERIMENTAL_ATTRIBUTE
+        });
+        if !is_experimental {
+            return;
+        }
+        let Some(id) = bound.arguments.first() else {
+            return;
+        };
+        let valid = match self.binder.folded(id) {
+            Some(ConstantValue::String(text)) => rustlyn_syntax::is_valid_identifier(&text),
+            Some(ConstantValue::Null) => false,
+            _ => return,
+        };
+        if valid {
+            return;
+        }
+        let at = attribute
+            .child_of_kind(SyntaxKind::AttributeArgumentList)
+            .and_then(|list| list.child_of_kind(SyntaxKind::AttributeArgument))
+            .map_or(attribute.span(), |argument| argument.span());
+        self.report(
+            Location::new(tree, at),
+            ErrorCode::ErrInvalidExperimentalDiagID,
+            &[],
+        );
+    }
+
     fn attributes_in(&mut self, tree: usize) {
         let Some(root) = self.binder.tree_root(tree) else {
             return;
@@ -697,6 +988,7 @@ impl Checker<'_> {
                 {
                     self.attribute_argument(tree, value);
                 }
+                self.experimental_id(tree, &attribute, bound);
             }
             if name.kind() != SyntaxKind::IdentifierName {
                 continue;
@@ -2180,6 +2472,37 @@ fn attribute_locations(declaration: &SyntaxNode) -> Option<Vec<&'static str>> {
     })
 }
 
+/// An attribute's name as Roslyn words it: as written, without the type
+/// arguments of a generic one.
+fn attribute_display(name: &SyntaxNode) -> String {
+    match name.kind() {
+        SyntaxKind::GenericName => {
+            let commas = name
+                .child_of_kind(SyntaxKind::TypeArgumentList)
+                .map_or(0, |list| list.children().count().saturating_sub(1));
+            let own = name
+                .first_token()
+                .map_or(String::new(), |token| token.value_text().to_string());
+            format!("{own}<{}>", ",".repeat(commas))
+        }
+        SyntaxKind::QualifiedName | SyntaxKind::AliasQualifiedName => {
+            let dot = if name.kind() == SyntaxKind::QualifiedName {
+                "."
+            } else {
+                "::"
+            };
+            let parts: Vec<String> = name
+                .children()
+                .map(|part| attribute_display(&part))
+                .collect();
+            parts.join(dot)
+        }
+        _ => name
+            .first_token()
+            .map_or(String::new(), |token| token.value_text().to_string()),
+    }
+}
+
 fn is_virtual(modifiers: Modifiers) -> bool {
     if modifiers.contains(Modifiers::SEALED) {
         return false;
@@ -2282,6 +2605,88 @@ fn type_display(compilation: &Compilation, ty: SymbolId) -> String {
     )
 }
 
+/// The property or event a method is an accessor of, and which: `get`, `set`,
+/// `init`, `add` or `remove`.
+fn accessor_of(compilation: &Compilation, member: SymbolId) -> Option<(SymbolId, &'static str)> {
+    let symbols = compilation.symbols();
+    let symbol = symbols.get(member);
+    symbol.as_method()?;
+    let container = symbol.container?;
+    let word = |of: SymbolId| match &symbols.get(of).detail {
+        Detail::Property(detail) if detail.getter == Some(member) => Some("get"),
+        Detail::Property(detail) if detail.setter == Some(member) => Some("set"),
+        Detail::Event(detail) if detail.adder == Some(member) => Some("add"),
+        Detail::Event(detail) if detail.remover == Some(member) => Some("remove"),
+        _ => None,
+    };
+    if symbols.get(container).kind != SymbolKind::NamedType {
+        return word(container).map(|word| (container, word));
+    }
+    if !["get_", "set_", "add_", "remove_"]
+        .iter()
+        .any(|prefix| symbol.name.starts_with(prefix))
+    {
+        return None;
+    }
+    symbols
+        .get(container)
+        .members
+        .iter()
+        .find_map(|of| word(*of).map(|word| (*of, word)))
+}
+
+/// The operator a method named `op_Addition` declares: whether it is a
+/// `checked` one, and its token.
+fn operator_token(name: &str) -> Option<(&'static str, &'static str)> {
+    let name = name.strip_prefix("op_")?;
+    let (checked, name) = match name.strip_prefix("Checked") {
+        Some(name) => ("checked ", name),
+        None => ("", name),
+    };
+    let (name, assignment) = match name.strip_suffix("Assignment") {
+        Some(name) => (name, true),
+        None => (name, false),
+    };
+    let token = match (name, assignment) {
+        ("UnaryPlus" | "Addition", false) => "+",
+        ("UnaryNegation" | "Subtraction", false) => "-",
+        ("Multiply", false) => "*",
+        ("Division", false) => "/",
+        ("Modulus", false) => "%",
+        ("BitwiseAnd", false) => "&",
+        ("BitwiseOr", false) => "|",
+        ("ExclusiveOr", false) => "^",
+        ("LeftShift", false) => "<<",
+        ("RightShift", false) => ">>",
+        ("UnsignedRightShift", false) => ">>>",
+        ("Addition", true) => "+=",
+        ("Subtraction", true) => "-=",
+        ("Multiplication", true) => "*=",
+        ("Division", true) => "/=",
+        ("Modulus", true) => "%=",
+        ("BitwiseAnd", true) => "&=",
+        ("BitwiseOr", true) => "|=",
+        ("ExclusiveOr", true) => "^=",
+        ("LeftShift", true) => "<<=",
+        ("RightShift", true) => ">>=",
+        ("UnsignedRightShift", true) => ">>>=",
+        ("LogicalNot", false) => "!",
+        ("OnesComplement", false) => "~",
+        ("Increment", _) => "++",
+        ("Decrement", _) => "--",
+        ("True", false) => "true",
+        ("False", false) => "false",
+        ("Equality", false) => "==",
+        ("Inequality", false) => "!=",
+        ("LessThan", false) => "<",
+        ("GreaterThan", false) => ">",
+        ("LessThanOrEqual", false) => "<=",
+        ("GreaterThanOrEqual", false) => ">=",
+        _ => return None,
+    };
+    Some((checked, token))
+}
+
 /// A member as a diagnostic names it: `B<int>.M(int, ref string)`, with the
 /// type it belongs to read through `frame`.
 pub(crate) fn member_display(
@@ -2291,15 +2696,34 @@ pub(crate) fn member_display(
     owner: Option<&str>,
 ) -> String {
     let symbols = compilation.symbols();
+    member_display_by(compilation, member, frame, owner, &|ty| ty.display(symbols))
+}
+
+/// [`member_display`], with each type written the way `show` says.
+pub(crate) fn member_display_by(
+    compilation: &Compilation,
+    member: SymbolId,
+    frame: &Frame,
+    owner: Option<&str>,
+    show: &dyn Fn(&Type) -> String,
+) -> String {
+    let symbols = compilation.symbols();
     let binder = Binder::new(compilation);
     let symbol = symbols.get(member);
+    // `C.P.get`, by the property the accessor is of.
+    if let Some((of, word)) = accessor_of(compilation, member) {
+        let of = member_display_by(compilation, of, frame, owner, show);
+        return format!("{of}.{word}");
+    }
+    let kind = symbol.as_method().map(|detail| detail.method_kind);
     let owner = owner.map(str::to_string).or_else(|| {
+        // A local function is known by its own name.
+        if kind == Some(MethodKind::LocalFunction) {
+            return None;
+        }
         symbol.container.map(|container| {
             if symbols.get(container).kind == SymbolKind::NamedType {
-                binder
-                    .self_type(container)
-                    .substitute(frame)
-                    .display(symbols)
+                show(&binder.self_type(container).substitute(frame))
             } else {
                 symbols.get(container).name.clone()
             }
@@ -2318,7 +2742,7 @@ pub(crate) fn member_display(
                     _ => "",
                 };
                 let ty = binder.type_of(*parameter, &mut sink);
-                format!("{prefix}{}", ty.value().substitute(frame).display(symbols))
+                format!("{prefix}{}", show(&ty.value().substitute(frame)))
             })
             .collect::<Vec<_>>()
             .join(", ")
@@ -2331,6 +2755,20 @@ pub(crate) fn member_display(
                         || symbol.name.clone(),
                         |container| symbols.get(container).name.clone(),
                     )
+                }
+                MethodKind::Operator => operator_token(&symbol.name).map_or_else(
+                    || symbol.name.clone(),
+                    |(checked, token)| format!("operator {checked}{token}"),
+                ),
+                MethodKind::Conversion => {
+                    let mut sink = Diagnostics::new();
+                    let to = binder.type_of(member, &mut sink);
+                    let to = show(&to.value().substitute(frame));
+                    match symbol.name.as_str() {
+                        "op_Implicit" => format!("implicit operator {to}"),
+                        "op_CheckedExplicit" => format!("explicit operator checked {to}"),
+                        _ => format!("explicit operator {to}"),
+                    }
                 }
                 _ => symbol.name.clone(),
             };

@@ -123,11 +123,13 @@ pub(crate) enum MethodSource {
     /// `member`'s, the interface's. In a generic class the call names the
     /// method on the class's own construction, `implementation` being that
     /// method, since a `MethodDef` of a generic type cannot be called
-    /// directly.
+    /// directly — or the property, and `setter` which accessor of it; a generic method is called with the forwarder's own type
+    /// parameters.
     Forwarding {
         target: Token,
         member: SymbolId,
         implementation: Option<SymbolId>,
+        setter: bool,
     },
     /// A private method that implements an interface member the class lists
     /// by calling the member of a base class that C# picks to answer it,
@@ -530,6 +532,11 @@ struct ExplicitImpl {
     declaration: Declaration,
 }
 
+/// The bodies explicit implementations gave an interface member, each with
+/// the construction of the interface it names: by the type, the member and,
+/// of a property, whether it is the setter.
+type NamedAnswers = HashMap<(Token, SymbolId, Option<bool>), Vec<(Type, Token)>>;
+
 /// The interface member an explicit implementation answers, named the way it
 /// will have to be looked up once every type has a token.
 enum Declaration {
@@ -553,6 +560,9 @@ enum Declaration {
         through: Type,
     },
 }
+
+/// The bound body of each member asked for, or `None` where it has none.
+type Bodies = HashMap<SymbolId, Option<std::sync::Arc<BoundBody>>>;
 
 /// The state every part of emission shares.
 pub(crate) struct Emitter<'a> {
@@ -633,7 +643,7 @@ pub(crate) struct Emitter<'a> {
     /// stands behind because no source writes one.
     pub(crate) constructors: HashMap<SymbolId, Token>,
     /// Bound bodies, kept so that planning and emitting see the same tree.
-    bodies: HashMap<SymbolId, Option<std::sync::Arc<BoundBody>>>,
+    bodies: Bodies,
     /// The bodies being bound on other threads while the plan is made.
     ahead: Option<Ahead>,
     /// The method each lambda became, by the member it was written in and its
@@ -703,6 +713,10 @@ pub(crate) struct Emitter<'a> {
     /// complete: the interface it names may be planned after the type that
     /// implements it, so the token it needs does not exist yet.
     explicit_impls: Vec<ExplicitImpl>,
+    /// Which method a type wrote for an interface member by naming the
+    /// interface, by the type, the member and the accessor: a public member
+    /// of the same shape does not answer for it beside that one.
+    named_answers: NamedAnswers,
     /// The bodies that override with a narrower return type (C# 9), which
     /// carry `[PreserveBaseOverrides]`: an override of one of them further
     /// down then answers the base's slot too.
@@ -833,7 +847,10 @@ fn emit_assembly(
     library: bool,
     main_type: Option<&str>,
 ) -> Result<Emitted, EmitError> {
-    // Lowering and generating code walk each body as deep as it nests.
+    let _whole = compilation.trees().keep_all();
+    // Lowering and generating code walk each body as deep as it nests, here
+    // and in every other way of asking for them below: whoever asks may be
+    // on a main thread's one megabyte.
     rustlyn_semantics::parallel::deep(|| {
         emit_assembly_here(compilation, name, resources, library, main_type)
     })
@@ -864,11 +881,7 @@ fn emit_assembly_here(
         emitter.entry_point(&plans, main_type)?
     };
     emitter.write_rows(&plans, &bodies)?;
-    // Every body of the compilation is in there, and freeing tens of
-    // thousands of trees takes long enough to be worth doing beside the
-    // rest rather than before it.
-    let bodies_bound = std::mem::take(&mut emitter.bodies);
-    std::thread::spawn(move || drop(bodies_bound));
+    free_beside(std::mem::take(&mut emitter.bodies));
 
     let resources = embed_resources(&mut emitter.metadata, resources);
     let metadata = emitter.metadata.write(il_rva(emitter.mapped_data.len()));
@@ -883,6 +896,19 @@ fn emit_assembly_here(
         assembly,
         runtime_config: runtime_config(emitter.references.framework_major()),
     })
+}
+
+/// Frees the bodies on a thread of their own: every body of the compilation
+/// is in there, and freeing tens of thousands of trees takes long enough to
+/// be worth doing beside the rest rather than before it.
+///
+/// A tree is freed as deep as it nests, so the thread has the stack one that
+/// binds has. Where there is no room for another of those, the bodies are
+/// freed here, which is on such a stack already.
+fn free_beside(bodies: Bodies) {
+    let _ = std::thread::Builder::new()
+        .stack_size(rustlyn_semantics::parallel::STACK)
+        .spawn(move || drop(bodies));
 }
 
 /// The body of a method a survey could not write: it throws, saying which.
@@ -932,6 +958,15 @@ pub fn survey_with_resources(
     name: &str,
     resources: &[Resource],
 ) -> Result<(Emitted, Vec<(String, String)>), EmitError> {
+    let _whole = compilation.trees().keep_all();
+    rustlyn_semantics::parallel::deep(|| survey_here(compilation, name, resources))
+}
+
+fn survey_here(
+    compilation: &Compilation,
+    name: &str,
+    resources: &[Resource],
+) -> Result<(Emitted, Vec<(String, String)>), EmitError> {
     let mut emitter = Emitter::new(compilation, name, true);
 
     let planning = rustlyn_semantics::timing::phase("plan");
@@ -947,11 +982,7 @@ pub fn survey_with_resources(
     // A library has no entry point, and a survey is of a library.
     let entry_point = emitter.entry_point(&plans, None).unwrap_or(Token(0));
     emitter.write_rows(&plans, &bodies)?;
-    // Every body of the compilation is in there, and freeing tens of
-    // thousands of trees takes long enough to be worth doing beside the
-    // rest rather than before it.
-    let bodies_bound = std::mem::take(&mut emitter.bodies);
-    std::thread::spawn(move || drop(bodies_bound));
+    free_beside(std::mem::take(&mut emitter.bodies));
 
     let resources = embed_resources(&mut emitter.metadata, resources);
     let metadata = emitter.metadata.write(il_rva(emitter.mapped_data.len()));
@@ -993,6 +1024,16 @@ impl std::fmt::Debug for Incremental<'_> {
             .field("types", &self.plans.len())
             .field("il_bytes", &self.il.len())
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Incremental<'_> {
+    /// The trees it kept are freed as deep as they nest, and whoever lets go
+    /// of it may be on a small stack.
+    fn drop(&mut self) {
+        let bodies = std::mem::take(&mut self.emitter.bodies);
+        let async_bodies = std::mem::take(&mut self.emitter.async_bodies);
+        rustlyn_semantics::parallel::deep(move || drop((bodies, async_bodies)));
     }
 }
 
@@ -1048,6 +1089,14 @@ pub fn incremental_with<'a>(
     name: &str,
     options: IncrementalOptions,
 ) -> Result<Started<'a>, EmitError> {
+    rustlyn_semantics::parallel::deep(|| incremental_here(compilation, name, &options))
+}
+
+fn incremental_here<'a>(
+    compilation: &'a Compilation,
+    name: &str,
+    options: &IncrementalOptions,
+) -> Result<Started<'a>, EmitError> {
     let mut emitter = Emitter::new(compilation, name, true);
     emitter.struct_tails = options.struct_tails.clone();
     emitter.getter_only_setters = options.widen_for_patches;
@@ -1067,8 +1116,7 @@ pub fn incremental_with<'a>(
         let unity_owned = emitter.unity_object_fields();
         emitter.metadata.widen_for_patches(&unity_owned);
     }
-    let bodies_bound = std::mem::take(&mut emitter.bodies);
-    std::thread::spawn(move || drop(bodies_bound));
+    free_beside(std::mem::take(&mut emitter.bodies));
 
     let metadata = emitter.metadata.write(il_rva(emitter.mapped_data.len()));
     let assembly = crate::pe::write(&PeLayout {
@@ -1134,6 +1182,14 @@ impl<'a> Incremental<'a> {
     /// When a changed body needs something the plan did not make for it — a
     /// `dynamic` call site's container — and so only a full build will do.
     pub fn rebuild(
+        &mut self,
+        compilation: &'a Compilation,
+        changed: &[SymbolId],
+    ) -> Result<Rebuilt, EmitError> {
+        rustlyn_semantics::parallel::deep(|| self.rebuild_here(compilation, changed))
+    }
+
+    fn rebuild_here(
         &mut self,
         compilation: &'a Compilation,
         changed: &[SymbolId],
@@ -1231,6 +1287,10 @@ impl<'a> Incremental<'a> {
 /// Returns an error only when the plan itself cannot be made — when nothing
 /// can be attempted at all. A body that fails is counted, not returned.
 pub fn coverage(compilation: &Compilation, name: &str) -> Result<Coverage, EmitError> {
+    rustlyn_semantics::parallel::deep(|| coverage_here(compilation, name))
+}
+
+fn coverage_here(compilation: &Compilation, name: &str) -> Result<Coverage, EmitError> {
     let mut emitter = Emitter::new(compilation, name, true);
 
     let plans = emitter.plan()?;
@@ -1321,6 +1381,7 @@ impl<'a> Emitter<'a> {
             async_pending: Vec::new(),
             async_bodies: HashMap::new(),
             explicit_impls: Vec::new(),
+            named_answers: HashMap::new(),
             covariant_bodies: std::collections::HashSet::new(),
             display_pending: Vec::new(),
             closure_hosts: HashMap::new(),
@@ -3442,8 +3503,9 @@ impl Emitter<'_> {
             .add_custom_attribute(parent, ((constructor.0 & 0x00FF_FFFF) << 3) | 3, &blob);
     }
 
-    /// `params` on a lambda's parameter, which has no symbol to say so: the
-    /// same attribute a method's gets, read off the syntax.
+    /// `params`, `out`, `in` and `ref readonly` on a lambda's parameter, which
+    /// has no symbol to say so: the same flags and attributes a method's
+    /// gets, read off the syntax.
     fn mark_lambda_params(&mut self, method: Token, owner: SymbolId, index: usize) {
         let Some(body) = self.body_of(owner) else {
             return;
@@ -3459,23 +3521,36 @@ impl Emitter<'_> {
         };
         for (position, local) in lambda.parameters.iter().enumerate() {
             let local = &body.locals[local.0 as usize];
-            let is_params = root
-                .find_node(local.span)
-                .and_then(|node| {
-                    std::iter::once(node.clone())
-                        .chain(node.ancestors())
-                        .find(|it| it.kind() == SyntaxKind::Parameter)
-                })
-                .is_some_and(|parameter| {
-                    parameter
-                        .child_tokens()
-                        .any(|token| token.kind() == SyntaxKind::ParamsKeyword)
-                });
-            if is_params {
-                let param = self.metadata.param_token(method, position);
+            let Some(parameter) = root.find_node(local.span).and_then(|node| {
+                std::iter::once(node.clone())
+                    .chain(node.ancestors())
+                    .find(|it| it.kind() == SyntaxKind::Parameter)
+            }) else {
+                continue;
+            };
+            let says = |keyword: SyntaxKind| {
+                parameter
+                    .child_tokens()
+                    .any(|token| token.kind() == keyword)
+            };
+            let param = self.metadata.param_token(method, position);
+            let parent = ((param.0 & 0x00FF_FFFF) << 5) | 4;
+            if says(SyntaxKind::ParamsKeyword) {
+                self.mark_with(parent, params_attribute(&local.ty));
+            }
+            if says(SyntaxKind::OutKeyword) {
+                self.metadata.set_param_flags(param, param_attributes::OUT);
+            } else if says(SyntaxKind::InKeyword) {
+                self.metadata.set_param_flags(param, param_attributes::IN);
                 self.mark_with(
-                    ((param.0 & 0x00FF_FFFF) << 5) | 4,
-                    params_attribute(&local.ty),
+                    parent,
+                    "System.Runtime.CompilerServices.IsReadOnlyAttribute",
+                );
+            } else if says(SyntaxKind::RefKeyword) && says(SyntaxKind::ReadOnlyKeyword) {
+                self.metadata.set_param_flags(param, param_attributes::IN);
+                self.mark_with(
+                    parent,
+                    "System.Runtime.CompilerServices.RequiresLocationAttribute",
                 );
             }
         }
@@ -6776,7 +6851,8 @@ impl Emitter<'_> {
     }
 
     /// What `[DllImport]` on an `extern` method says: the library, the entry
-    /// point and the mapping flags, read off the attribute as written.
+    /// point and the mapping flags. Any of them may be a constant declared
+    /// elsewhere.
     ///
     /// `EntryPoint` defaults to the method's name; the calling convention is
     /// `Winapi` unless said otherwise; `CharSet`, `SetLastError` and
@@ -6786,102 +6862,55 @@ impl Emitter<'_> {
         if !symbols.get(method).modifiers.contains(Modifiers::EXTERN) {
             return None;
         }
-        let node = self.compilation.declaration_node(method)?;
-        let attribute = node
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::AttributeList)
-            .flat_map(|list| list.children().collect::<Vec<_>>())
-            .filter(|child| child.kind() == SyntaxKind::Attribute)
-            .find(|attribute| {
-                attribute
-                    .children()
-                    .next()
-                    .and_then(|name| last_identifier(&name))
-                    .is_some_and(|name| name == "DllImport" || name == "DllImportAttribute")
-            })?;
-        let arguments = attribute.child_of_kind(SyntaxKind::AttributeArgumentList)?;
-        let mut library = None;
-        let mut entry = symbols.get(method).name.clone();
-        let mut flags: u16 = 0x0100;
-        let mut preserve_sig = true;
-        for argument in arguments
-            .children()
-            .filter(|child| child.kind() == SyntaxKind::AttributeArgument)
-        {
-            let named = argument
-                .child_of_kind(SyntaxKind::NameEquals)
-                .and_then(|name| last_identifier(&name));
-            let Some(value) = argument
-                .children()
-                .find(|child| child.kind().is_expression())
-            else {
+        let attribute = self.bound_attribute_on(method, "DllImport")?;
+        let library = match self.binder.folded(attribute.arguments.first()?)? {
+            ConstantValue::String(library) => library,
+            _ => return None,
+        };
+        let mut import = DllImport {
+            library,
+            entry: symbols.get(method).name.clone(),
+            flags: 0x0100,
+            preserve_sig: true,
+        };
+        for (member, value) in &attribute.named {
+            let Some(value) = self.binder.folded(value) else {
                 continue;
             };
-            let text = || {
-                value
-                    .child_tokens()
-                    .next()
-                    .map(|token| token.value_text().trim_matches('"').to_string())
-            };
-            match named.as_deref() {
-                None => library = text(),
-                Some("EntryPoint") => {
-                    if let Some(name) = text() {
-                        entry = name;
-                    }
+            // Two of these say "yes" or "no" with a pair of bits, and saying
+            // nothing is neither.
+            match (symbols.get(*member).name.as_str(), value) {
+                ("EntryPoint", ConstantValue::String(entry)) => import.entry = entry,
+                ("SetLastError", ConstantValue::Boolean(true)) => import.flags |= 0x0040,
+                ("ExactSpelling", ConstantValue::Boolean(true)) => import.flags |= 0x0001,
+                ("PreserveSig", ConstantValue::Boolean(keeps)) => import.preserve_sig = keeps,
+                ("BestFitMapping", ConstantValue::Boolean(fits)) => {
+                    import.flags |= if fits { 0x0010 } else { 0x0020 };
                 }
-                Some("CharSet") => {
-                    flags |= match last_identifier(&value).as_deref() {
-                        Some("Ansi") => 0x0002,
-                        Some("Unicode") => 0x0004,
-                        Some("Auto") => 0x0006,
-                        _ => 0,
-                    }
+                ("ThrowOnUnmappableChar", ConstantValue::Boolean(throws)) => {
+                    import.flags |= if throws { 0x1000 } else { 0x2000 };
                 }
-                Some("CallingConvention") => {
-                    flags = (flags & !0x0700)
-                        | match last_identifier(&value).as_deref() {
-                            Some("Cdecl") => 0x0200,
-                            Some("StdCall") => 0x0300,
-                            Some("ThisCall") => 0x0400,
-                            Some("FastCall") => 0x0500,
-                            _ => 0x0100,
-                        };
-                }
-                Some("SetLastError") if value.kind() == SyntaxKind::TrueLiteralExpression => {
-                    flags |= 0x0040;
-                }
-                // Each of these says "yes" or "no" with a pair of bits, and
-                // saying nothing is neither.
-                Some("BestFitMapping") => {
-                    flags |= match value.kind() {
-                        SyntaxKind::TrueLiteralExpression => 0x0010,
-                        SyntaxKind::FalseLiteralExpression => 0x0020,
+                ("CharSet", value) => {
+                    import.flags |= match folded_integer(Some(value)) {
+                        Some(2) => 0x0002,
+                        Some(3) => 0x0004,
+                        Some(4) => 0x0006,
                         _ => 0,
                     };
                 }
-                Some("ThrowOnUnmappableChar") => {
-                    flags |= match value.kind() {
-                        SyntaxKind::TrueLiteralExpression => 0x1000,
-                        SyntaxKind::FalseLiteralExpression => 0x2000,
-                        _ => 0,
-                    };
-                }
-                Some("PreserveSig") if value.kind() == SyntaxKind::FalseLiteralExpression => {
-                    preserve_sig = false;
-                }
-                Some("ExactSpelling") if value.kind() == SyntaxKind::TrueLiteralExpression => {
-                    flags |= 0x0001;
+                // `Winapi`, `Cdecl`, `StdCall`, `ThisCall` and `FastCall` are
+                // 1 to 5 in the enumeration and in these bits.
+                ("CallingConvention", value) => {
+                    if let Some(convention @ 1..=5) = folded_integer(Some(value))
+                        && let Ok(convention) = u16::try_from(convention)
+                    {
+                        import.flags = (import.flags & !0x0700) | (convention << 8);
+                    }
                 }
                 _ => {}
             }
         }
-        Some(DllImport {
-            library: library?,
-            entry,
-            flags,
-            preserve_sig,
-        })
+        Some(import)
     }
 
     /// Writes the rows that give a method its unmanaged body.
@@ -7346,38 +7375,23 @@ impl Emitter<'_> {
         let Some(class) = self.types.get(&container).copied() else {
             return;
         };
-        let interfaces = self.answering.get(&container).cloned().unwrap_or_default();
-        let own: Vec<Type> = symbols
-            .get(method)
-            .as_method()
-            .map(|detail| {
-                detail
-                    .parameters
-                    .iter()
-                    .map(|parameter| self.type_of(*parameter))
-                    .collect()
-            })
-            .unwrap_or_default();
-        for interface in interfaces {
+        // Only what the type lists itself: the runtime takes a `MethodImpl`
+        // for an interface the type implements, and a class deriving from
+        // this one writes a method of its own that calls this one (see
+        // [`Self::plan_inherited_forwarders`]).
+        for interface in self.implemented_interfaces(container) {
             let Some(declared) = self.interface_member(method, &interface) else {
                 continue;
             };
             // `LocalDate` implements `IAdditionOperators<LocalDate, Period,
             // LocalDate>` and `IAdditionOperators<LocalDate, LocalTime,
             // LocalDateTime>` both: the operator whose parameters are the
-            // construction's is the one that answers for it.
-            let declared_parameters: Vec<Type> = symbols
-                .get(declared)
-                .as_method()
-                .map(|detail| {
-                    detail
-                        .parameters
-                        .iter()
-                        .map(|parameter| self.member_type(*parameter, &interface))
-                        .collect()
-                })
-                .unwrap_or_default();
-            if declared_parameters != own {
+            // construction's is the one that answers for it. One whose
+            // signature differs in an `in`'s modifier is answered through a
+            // forwarding method (see [`Self::plan_forwarders`]).
+            if !self.answers_exactly(method, declared, &interface)
+                || self.signature_modifiers_differ(declared, method)
+            {
                 continue;
             }
             let modifiers = symbols.get(declared).modifiers;
@@ -7415,8 +7429,8 @@ impl Emitter<'_> {
             return;
         };
         let own = self.type_of(property);
-        let interfaces = self.answering.get(&container).cloned().unwrap_or_default();
-        for interface in interfaces {
+        // Only what the type lists itself, as for the methods.
+        for interface in self.implemented_interfaces(container) {
             let Some(declared) = self.interface_member(property, &interface) else {
                 continue;
             };
@@ -7764,9 +7778,7 @@ impl Emitter<'_> {
         // property has to be virtual too, or the interface's call reaches
         // nothing, and final so that nothing can override it out from under
         // the interface.
-        let explicit = instance
-            .then(|| self.explicit_interface(property))
-            .flatten();
+        let explicit = self.explicit_interface(property);
         // An explicit implementation's property is `N.I.P` and its accessors
         // `N.I.get_P`, the interface written as Roslyn writes it.
         let (name, accessor_prefix, accessor_base) = match &explicit {
@@ -7785,7 +7797,7 @@ impl Emitter<'_> {
         };
         let accessor_flags = if interface && instance {
             interface_accessor(None)
-        } else if explicit.is_some() {
+        } else if instance && explicit.is_some() {
             method_attributes::PRIVATE
                 | method_attributes::FINAL
                 | method_attributes::VIRTUAL
@@ -7815,7 +7827,10 @@ impl Emitter<'_> {
             if detail.synthesized == Some(rustlyn_semantics::SynthesizedType::SystemType) {
                 flags |= method_attributes::HIDE_BY_SIG;
             }
-            if instance && self.implements_an_interface_property(property) {
+            if instance
+                && self.implements_an_interface_property(property)
+                && !self.needs_forwarder(property)
+            {
                 flags |= implementing_flags(modifiers);
             }
             flags
@@ -8120,13 +8135,16 @@ impl Emitter<'_> {
         // A method that implements an interface member has to sit in a slot
         // of its own and may not be overridden out of it, or the interface's
         // call would reach something else.
-        let explicit = instance.then(|| self.explicit_interface(method)).flatten();
+        // A static one answers for the interface it names and no other: that
+        // `Empty` of `IOther<C>` has the shape of `IThis<C>.Empty` says
+        // nothing, and two rows for one declaration do not load.
+        let explicit = self.explicit_interface(method);
         // A member of an interface is what C# 8 makes of what it wrote: a
         // slot of the interface's, abstract or with a body, or a method of
         // its own that nothing overrides.
         if interface && instance {
             flags = self.interface_member_flags(method, symbol.accessibility, explicit.is_some());
-        } else if explicit.is_some() {
+        } else if instance && explicit.is_some() {
             // An explicit implementation is private, sealed and in a slot of
             // its own: nothing may call it by name and nothing may override
             // it. The `MethodImpl` row is what connects it to the interface —
@@ -8135,6 +8153,12 @@ impl Emitter<'_> {
                 | method_attributes::FINAL
                 | method_attributes::VIRTUAL
                 | method_attributes::NEW_SLOT
+                | method_attributes::HIDE_BY_SIG;
+        } else if explicit.is_some() {
+            // A static one has no slot, and is private whatever it is: an
+            // operator is no public one of its type's.
+            flags = method_attributes::PRIVATE
+                | method_attributes::STATIC
                 | method_attributes::HIDE_BY_SIG;
         } else if !interface
             && instance
@@ -9440,6 +9464,14 @@ impl Emitter<'_> {
                         .overridden_method(symbol)
                         .and_then(|base| self.compilation.symbols().get(base).as_method())
                         .map(|detail| detail.type_parameters.clone()),
+                    // A forwarder's are named as the interface names them.
+                    MethodSource::Forwarding { member, .. }
+                    | MethodSource::InheritedForwarding { member, .. } => self
+                        .compilation
+                        .symbols()
+                        .get(member)
+                        .as_method()
+                        .map(|detail| detail.type_parameters.clone()),
                     _ => None,
                 };
                 for (number, own) in method.type_parameters.clone().iter().enumerate() {
@@ -9461,7 +9493,12 @@ impl Emitter<'_> {
                     // The constraint types are the overridden method's said
                     // in this one's terms: its `T` is what this class says
                     // the base class's `T` is.
-                    let written = self.write_constraints(owner, number as u16, *own)?;
+                    let through = match &method.source {
+                        MethodSource::InheritedForwarding { through, .. } => through.as_ref(),
+                        _ => None,
+                    };
+                    let written =
+                        self.write_constraints_through(owner, number as u16, *own, through)?;
                     if let Some(shape) = &shape {
                         self.mark_type_parameter_nullable(
                             owner,
@@ -9756,6 +9793,7 @@ impl Emitter<'_> {
         };
         let name = symbols.get(method).name.clone();
         let arity = detail.parameters.len();
+        let generic = detail.type_parameters.len();
         self.answering
             .get(&container)
             .map(Vec::as_slice)
@@ -9765,10 +9803,10 @@ impl Emitter<'_> {
             .any(|interface| {
                 symbols.lookup(interface, &name).iter().any(|candidate| {
                     self.is_interface_slot(*candidate)
-                        && symbols
-                            .get(*candidate)
-                            .as_method()
-                            .is_some_and(|member| member.parameters.len() == arity)
+                        && symbols.get(*candidate).as_method().is_some_and(|member| {
+                            member.parameters.len() == arity
+                                && member.type_parameters.len() == generic
+                        })
                 })
             })
     }
@@ -9783,6 +9821,29 @@ impl Emitter<'_> {
             && (self.compilation.is_from_metadata(member)
                 || modifiers.contains(Modifiers::VIRTUAL)
                 || modifiers.contains(Modifiers::ABSTRACT))
+    }
+
+    /// Whether a member of an interface is a static one a type answers for:
+    /// `static abstract` or `static virtual` (C# 11).
+    fn is_static_interface_slot(&self, member: SymbolId) -> bool {
+        let mut modifiers = self.compilation.interface_member_modifiers(member);
+        // A property read from metadata says it on its accessors.
+        if self.compilation.is_from_metadata(member) {
+            for accessor in self.accessors_of_member(member) {
+                modifiers.insert(self.compilation.symbols().get(accessor).modifiers);
+            }
+        }
+        modifiers.contains(Modifiers::STATIC)
+            && (modifiers.contains(Modifiers::ABSTRACT) || modifiers.contains(Modifiers::VIRTUAL))
+    }
+
+    /// Whether a member is static, a property or an event read from metadata
+    /// by its accessors.
+    fn is_static_member(&self, member: SymbolId) -> bool {
+        let symbols = self.compilation.symbols();
+        std::iter::once(member)
+            .chain(self.accessors_of_member(member))
+            .any(|member| symbols.get(member).modifiers.contains(Modifiers::STATIC))
     }
 
     /// How Roslyn writes an interface in the name of a member that
@@ -9909,13 +9970,70 @@ impl Emitter<'_> {
                 .as_parameter()
                 .map(|detail| detail.ref_kind)
         };
+        // `Find<TEq>(TEq)` of a class answers `Find<TOther>(TOther)` of the
+        // interface: each method has type parameters of its own.
+        let generics = |member: SymbolId| -> &[SymbolId] {
+            symbols
+                .get(member)
+                .as_method()
+                .map(|detail| detail.type_parameters.as_slice())
+                .unwrap_or_default()
+        };
+        let (own, others) = (generics(member), generics(declared));
+        let renamed: HashMap<SymbolId, Type> = others
+            .iter()
+            .zip(own)
+            .map(|(theirs, ours)| (*theirs, Type::TypeParameter(*ours)))
+            .collect();
+        let asked = |member: SymbolId| self.member_type(member, interface).substitute(&renamed);
         let (mine, theirs) = (parameters(member), parameters(declared));
-        seen(member) == self.member_type(declared, interface)
+        own.len() == others.len()
             && mine.len() == theirs.len()
+            && self.same_to_the_runtime(&seen(member), &asked(declared))
             && mine.iter().zip(&theirs).all(|(mine, theirs)| {
                 ref_kind(*mine) == ref_kind(*theirs)
-                    && seen(*mine) == self.member_type(*theirs, interface)
+                    && self.same_to_the_runtime(&seen(*mine), &asked(*theirs))
             })
+    }
+
+    /// The member a type declares itself that answers an interface's
+    /// `member` implicitly: of the same name, taking and giving back exactly
+    /// what it does through `interface`.
+    fn implicit_implementation(
+        &self,
+        class: SymbolId,
+        member: SymbolId,
+        interface: &Type,
+    ) -> Option<SymbolId> {
+        let symbols = self.compilation.symbols();
+        let wanted = symbols.get(member);
+        symbols
+            .lookup(class, &wanted.name)
+            .iter()
+            .copied()
+            .find(|candidate| {
+                let found = symbols.get(*candidate);
+                found.kind == wanted.kind
+                    && found.modifiers.contains(Modifiers::STATIC)
+                        == wanted.modifiers.contains(Modifiers::STATIC)
+                    && self.same_signature(*candidate, member)
+                    && self.answers_exactly(*candidate, member, interface)
+            })
+    }
+
+    /// Whether a type implements an interface's `member` explicitly:
+    /// `void I.M()` answers `I.M` and leaves the `M` of another interface,
+    /// and another overload of `I`'s, to a public `M`.
+    fn answered_explicitly(&self, class: SymbolId, member: SymbolId, interface: &Type) -> bool {
+        let symbols = self.compilation.symbols();
+        let suffix = format!(".{}", symbols.get(member).name);
+        symbols.get(class).members.iter().any(|other| {
+            symbols.get(*other).name.ends_with(&suffix)
+                && self
+                    .explicit_interface(*other)
+                    .is_some_and(|named| self.same_to_the_runtime(&named, interface))
+                && self.interface_member(*other, interface) == Some(member)
+        })
     }
 
     /// Whether two members could be the same member of the same type.
@@ -9948,7 +10066,24 @@ impl Emitter<'_> {
             && left_parameters
                 .iter()
                 .zip(&right_parameters)
-                .all(|(left, right)| same_shape(&self.type_of(*left), &self.type_of(*right)))
+                .all(|(left, right)| {
+                    self.could_be_same(&self.type_of(*left), &self.type_of(*right))
+                })
+    }
+
+    /// [`same_return`], where a tuple written `ValueTuple<A, B>` on one side
+    /// is the `(A, B)` of the other.
+    fn same_to_the_runtime(&self, left: &Type, right: &Type) -> bool {
+        same_return(left, right)
+            || (mentions_tuple(left) || mentions_tuple(right))
+                && same_return(&self.binder.canonical(left), &self.binder.canonical(right))
+    }
+
+    /// [`same_shape`], the same way.
+    fn could_be_same(&self, left: &Type, right: &Type) -> bool {
+        same_shape(left, right)
+            || (mentions_tuple(left) || mentions_tuple(right))
+                && same_shape(&self.binder.canonical(left), &self.binder.canonical(right))
     }
 
     /// Remembers that a body explicitly implements an interface member, to be
@@ -9972,6 +10107,10 @@ impl Emitter<'_> {
         let Some(class) = self.types.get(&container).copied() else {
             return;
         };
+        self.named_answers
+            .entry((class, declared, setter))
+            .or_default()
+            .push((interface.clone(), body));
         let declaration = match setter {
             None => Declaration::Method {
                 member: declared,
@@ -10134,7 +10273,7 @@ impl Emitter<'_> {
                 .collect();
             theirs = theirs.substitute(&renamed);
         }
-        if same_return(&self.type_of(member), &theirs) {
+        if self.same_to_the_runtime(&self.type_of(member), &theirs) {
             return false;
         }
         let Some(class) = self.types.get(&container).copied() else {
@@ -10211,6 +10350,23 @@ impl Emitter<'_> {
     /// `MethodImpl` row, now that every type has its token.
     fn write_method_impls(&mut self) -> Result<(), EmitError> {
         for pending in std::mem::take(&mut self.explicit_impls) {
+            let answered = match &pending.declaration {
+                Declaration::Method { member, interface } => Some((*member, interface, None)),
+                Declaration::Accessor {
+                    property,
+                    interface,
+                    setter,
+                } => Some((*property, interface, Some(*setter))),
+                Declaration::Override { .. } => None,
+            };
+            if let Some((member, interface, setter)) = answered
+                && let Some(named) = self.named_answers.get(&(pending.class, member, setter))
+                && named
+                    .iter()
+                    .any(|(of, body)| of == interface && *body != pending.body)
+            {
+                continue;
+            }
             let declaration = match &pending.declaration {
                 Declaration::Method { member, interface } => {
                     self.declared_method_token(*member, interface)
@@ -10418,7 +10574,7 @@ impl Emitter<'_> {
                             .any(|modifier| symbol.modifiers.contains(modifier))
                         && symbol.as_property().is_some_and(|detail| detail.has_get)
                         && self.same_signature(method, *candidate)
-                        && same_shape(&self.type_of(method), &self.type_of(*candidate))
+                        && self.could_be_same(&self.type_of(method), &self.type_of(*candidate))
                 })
             });
             if hides || accessor_hides {
@@ -10632,6 +10788,22 @@ impl Emitter<'_> {
         number: u16,
         parameter: SymbolId,
     ) -> Result<Vec<Option<rustlyn_semantics::TypeSyntaxRef>>, EmitError> {
+        self.write_constraints_through(owner, number, parameter, None)
+    }
+
+    /// The same for a type parameter of a method of a base class, in the
+    /// terms of a class that reaches the base as `through`: `where U :
+    /// IEq<T>` of `Base<T>` is `where U : IEq<int>` under `D : Base<int>`.
+    fn write_constraints_through(
+        &mut self,
+        owner: u32,
+        number: u16,
+        parameter: SymbolId,
+        through: Option<&Type>,
+    ) -> Result<Vec<Option<rustlyn_semantics::TypeSyntaxRef>>, EmitError> {
+        let substitution = through
+            .map(|base| self.binder.type_substitution(base))
+            .unwrap_or_default();
         let mut written = Vec::new();
         let references = self
             .compilation
@@ -10648,7 +10820,7 @@ impl Emitter<'_> {
             && let Some(inherited) = self.inherited_constraints(parameter)
         {
             for ty in inherited {
-                let coded = self.type_coded(&ty)?;
+                let coded = self.type_coded(&ty.substitute(&substitution))?;
                 self.metadata
                     .add_generic_param_constraint(owner, number, coded);
                 written.push(None);
@@ -10703,10 +10875,25 @@ impl Emitter<'_> {
             if matches!(ty, Type::Error) {
                 continue;
             }
-            let coded = self.type_coded(&ty)?;
+            let coded = self.type_coded(&ty.substitute(&substitution))?;
             self.metadata
                 .add_generic_param_constraint(owner, number, coded);
             written.push(Some(reference));
+        }
+        // A method read from metadata has its constraints as types already.
+        if self.compilation.is_from_metadata(parameter) {
+            for ty in self.binder.base_types_of(parameter) {
+                let restated = ty.symbol().is_some_and(|symbol| {
+                    self.compilation.symbols().qualified_name(symbol) == "System.ValueType"
+                });
+                if restated || ty.is_error() {
+                    continue;
+                }
+                let coded = self.type_coded(&ty.substitute(&substitution))?;
+                self.metadata
+                    .add_generic_param_constraint(owner, number, coded);
+                written.push(None);
+            }
         }
         // `struct` is a constraint on `System.ValueType` as well as a flag,
         // last of the rows, and a loader that reads constraints alone finds
@@ -12770,46 +12957,49 @@ impl Emitter<'_> {
             && self.in_attribute_type(left) != self.in_attribute_type(right)
     }
 
-    /// Whether a method that implements an interface member implicitly is
-    /// answered through a forwarding method (see [`MethodSource::Forwarding`]):
+    /// Whether the signatures of an interface's member and of the one that
+    /// answers it differ in the modifiers on an `in` parameter or on a `ref
+    /// readonly` return, which the runtime matches by and C# does not.
+    fn signature_modifiers_differ(&self, member: SymbolId, implementation: SymbolId) -> bool {
+        let symbols = self.compilation.symbols();
+        match (
+            member_parameters(symbols, member),
+            member_parameters(symbols, implementation),
+        ) {
+            (Some(wanted), Some(found)) => {
+                self.in_modifiers_differ(wanted, found)
+                    || self.return_modifier_differs(member, implementation)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a method or an indexer that implements an interface member
+    /// implicitly is answered through a forwarding method (see [`MethodSource::Forwarding`]):
     /// it is then a method of its own and not the slot, as Roslyn writes it.
+    /// The interface may be one that a class deriving from this one lists.
     fn needs_forwarder(&self, method: SymbolId) -> bool {
         let symbols = self.compilation.symbols();
         let Some(class) = symbols.get(method).container else {
             return false;
         };
-        let Some(found) = symbols.get(method).as_method() else {
-            return false;
-        };
-        if !found.type_parameters.is_empty() {
-            return false;
-        }
-        let name = symbols.get(method).name.clone();
-        let explicit = format!(".{name}");
-        if symbols
-            .get(class)
-            .members
-            .iter()
-            .any(|other| symbols.get(*other).name.ends_with(&explicit))
-        {
-            return false;
-        }
-        self.implemented_interfaces(class)
-            .iter()
-            .filter_map(Type::symbol)
-            .any(|interface| {
-                symbols.get(interface).members.iter().any(|member| {
-                    let symbol = symbols.get(*member);
-                    symbol.kind == SymbolKind::Method
-                        && symbol.name == name
-                        && !symbol.modifiers.contains(Modifiers::STATIC)
-                        && self.same_signature(method, *member)
-                        && symbol.as_method().is_some_and(|wanted| {
-                            self.in_modifiers_differ(&wanted.parameters, &found.parameters)
-                                || self.return_modifier_differs(*member, method)
-                        })
-                })
+        let name = &symbols.get(method).name;
+        let own = self.implemented_interfaces(class);
+        let answered = self.answering.get(&class).into_iter().flatten();
+        own.iter().chain(answered).any(|interface| {
+            let Some(declared) = interface.symbol() else {
+                return false;
+            };
+            symbols.lookup(declared, name).iter().any(|member| {
+                let symbol = symbols.get(*member);
+                symbol.kind == symbols.get(method).kind
+                    && !symbol.modifiers.contains(Modifiers::STATIC)
+                    && self.same_signature(method, *member)
+                    && self.signature_modifiers_differ(*member, method)
+                    && self.answers_exactly(method, *member, interface)
+                    && !self.answered_explicitly(class, *member, interface)
             })
+        })
     }
 
     /// The methods that answer an interface member for the member of this
@@ -12823,8 +13013,7 @@ impl Emitter<'_> {
     ) -> Vec<MethodPlan> {
         let symbols = self.compilation.symbols();
         // A generic class calls its own method through the construction the
-        // body names (`R<!0>::Search`), which the forwarder of a method
-        // knows how to write; an accessor's is not written yet.
+        // body names (`R<!0>::Search`).
         let generic = symbols
             .get(class)
             .as_named_type()
@@ -12833,48 +13022,34 @@ impl Emitter<'_> {
         // among them, each once and constructed as the class sees it:
         // `IIdx<!0>` under `R<T> : IDb<T>`, not `IDb`'s own `IIdx<T>`.
         let interfaces = self.implemented_interfaces(class);
-        let differs = |this: &Self, left: &[SymbolId], right: &[SymbolId]| {
-            this.in_modifiers_differ(left, right)
-        };
-        let return_differs = |this: &Self, left: SymbolId, right: SymbolId| {
-            this.return_modifier_differs(left, right)
-        };
         let mut plans = Vec::new();
         for interface in interfaces {
             let Some(declared) = interface.symbol() else {
                 continue;
             };
-            let prefix = symbols.get(declared).name.clone();
+            let prefix = self.explicit_prefix(&interface);
             for member in symbols.get(declared).members.clone() {
                 let symbol = symbols.get(member);
-                if symbol.modifiers.contains(Modifiers::STATIC) {
-                    continue;
-                }
-                // Written explicitly, the member is answered already.
-                let explicit = format!(".{}", symbol.name);
-                if symbols
-                    .get(class)
-                    .members
-                    .iter()
-                    .any(|other| symbols.get(*other).name.ends_with(&explicit))
+                let instance = !symbol.modifiers.contains(Modifiers::STATIC);
+                // Of the static members only an `abstract` or a `virtual`
+                // method can be answered: an indexer is never static.
+                if !instance
+                    && !(symbol.kind == SymbolKind::Method
+                        && (symbol.modifiers.contains(Modifiers::ABSTRACT)
+                            || symbol.modifiers.contains(Modifiers::VIRTUAL)))
                 {
                     continue;
                 }
-                let Some(implementation) = symbols
-                    .lookup(class, &symbol.name)
-                    .iter()
-                    .copied()
-                    .find(|candidate| {
-                        symbols.get(*candidate).kind == symbol.kind
-                            && !symbols
-                                .get(*candidate)
-                                .modifiers
-                                .contains(Modifiers::STATIC)
-                            && self.same_signature(*candidate, member)
-                    })
+                let Some(implementation) = self.implicit_implementation(class, member, &interface)
                 else {
                     continue;
                 };
+                // Written explicitly, the member is answered already.
+                if !self.signature_modifiers_differ(member, implementation)
+                    || self.answered_explicitly(class, member, &interface)
+                {
+                    continue;
+                }
                 match symbol.kind {
                     SymbolKind::Method => {
                         let (Some(wanted), Some(found)) =
@@ -12882,12 +13057,6 @@ impl Emitter<'_> {
                         else {
                             continue;
                         };
-                        if !found.type_parameters.is_empty()
-                            || !(differs(self, &wanted.parameters, &found.parameters)
-                                || return_differs(self, member, implementation))
-                        {
-                            continue;
-                        }
                         let Some(target) = self.methods.get(&implementation).copied() else {
                             continue;
                         };
@@ -12909,18 +13078,27 @@ impl Emitter<'_> {
                                 target,
                                 member,
                                 implementation: generic.then_some(implementation),
+                                setter: false,
                             },
                             token,
                             name: format!("{prefix}.{}", symbol.name),
+                            // A static one has no slot: the `MethodImpl` row
+                            // is all there is.
                             flags: method_attributes::PRIVATE
-                                | method_attributes::FINAL
-                                | method_attributes::VIRTUAL
-                                | method_attributes::NEW_SLOT
-                                | method_attributes::HIDE_BY_SIG,
-                            instance: true,
+                                | method_attributes::HIDE_BY_SIG
+                                | if instance {
+                                    method_attributes::FINAL
+                                        | method_attributes::VIRTUAL
+                                        | method_attributes::NEW_SLOT
+                                } else {
+                                    method_attributes::STATIC
+                                },
+                            instance,
                             return_type: self.type_of(implementation),
                             parameters,
-                            type_parameters: Vec::new(),
+                            // A generic method's forwarder is as generic, in
+                            // terms of the parameters its signature is in.
+                            type_parameters: found.type_parameters.clone(),
                             impl_flags: 0,
                             signature: None,
                         });
@@ -12933,18 +13111,13 @@ impl Emitter<'_> {
                             },
                         });
                     }
-                    SymbolKind::Property if !generic => {
+                    SymbolKind::Property => {
                         let (Some(wanted), Some(found)) = (
                             symbol.as_property(),
                             symbols.get(implementation).as_property(),
                         ) else {
                             continue;
                         };
-                        if !differs(self, &wanted.parameters, &found.parameters)
-                            && !return_differs(self, member, implementation)
-                        {
-                            continue;
-                        }
                         let ty = self.type_of(implementation);
                         let name = if wanted.is_indexer {
                             "Item".to_string()
@@ -12986,7 +13159,8 @@ impl Emitter<'_> {
                                 source: MethodSource::Forwarding {
                                     target,
                                     member,
-                                    implementation: None,
+                                    implementation: generic.then_some(implementation),
+                                    setter,
                                 },
                                 token,
                                 name: format!(
@@ -13039,7 +13213,11 @@ impl Emitter<'_> {
     /// interface itself, or none of whose bases does, is one the runtime
     /// finds on its own, its method made virtual for it — where the method
     /// is this assembly's to make so: `class C : LibBase, IFoo` over a
-    /// referenced `LibBase` whose `Foo` is not virtual gets `IFoo.Foo` too.
+    /// referenced `LibBase` whose `Foo` is not virtual gets `IFoo.Foo` too,
+    /// and so does one over a base whose `in` parameter lacks the modifier
+    /// the interface's has. A static member has no slot to be found in, and
+    /// a `MethodImpl` row names a method of the type itself: one of a base
+    /// is always called so.
     fn plan_inherited_forwarders(
         &mut self,
         class: SymbolId,
@@ -13053,20 +13231,6 @@ impl Emitter<'_> {
                 .as_named_type()
                 .is_some_and(|detail| !detail.type_parameters.is_empty())
         };
-        // The names the class answers under itself, an explicit
-        // implementation's without the interface in front.
-        let own: std::collections::HashSet<(SymbolKind, &str)> = symbols
-            .get(class)
-            .members
-            .iter()
-            .map(|member| {
-                let found = symbols.get(*member);
-                (
-                    found.kind,
-                    found.name.rsplit('.').next().unwrap_or(&found.name),
-                )
-            })
-            .collect();
         let mut plans = Vec::new();
         for interface in self.implemented_interfaces(class) {
             let Some(declared) = interface.symbol() else {
@@ -13076,11 +13240,17 @@ impl Emitter<'_> {
             for member in symbols.get(declared).members.clone() {
                 let symbol = symbols.get(member);
                 let method = symbol.as_method().is_some_and(|detail| {
-                    detail.method_kind == rustlyn_semantics::MethodKind::Ordinary
-                        && detail.type_parameters.is_empty()
+                    matches!(
+                        detail.method_kind,
+                        rustlyn_semantics::MethodKind::Ordinary
+                            | rustlyn_semantics::MethodKind::Operator
+                            | rustlyn_semantics::MethodKind::Conversion
+                    )
                 });
+                let instance = !self.is_static_interface_slot(member);
                 if !(method || symbol.kind == SymbolKind::Property)
-                    || !self.is_interface_slot(member)
+                    || (instance && !self.is_interface_slot(member))
+                    || self.answered_explicitly(class, member, &interface)
                 {
                     continue;
                 }
@@ -13091,59 +13261,49 @@ impl Emitter<'_> {
                 // the runtime compares too: `override T vMeth(T)` over a
                 // base's `modopt(IsConst)` answers `I<T>.vMeth` only through
                 // a method written for it (Roslyn's forwarding method).
-                let (implementation, through) =
-                    if own.contains(&(symbol.kind, symbol.name.as_str())) {
-                        let written = (symbol.kind == SymbolKind::Method)
-                            .then(|| {
-                                symbols.lookup(class, &symbol.name).iter().copied().find(
-                                    |candidate| {
-                                        symbols.get(*candidate).kind == SymbolKind::Method
-                                            && self.same_signature(*candidate, member)
-                                    },
-                                )
-                            })
-                            .flatten();
-                        match written {
-                            Some(written)
-                                if self.carries_modifiers(written)
-                                    && !self.carries_modifiers(member) =>
-                            {
-                                (written, generic(class).then(|| own_type.clone()))
-                            }
-                            _ => continue,
+                let (implementation, through) = if let Some(written) =
+                    self.implicit_implementation(class, member, &interface)
+                {
+                    if symbol.kind != SymbolKind::Method
+                        || !self.carries_modifiers(written)
+                        || self.carries_modifiers(member)
+                    {
+                        continue;
+                    }
+                    (written, generic(class).then(|| own_type.clone()))
+                } else {
+                    // The member C# finds, class by class up the chain: a
+                    // public one of the same name and signature. A class
+                    // that lists the interface itself answers for it as C#
+                    // would, explicit implementations and all — which a
+                    // referenced class keeps private, out of sight — and the
+                    // runtime hands its mapping down: past it there is
+                    // nothing to write.
+                    let mut current = self.base_class(class);
+                    let mut answer = None;
+                    let mut through = None;
+                    while let Some(at) = current {
+                        if self.implemented_interfaces(at).contains(&interface) {
+                            break;
                         }
-                    } else {
-                        // The member C# finds, class by class up the chain: a
-                        // public one of the same name and signature. A class
-                        // that lists the interface itself answers for it as C#
-                        // would, explicit implementations and all — which a
-                        // referenced class keeps private, out of sight — and the
-                        // runtime hands its mapping down: past it there is
-                        // nothing to write.
-                        let mut current = self.base_class(class);
-                        let mut answer = None;
-                        let mut through = None;
-                        while let Some(at) = current {
-                            if self.implemented_interfaces(at).contains(&interface) {
-                                break;
-                            }
-                            // A generic base is reached as the class constructs
-                            // it: `Base<T>.Meth` answers `I<T>.Meth` under
-                            // `SubSubT<T>`.
-                            let constructed = generic(at)
-                                .then(|| self.binder.constructed_from(&own_type, at))
-                                .flatten();
-                            through = constructed.clone();
-                            answer = symbols.lookup(at, &symbol.name).iter().copied().find(
-                                |candidate| {
+                        // A generic base is reached as the class constructs
+                        // it: `Base<T>.Meth` answers `I<T>.Meth` under
+                        // `SubSubT<T>`.
+                        let constructed = generic(at)
+                            .then(|| self.binder.constructed_from(&own_type, at))
+                            .flatten();
+                        through = constructed.clone();
+                        answer =
+                            symbols
+                                .lookup(at, &symbol.name)
+                                .iter()
+                                .copied()
+                                .find(|candidate| {
                                     let found = symbols.get(*candidate);
                                     found.kind == symbol.kind
                                         && self.accessibility_of(*candidate)
                                             == rustlyn_semantics::Accessibility::Public
-                                        && !found.modifiers.contains(Modifiers::STATIC)
-                                        && found
-                                            .as_method()
-                                            .is_none_or(|detail| detail.type_parameters.is_empty())
+                                        && self.is_static_member(*candidate) != instance
                                         && self.same_signature(*candidate, member)
                                         && self.answers_exactly_through(
                                             *candidate,
@@ -13151,42 +13311,44 @@ impl Emitter<'_> {
                                             member,
                                             &interface,
                                         )
-                                },
-                            );
-                            if answer.is_some() {
-                                break;
-                            }
-                            current = self.base_class(at);
+                                });
+                        if answer.is_some() {
+                            break;
                         }
-                        let (Some(implementation), Some(owner)) = (answer, current) else {
-                            continue;
-                        };
-                        // Where the runtime looks anyway — for an override,
-                        // where it looks for the method overridden — the method
-                        // only has to be virtual: this assembly's is made so for
-                        // the class that lists the interface, and a referenced
-                        // one has to be so already.
-                        let mut looked_at = Some((implementation, owner));
-                        let mut found_anyway = false;
-                        while let Some((method, owner)) = looked_at {
-                            let lists = self.implemented_interfaces(owner).contains(&interface);
-                            let above = self.base_class(owner).is_some_and(|base| {
-                                self.inherited_interfaces(base).contains(&interface)
-                            });
-                            if lists || !above {
-                                found_anyway = !self.compilation.is_from_metadata(implementation)
-                                    || self.virtual_in_metadata(implementation);
-                                break;
-                            }
-                            looked_at = self
-                                .overridden_member(method)
-                                .and_then(|base| Some((base, symbols.get(base).container?)));
-                        }
-                        if found_anyway {
-                            continue;
-                        }
-                        (implementation, through)
+                        current = self.base_class(at);
+                    }
+                    let (Some(implementation), Some(owner)) = (answer, current) else {
+                        continue;
                     };
+                    // Where the runtime looks anyway — for an override,
+                    // where it looks for the method overridden — the method
+                    // only has to be virtual: this assembly's is made so for
+                    // the class that lists the interface, and a referenced
+                    // one has to be so already. It looks for the interface's
+                    // own signature, modifiers and all, and for no static.
+                    let findable =
+                        instance && !self.signature_modifiers_differ(member, implementation);
+                    let mut looked_at = findable.then_some((implementation, owner));
+                    let mut found_anyway = false;
+                    while let Some((method, owner)) = looked_at {
+                        let lists = self.implemented_interfaces(owner).contains(&interface);
+                        let above = self.base_class(owner).is_some_and(|base| {
+                            self.inherited_interfaces(base).contains(&interface)
+                        });
+                        if lists || !above {
+                            found_anyway = !self.compilation.is_from_metadata(implementation)
+                                || self.virtual_in_metadata(implementation);
+                            break;
+                        }
+                        looked_at = self
+                            .overridden_member(method)
+                            .and_then(|base| Some((base, symbols.get(base).container?)));
+                    }
+                    if found_anyway {
+                        continue;
+                    }
+                    (implementation, through)
+                };
                 let parameters_of = |member: SymbolId| -> Vec<SymbolId> {
                     let symbol = symbols.get(member);
                     symbol
@@ -13212,10 +13374,19 @@ impl Emitter<'_> {
                     .collect();
                 let ty = seen(implementation);
                 let flags = method_attributes::PRIVATE
-                    | method_attributes::FINAL
-                    | method_attributes::VIRTUAL
-                    | method_attributes::NEW_SLOT
-                    | method_attributes::HIDE_BY_SIG;
+                    | method_attributes::HIDE_BY_SIG
+                    | if instance {
+                        method_attributes::FINAL
+                            | method_attributes::VIRTUAL
+                            | method_attributes::NEW_SLOT
+                    } else {
+                        method_attributes::STATIC
+                    };
+                let type_parameters = symbols
+                    .get(implementation)
+                    .as_method()
+                    .map(|detail| detail.type_parameters.clone())
+                    .unwrap_or_default();
                 let accessors: Vec<(Option<bool>, String)> = match symbol.as_property() {
                     None => vec![(None, format!("{prefix}.{}", symbol.name))],
                     Some(property) => {
@@ -13259,14 +13430,14 @@ impl Emitter<'_> {
                         token,
                         name,
                         flags,
-                        instance: true,
+                        instance,
                         return_type: if setter == Some(true) {
                             Type::Void
                         } else {
                             ty.clone()
                         },
                         parameters,
-                        type_parameters: Vec::new(),
+                        type_parameters: type_parameters.clone(),
                         impl_flags: 0,
                         signature: None,
                     });
@@ -13840,6 +14011,18 @@ fn unify(pattern: &Type, actual: &Type, out: &mut HashMap<SymbolId, Type>) {
     }
 }
 
+/// Whether a type is written with a tuple anywhere in it.
+fn mentions_tuple(ty: &Type) -> bool {
+    match ty {
+        Type::Tuple(_) => true,
+        Type::Named { type_arguments, .. } => type_arguments.iter().any(mentions_tuple),
+        Type::Array { element, .. } | Type::ByRef(element) | Type::Pointer(element) => {
+            mentions_tuple(element)
+        }
+        _ => false,
+    }
+}
+
 /// Whether an override returns what the method it overrides does, as far as
 /// the runtime can tell: `dynamic` is `object`, and a tuple is its elements
 /// whatever they are called.
@@ -13900,6 +14083,14 @@ fn same_shape(left: &Type, right: &Type) -> bool {
         (Type::Dynamic, Type::Named { type_arguments, .. })
         | (Type::Named { type_arguments, .. }, Type::Dynamic) => type_arguments.is_empty(),
         (Type::Named { symbol: left, .. }, Type::Named { symbol: right, .. }) => left == right,
+        // The `V` of a `(long, Option<V>)` is each side's own.
+        (Type::Tuple(left), Type::Tuple(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_shape(&left.ty, &right.ty))
+        }
         (
             Type::Array {
                 element: left,

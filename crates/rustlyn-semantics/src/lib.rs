@@ -32,6 +32,7 @@ mod sha256;
 mod warnings;
 pub use sha256::sha256;
 mod snapshot;
+mod source_table;
 mod symbol;
 pub mod timing;
 mod trees;
@@ -56,12 +57,12 @@ pub use delegates::{DelegateParameter, DelegateSignature};
 pub use metadata::{ComDefault, Reference, SignatureModifier};
 pub use model::{SemanticModel, is_body_owner};
 pub use nullable::NullableContexts;
-pub use pragma::WarningState;
+pub use pragma::{WarningCodes, WarningState};
 pub use symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Local, Location, Method, MethodKind,
     Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,
     SynthesizedType, TypeKind, TypeParameter, TypeSyntaxRef, Variance,
 };
-pub use trees::Trees;
+pub use trees::{KeptTrees, Trees};
 pub use types::{FunctionPointer, TupleElement, Type};
 pub use unions::UnionMembers;

@@ -204,7 +204,7 @@ impl fmt::Debug for Modifiers {
 }
 
 /// Where a symbol was declared.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Location {
     /// Which syntax tree of the compilation.
     pub tree: usize,

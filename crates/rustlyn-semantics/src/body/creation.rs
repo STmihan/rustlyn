@@ -647,7 +647,9 @@ impl BodyBinder<'_> {
             } else {
                 Vec::new()
             };
-            if let Some(element) = self.collection_element(target)
+            if let Some(element) = self
+                .collection_element(target)
+                .or_else(|| self.built_element(target))
                 && let Some(array) = self.spread_into_array(node, &element, span)
             {
                 if self.binder.converts_implicitly(&array.ty, target) {
@@ -741,9 +743,7 @@ impl BodyBinder<'_> {
         // `ImmutableArray<T>` carries `[CollectionBuilder(typeof(ImmutableArray),
         // "Create")]`, and nothing else in its metadata says that
         // `ImmutableArray.Create` is the way in.
-        if let Some(element) = self.collection_element(target)
-            && self.has_collection_builder(target)
-        {
+        if let Some(element) = self.built_element(target) {
             let leading = self.builder_arguments(node);
             let elements: Vec<BoundExpression> = written
                 .iter()
@@ -853,6 +853,16 @@ impl BodyBinder<'_> {
                 .is_some()
                 || self.source_collection_builder(symbol).is_some()
         })
+    }
+
+    /// What a type that names its builder is built of: what `foreach` walks
+    /// it as, which for a `Map<K, V>` is a pair of its type arguments.
+    fn built_element(&mut self, target: &Type) -> Option<Type> {
+        if !self.has_collection_builder(target) {
+            return None;
+        }
+        self.collection_element(target)
+            .or_else(|| Some(self.enumerated_element(target)).filter(|element| !element.is_error()))
     }
 
     /// Whether a type is one a collection initializer can fill (§12.8.17.3):
@@ -1287,10 +1297,14 @@ impl BodyBinder<'_> {
                 .as_method()
                 .is_some_and(|detail| !detail.type_parameters.is_empty())
         });
-        let explicit = if generic {
-            vec![element.clone()]
-        } else {
-            Vec::new()
+        // They are the collection's own: `Map.Create<K, V>` makes a `Map<K,
+        // V>` of pairs.
+        let explicit = match target {
+            _ if !generic => Vec::new(),
+            Type::Named { type_arguments, .. } if !type_arguments.is_empty() => {
+                type_arguments.clone()
+            }
+            _ => vec![element.clone()],
         };
         // `[with(a, b), x]` passes `a` and `b` ahead of the elements.
         let mut arguments = leading;
@@ -1300,6 +1314,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = self.resolve_call(
             &candidates,
             &types,
@@ -1954,7 +1969,8 @@ impl BodyBinder<'_> {
                 .children()
                 .find(|child| child.kind().is_type_node())
                 .map_or(node.span(), |name| name.span());
-            self.report_if_ambiguous(constructor, &candidates, written, &ty, &[], false, at);
+            let chosen = (constructor, None);
+            self.report_if_ambiguous(&chosen, &candidates, written, &ty, &[], false, at);
         }
         // Resolution keeps to the constructors this code may call wherever
         // one of them takes the arguments; one it may not call is chosen
@@ -2142,6 +2158,7 @@ impl BodyBinder<'_> {
             _ => initializer.as_ref().map_or(1, initializer_depth),
         };
         let mut sizes: Vec<usize> = Vec::new();
+        let has_initializer = initializer.is_some();
         let written: Vec<SyntaxNode> = initializer
             .map(|list| flatten_initializer(&list, rank, 0, &mut sizes))
             .unwrap_or_default();
@@ -2218,6 +2235,22 @@ impl BodyBinder<'_> {
                     )
                 })
                 .collect();
+        }
+
+        // `new int[0] { }` lists its elements, none, where `new int[0]` has a
+        // size: an expression tree tells the two apart.
+        if has_initializer
+            && rank == 1
+            && elements.is_empty()
+            && matches!(
+                lengths.as_slice(),
+                [BoundExpression {
+                    kind: BoundExpressionKind::Literal(ConstantValue::Int32(0)),
+                    ..
+                }]
+            )
+        {
+            lengths.clear();
         }
 
         // Each value is an assignment to an element of the type the array

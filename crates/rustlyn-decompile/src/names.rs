@@ -703,7 +703,7 @@ impl<'a> Resolver<'a> {
         let Some(found) = self.assembly.table(table::TYPE_DEF).row(row) else {
             return format!("TypeDef{row}");
         };
-        let name = strip_arity(self.string(found.number(1)));
+        let name = &*identifier(strip_arity(self.string(found.number(1))));
         if let Some(outer) = self.enclosing_type(row) {
             return format!("{}.{name}", self.type_def_name(outer));
         }
@@ -808,7 +808,7 @@ impl<'a> Resolver<'a> {
         let Some(found) = self.assembly.table(table::TYPE_REF).row(row) else {
             return format!("TypeRef{row}");
         };
-        let name = strip_arity(self.string(found.number(1)));
+        let name = &*identifier(strip_arity(self.string(found.number(1))));
         let scope = found.token(0);
         if scope.table() == table::TYPE_REF && !scope.is_nil() {
             return format!("{}.{name}", self.type_ref_name(scope.row()));
@@ -1014,18 +1014,34 @@ impl<'a> Resolver<'a> {
                     .is_some_and(|name| name.starts_with("System.ValueTuple`"))
                     && arguments.len() >= 2;
                 // The tuple's own names come off the queue before its
-                // elements' types are spelled.
-                let names: Vec<Option<String>> = if is_tuple {
-                    (0..arguments.len())
-                        .map(|_| annotations.tuple_names.pop_front().flatten())
-                        .collect()
+                // elements' types are spelled. One of more than seven keeps
+                // the rest in another, whose names are not said again.
+                let elements = if is_tuple {
+                    self.tuple_elements(arguments)
                 } else {
-                    Vec::new()
+                    None
                 };
-                let args: Vec<String> = arguments
-                    .iter()
+                if is_tuple && elements.is_none() {
+                    let args: Vec<String> = arguments
+                        .iter()
+                        .map(|argument| self.type_name_with(argument, generics, annotations))
+                        .collect();
+                    return format!("ValueTuple<{}>", args.join(", "));
+                }
+                let names: Vec<Option<String>> = (0..elements.as_ref().map_or(0, Vec::len))
+                    .map(|_| annotations.tuple_names.pop_front().flatten())
+                    .collect();
+                let args: Vec<String> = elements
+                    .unwrap_or_else(|| arguments.iter().collect())
+                    .into_iter()
                     .enumerate()
                     .map(|(at, argument)| {
+                        if is_tuple && at > 0 && at % 7 == 0 {
+                            for _ in at..names.len() {
+                                annotations.tuple_names.pop_front();
+                            }
+                            annotations.next_nullable();
+                        }
                         let text = self.type_name_with(argument, generics, annotations);
                         match names.get(at) {
                             Some(Some(name)) => format!("{text} {name}"),
@@ -1053,11 +1069,105 @@ impl<'a> Resolver<'a> {
                     text
                 }
             }
-            // The signature is not read, and a bare `delegate*` is not C#:
-            // the pointer is what is known about it.
-            TypeSig::FunctionPointer(_) => "void*".into(),
+            TypeSig::FunctionPointer(pointed) => self.function_pointer_name(pointed, generics),
             TypeSig::Unknown(code) => format!("?{code:#x}"),
         }
+    }
+
+    /// The elements of a tuple by the arguments of its `ValueTuple`, those
+    /// the eighth holds the rest in included; nothing when the eighth is no
+    /// tuple, which is a type C# has no tuple syntax for.
+    fn tuple_elements<'s>(&self, arguments: &'s [TypeSig]) -> Option<Vec<&'s TypeSig>> {
+        let [first @ .., last] = arguments else {
+            return None;
+        };
+        if arguments.len() < 8 {
+            return Some(arguments.iter().collect());
+        }
+        let TypeSig::Generic {
+            definition,
+            arguments: rest,
+        } = last
+        else {
+            return None;
+        };
+        let (TypeSig::ValueType(token) | TypeSig::Class(token)) = definition.as_ref() else {
+            return None;
+        };
+        if !self
+            .raw_name(*token)
+            .is_some_and(|name| name.starts_with("System.ValueTuple`"))
+        {
+            return None;
+        }
+        let mut elements: Vec<&TypeSig> = first.iter().collect();
+        elements.extend(self.tuple_elements(rest)?);
+        Some(elements)
+    }
+
+    /// `delegate*<int, ref int, void>`, with the calling convention of one
+    /// to unmanaged code.
+    fn function_pointer_name(
+        &self,
+        pointed: &rustlyn_metadata::signature::FunctionPointerSig,
+        generics: &Generics,
+    ) -> String {
+        let signature = &pointed.signature;
+        let by = |required: &[Token], ty: &TypeSig, returned: bool| {
+            let marked = |name: &str| {
+                required
+                    .iter()
+                    .any(|token| self.raw_name(*token).as_deref() == Some(name))
+            };
+            let shown = self.type_name(ty, generics);
+            match shown.strip_prefix("ref ") {
+                Some(inner) if marked("System.Runtime.InteropServices.OutAttribute") => {
+                    format!("out {inner}")
+                }
+                Some(inner) if marked("System.Runtime.InteropServices.InAttribute") => {
+                    if returned {
+                        format!("ref readonly {inner}")
+                    } else {
+                        format!("in {inner}")
+                    }
+                }
+                _ => shown,
+            }
+        };
+        let mut types: Vec<String> = signature
+            .parameters
+            .iter()
+            .enumerate()
+            .map(|(at, ty)| {
+                let required = signature.parameters_required.get(at);
+                by(required.map_or(&[], Vec::as_slice), ty, false)
+            })
+            .collect();
+        types.push(by(&signature.returns_required, &signature.returns, true));
+        let convention = match pointed.convention & 0x0F {
+            0x1 => " unmanaged[Cdecl]".to_string(),
+            0x2 => " unmanaged[Stdcall]".to_string(),
+            0x3 => " unmanaged[Thiscall]".to_string(),
+            0x4 => " unmanaged[Fastcall]".to_string(),
+            0x9 => {
+                let conventions: Vec<String> = pointed
+                    .returns_optional
+                    .iter()
+                    .filter_map(|token| self.raw_name(*token))
+                    .filter_map(|name| {
+                        let simple = name.rsplit('.').next()?;
+                        Some(simple.strip_prefix("CallConv")?.to_string())
+                    })
+                    .collect();
+                if conventions.is_empty() {
+                    " unmanaged".to_string()
+                } else {
+                    format!(" unmanaged[{}]", conventions.join(", "))
+                }
+            }
+            _ => String::new(),
+        };
+        format!("delegate*{convention}<{}>", types.join(", "))
     }
 
     /// The spelling of a type with nothing read off the annotations: the
@@ -1126,7 +1236,16 @@ impl<'a> Resolver<'a> {
                 match raw.as_deref() {
                     Some("System.Nullable`1") if args.len() == 1 => return format!("{}?", args[0]),
                     Some(name) if name.starts_with("System.ValueTuple`") && args.len() >= 2 => {
-                        return format!("({})", args.join(", "));
+                        return match self.tuple_elements(arguments) {
+                            Some(elements) => {
+                                let args: Vec<String> = elements
+                                    .into_iter()
+                                    .map(|element| self.type_name(element, generics))
+                                    .collect();
+                                format!("({})", args.join(", "))
+                            }
+                            None => format!("ValueTuple<{}>", args.join(", ")),
+                        };
                     }
                     _ => {}
                 }
@@ -1139,9 +1258,7 @@ impl<'a> Resolver<'a> {
                 };
                 self.generic_name(token, &args)
             }
-            // The signature is not read, and a bare `delegate*` is not C#:
-            // the pointer is what is known about it.
-            TypeSig::FunctionPointer(_) => "void*".into(),
+            TypeSig::FunctionPointer(pointed) => self.function_pointer_name(pointed, generics),
             TypeSig::Unknown(code) => format!("?{code:#x}"),
         }
     }
@@ -1171,7 +1288,7 @@ impl<'a> Resolver<'a> {
             } else {
                 name
             };
-            out.push_str(name);
+            out.push_str(&identifier(name));
             if arity > 0 {
                 out.push('<');
                 out.push_str(&",".repeat(arity - 1));
@@ -1205,7 +1322,7 @@ impl<'a> Resolver<'a> {
             } else {
                 name
             };
-            out.push_str(name);
+            out.push_str(&identifier(name));
             if arity > 0 {
                 let slice = &args[used.min(args.len())..(used + arity).min(args.len())];
                 used += arity;
@@ -1434,7 +1551,12 @@ impl<'a> Resolver<'a> {
     /// given name explicitly: a call of the interface's member through the
     /// type has to go through the interface.
     #[must_use]
-    pub fn implements_explicitly(&self, sig: &TypeSig, name: &str) -> bool {
+    pub fn implements_explicitly(
+        &self,
+        sig: &TypeSig,
+        name: &str,
+        method: Option<&MethodRef>,
+    ) -> bool {
         let token = match sig {
             TypeSig::Class(token) | TypeSig::ValueType(token) => *token,
             TypeSig::Generic { definition, .. } => match definition.as_ref() {
@@ -1443,12 +1565,33 @@ impl<'a> Resolver<'a> {
             },
             _ => return false,
         };
-        self.explicitly_in(token, name, 0)
+        // A member found nowhere is the interface's own, with a body there.
+        // One of the name that takes other types is no implementation.
+        let takes: Option<Vec<String>> = method
+            .filter(|_| !matches!(sig, TypeSig::Generic { .. }))
+            .map(|method| {
+                method
+                    .sig
+                    .parameters
+                    .iter()
+                    .map(|ty| self.type_key(&crate::stack::substitute(ty, &method.declaring, &[])))
+                    .collect()
+            });
+        self.explicitly_in(token, name, takes.as_deref(), 0)
+            .unwrap_or(true)
     }
 
-    fn explicitly_in(&self, token: Token, name: &str, depth: u32) -> bool {
+    /// Whether the member is implemented explicitly in a type or a base of
+    /// it; nothing where none of them has it.
+    fn explicitly_in(
+        &self,
+        token: Token,
+        name: &str,
+        takes: Option<&[String]>,
+        depth: u32,
+    ) -> Option<bool> {
         if depth > 16 {
-            return false;
+            return Some(false);
         }
         match token.table() {
             table::TYPE_DEF => {
@@ -1458,32 +1601,47 @@ impl<'a> Resolver<'a> {
                 for (_, method) in self.methods_of(token.row()) {
                     let own = heaps.string(method.number(3));
                     if own.len() > suffix.len() && own.ends_with(&suffix) {
-                        return true;
+                        return Some(true);
                     }
-                    implicit |= own == name;
+                    implicit |= own == name
+                        && takes.is_none_or(|takes| {
+                            self.method_sig_at(method.number(4)).is_none_or(|sig| {
+                                sig.parameters.len() == takes.len()
+                                    && sig
+                                        .parameters
+                                        .iter()
+                                        .zip(takes)
+                                        .all(|(ty, wanted)| self.type_key(ty) == *wanted)
+                            })
+                        });
                 }
                 if implicit {
-                    return false;
+                    return Some(false);
                 }
-                let Some(found) = self.assembly.row(token) else {
-                    return false;
-                };
-                let base = found.token(3);
-                base.row() != 0 && self.explicitly_in(base, name, depth + 1)
+                let base = self.assembly.row(token)?.token(3);
+                if base.row() == 0 {
+                    return None;
+                }
+                // The base's own type parameters are not these.
+                let takes = takes.filter(|_| base.table() != table::TYPE_SPEC);
+                self.explicitly_in(base, name, takes, depth + 1)
             }
-            table::TYPE_REF => self.resolve_type_ref(token).is_some_and(|(there, row)| {
-                there.explicitly_in(Token::new(table::TYPE_DEF, row), name, depth + 1)
-            }),
+            table::TYPE_REF => match self.resolve_type_ref(token) {
+                Some((there, row)) => {
+                    there.explicitly_in(Token::new(table::TYPE_DEF, row), name, takes, depth + 1)
+                }
+                None => Some(false),
+            },
             table::TYPE_SPEC => match self.type_spec(token.row()) {
                 Some(TypeSig::Generic { definition, .. }) => match *definition {
                     TypeSig::Class(inner) | TypeSig::ValueType(inner) => {
-                        self.explicitly_in(inner, name, depth + 1)
+                        self.explicitly_in(inner, name, takes, depth + 1)
                     }
-                    _ => false,
+                    _ => Some(false),
                 },
-                _ => false,
+                _ => Some(false),
             },
-            _ => false,
+            _ => Some(false),
         }
     }
 
@@ -1747,6 +1905,21 @@ impl<'a> Resolver<'a> {
         self.has_named(ty, name, true)
     }
 
+    /// Whether a type itself, no base of it, declares a field, a method or a
+    /// property of a name.
+    #[must_use]
+    pub fn declares_member(&self, ty: &TypeSig, name: &str) -> bool {
+        self.definition_of_sig(ty).is_some_and(|(there, row)| {
+            let methods = &there.index.methods_by_name;
+            methods.contains_key(&(row, name.to_string()))
+                || methods.contains_key(&(row, format!("get_{name}")))
+                || there
+                    .fields_of(row)
+                    .iter()
+                    .any(|(_, field)| there.string(field.number(1)) == name)
+        })
+    }
+
     /// Whether a type or one of its bases has a method of a name.
     #[must_use]
     pub fn has_method_named(&self, ty: &TypeSig, name: &str) -> bool {
@@ -1916,6 +2089,25 @@ impl<'a> Resolver<'a> {
     pub fn is_accessor(&self, method: &MethodRef) -> bool {
         self.definition_of_method(method)
             .is_some_and(|(there, row)| there.index.semantics_by_method.contains_key(&row))
+    }
+
+    /// Whether the assembly keeps the delegates its method groups convert to,
+    /// as C# 11 does: in a class `<>O`, or `<M>O__…` for a generic method.
+    #[must_use]
+    pub fn caches_method_groups(&self) -> bool {
+        self.assembly.table(table::TYPE_DEF).iter().any(|row| {
+            let name = self.string(row.number(1));
+            name == "<>O" || (name.starts_with('<') && name.contains(">O__"))
+        })
+    }
+
+    /// Whether a method named like an accessor is known to be none: the ones
+    /// a C# 14 extension block's properties are compiled to are plain
+    /// methods of the class.
+    #[must_use]
+    pub fn is_no_accessor(&self, method: &MethodRef) -> bool {
+        self.definition_of_method(method)
+            .is_some_and(|(there, row)| !there.index.semantics_by_method.contains_key(&row))
     }
 
     /// The primitive a type names, `System.Int32` as `int`, when it does.
@@ -2419,6 +2611,8 @@ pub enum AttributeValue {
     /// An enum value, and the enum's type when the signature says it.
     Enum(Option<TypeSig>, Option<String>, i64),
     Array(Option<Vec<AttributeValue>>),
+    /// A number given as an `object`, with the type it was boxed as.
+    Boxed(TypeSig, Box<AttributeValue>),
 }
 
 /// A custom attribute's constructor arguments, then its named ones.
@@ -2575,10 +2769,7 @@ impl<'a> Resolver<'a> {
         ty: &TypeSig,
     ) -> Option<AttributeValue> {
         match ty {
-            TypeSig::Object => {
-                let ty = reader.serialized_type()?;
-                self.serialized_argument(reader, &ty)
-            }
+            TypeSig::Object => self.serialized_argument(reader, &Serialized::Boxed),
             TypeSig::Vector(element) => {
                 let count = reader.u32()?;
                 if count == u32::MAX {
@@ -2614,7 +2805,19 @@ impl<'a> Resolver<'a> {
             Serialized::Type => Some(AttributeValue::Type(reader.string()?)),
             Serialized::Boxed => {
                 let ty = reader.serialized_type()?;
-                self.serialized_argument(reader, &ty)
+                let value = self.serialized_argument(reader, &ty)?;
+                Some(match ty {
+                    // The types a literal is not of by itself.
+                    Serialized::Primitive(
+                        ty @ (TypeSig::SByte
+                        | TypeSig::Byte
+                        | TypeSig::Int16
+                        | TypeSig::UInt16
+                        | TypeSig::UInt32
+                        | TypeSig::Int64),
+                    ) => AttributeValue::Boxed(ty, Box::new(value)),
+                    _ => value,
+                })
             }
             Serialized::Enum(name) => {
                 let found = self.type_by_serialized_name(name);
@@ -2849,6 +3052,10 @@ fn mentions_mvar(ty: &TypeSig, at: u32) -> bool {
 /// (explicit implementations) are written their own way, and left alone.
 #[must_use]
 pub fn identifier(name: &str) -> std::borrow::Cow<'_, str> {
+    // What top-level statements are compiled to is where the program starts.
+    if name == "<Main>$" {
+        return std::borrow::Cow::Borrowed("Main");
+    }
     if name.contains('.') || name.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return std::borrow::Cow::Borrowed(name);
     }

@@ -360,6 +360,8 @@ impl Compilation {
             obsolete: std::sync::OnceLock::new(),
             metadata_names: RwLock::new(HashMap::new()),
             inheritance: RwLock::new(HashMap::new()),
+            all_bases: RwLock::new(HashMap::new()),
+            extended_types: RwLock::new(HashMap::new()),
             implicit_conversions: RwLock::new(HashMap::new()),
             symbol_types: SymbolCache::new(self.metadata_floor),
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
@@ -379,85 +381,15 @@ impl Compilation {
         // Incrementally carry over source `[Obsolete]` and
         // `[OverloadResolutionPriority]` tables when already computed, so a
         // 1-file save never forces a full-project rescan on the next query.
-        if let Some(previous) = self.obsolete.get() {
-            let mut updated = previous.clone();
-            let mut rescan_trees = std::collections::HashSet::new();
-            updated.retain(|&symbol, _| {
-                let locations = &compilation.symbols.get(symbol).locations;
-                let touches_edited = locations.iter().any(|loc| moves.contains_key(&loc.tree));
-                if !touches_edited {
-                    return true;
-                }
-                for loc in locations {
-                    if !moves.contains_key(&loc.tree)
-                        && crate::obsolete::says(&compilation, loc.tree, "Obsolete")
-                    {
-                        rescan_trees.insert(loc.tree);
-                    }
-                }
-                false
-            });
-            for tree in rescan_trees {
-                if let Some(syntax) = compilation.trees.get_ephemeral(tree) {
-                    for (symbol, obsolete) in
-                        crate::obsolete::declared_obsolete_in_tree(&compilation, tree, &syntax)
-                    {
-                        updated.insert(symbol, obsolete);
-                    }
-                }
-            }
-            for (index, tree) in &replaced {
-                if tree.source().text().contains("Obsolete") {
-                    for (symbol, obsolete) in
-                        crate::obsolete::declared_obsolete_in_tree(&compilation, *index, tree)
-                    {
-                        updated.insert(symbol, obsolete);
-                    }
-                }
-            }
-            let _ = compilation.obsolete.set(updated);
-        }
+        // The priorities first: binding an attribute may ask for them.
         if let Some(previous) = self.priorities.get() {
-            let mut updated = previous.clone();
-            let mut rescan_trees = std::collections::HashSet::new();
-            updated.retain(|&symbol, _| {
-                let locations = &compilation.symbols.get(symbol).locations;
-                let touches_edited = locations.iter().any(|loc| moves.contains_key(&loc.tree));
-                if !touches_edited {
-                    return true;
-                }
-                for loc in locations {
-                    if !moves.contains_key(&loc.tree)
-                        && crate::obsolete::says(
-                            &compilation,
-                            loc.tree,
-                            "OverloadResolutionPriority",
-                        )
-                    {
-                        rescan_trees.insert(loc.tree);
-                    }
-                }
-                false
-            });
-            for tree in rescan_trees {
-                if let Some(syntax) = compilation.trees.get_ephemeral(tree) {
-                    for (symbol, priority) in
-                        crate::priority::declared_priorities_in_tree(&compilation, tree, &syntax)
-                    {
-                        updated.insert(symbol, priority);
-                    }
-                }
-            }
-            for (index, tree) in &replaced {
-                if tree.source().text().contains("OverloadResolutionPriority") {
-                    for (symbol, priority) in
-                        crate::priority::declared_priorities_in_tree(&compilation, *index, tree)
-                    {
-                        updated.insert(symbol, priority);
-                    }
-                }
-            }
+            let updated =
+                previous.carried_over(&compilation, &replaced, crate::priority::PRIORITIES);
             let _ = compilation.priorities.set(updated);
+        }
+        if let Some(previous) = self.obsolete.get() {
+            let updated = previous.carried_over(&compilation, &replaced, crate::obsolete::NOTICES);
+            let _ = compilation.obsolete.set(updated);
         }
 
         // Incrementally carry over direct source derivation edges when no
@@ -716,6 +648,78 @@ mod tests {
             !updated.trees().is_parsed(old_index),
             "untouched Old.cs must remain unparsed after incremental save"
         );
+    }
+
+    /// An id or a priority taken from a constant follows the constant, in
+    /// whatever file it is; and what a file said of itself or of its assembly
+    /// goes when the file no longer says it.
+    #[test]
+    fn what_attributes_say_follows_the_constants_and_files_it_comes_from() {
+        let file = |name: &str, text: &str| parse(SourceText::new(name, text));
+        let built = Compilation::create(vec![
+            file("Ids.cs", "static class Ids { public const string A = (\"ID1\"); public const int P = (3); }"),
+            file(
+                "Api.cs",
+                "using System.Diagnostics.CodeAnalysis; public class Api { [Experimental(Ids.A)] public static void M() { } [OverloadResolutionPriority(Ids.P)] public static void P() { } }",
+            ),
+            file("Use.cs", "class Use { void F() { Api.M(); } }"),
+            file(
+                "Attributes.cs",
+                "namespace System.Diagnostics.CodeAnalysis { public class ExperimentalAttribute : System.Attribute { public ExperimentalAttribute(string id) { } } }
+public class OverloadResolutionPriorityAttribute : System.Attribute { public OverloadResolutionPriorityAttribute(int p) { } }",
+            ),
+        ]);
+        let first = built.trees().len() - 4;
+        let ids = |compilation: &Compilation| -> Vec<String> {
+            compilation
+                .semantic_diagnostics()
+                .iter()
+                .filter(|entry| entry.diagnostic.own_id().is_some())
+                .map(|entry| entry.diagnostic.id())
+                .collect()
+        };
+        let priority = |compilation: &Compilation| {
+            let api = compilation.type_by_metadata_name("Api").expect("Api");
+            let method = compilation.symbols().lookup(api, "P")[0];
+            crate::priority::priority(compilation, method)
+        };
+        let read =
+            Compilation::read_snapshot(&built.write_snapshot()).expect("the snapshot reads back");
+        assert_eq!((ids(&read), priority(&read)), (vec!["ID1".to_string()], 3));
+
+        // The constants change, and the file that names them does not.
+        let changed = read
+            .with_tree_replaced(
+                first,
+                file(
+                    "Ids.cs",
+                    "static class Ids { public const string A = (\"ID2\"); public const int P = (7); }",
+                ),
+            )
+            .expect("an edit of values");
+        assert_eq!(
+            (ids(&changed), priority(&changed)),
+            (vec!["ID2".to_string()], 7)
+        );
+
+        // The using file joins an experimental assembly, and leaves it.
+        let whole = changed
+            .with_tree_replaced(
+                first + 2,
+                file(
+                    "Use.cs",
+                    "[assembly: System.Diagnostics.CodeAnalysis.Experimental(\"ALL\")] class Use { void F() { Api.M(); } }",
+                ),
+            )
+            .expect("an edit of an attribute");
+        assert_eq!(ids(&whole), Vec::<String>::new());
+        let again = whole
+            .with_tree_replaced(
+                first + 2,
+                file("Use.cs", "class Use { void F() { Api.M(); } }"),
+            )
+            .expect("an edit of an attribute");
+        assert_eq!(ids(&again), ["ID2"]);
     }
 
     #[test]

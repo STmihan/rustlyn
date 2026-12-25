@@ -350,6 +350,7 @@ impl BodyBinder<'_> {
             method,
             type_arguments,
             substitution,
+            ..
         } = resolved;
         let ty = self
             .member_type(method, &Type::Void)
@@ -598,6 +599,7 @@ impl BodyBinder<'_> {
                     method,
                     type_arguments,
                     substitution,
+                    ..
                 }) = self.resolve_with_lambdas(&candidates, &mut arguments, &Type::Void, &[], true)
                 else {
                     continue;

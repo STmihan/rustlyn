@@ -1006,7 +1006,7 @@ fn an_attribute_argument_must_be_a_constant() {
         ["CS0103"]
     );
     assert_clean(&format!(
-        "{attribute}enum E {{ P, Q }} class C {{ const int K = 2; [A(K + 1)] [A(E.P | E.Q)] [A(typeof(int))] [A(new int[] {{ 1, 2 }})] [A(\"a\" + \"b\")] [A(nameof(M))] [A(null)] void M() {{ }} }}"
+        "{attribute}enum E {{ P, Q }} class C {{ const int K = 2; [A(K + 1)] int M; [A(E.P | E.Q)] int N; [A(typeof(int))] int O; [A(new int[] {{ 1, 2 }})] int P; [A(\"a\" + \"b\")] int Q; [A(nameof(M))] int R; [A(null)] int S; }}"
     ));
 }
 
@@ -1618,6 +1618,101 @@ fn a_long_chain_of_additions_binds_in_time_proportional_to_it() {
         .expect("bound");
     assert!(found.0.is_empty(), "{:?}", found.0);
     assert_eq!(found.1.len(), 2000, "each `missing` is reported once");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(20),
+        "binding took {:?}",
+        started.elapsed()
+    );
+}
+
+/// No conversion a type declares leads from an interface or to one, not even
+/// one of a generic type constructed over the interface; what a conversion
+/// takes may be an interface, where the value given is not of one.
+#[test]
+fn no_declared_conversion_leads_from_an_interface_or_to_one() {
+    let source = "
+        interface I { }
+        class Impl : I { }
+        struct Value : I { }
+        class Holder<T> { public static implicit operator Holder<T>(T t) => null; }
+        class Giver { public static implicit operator Impl(Giver g) => null; }
+        class C {
+            Holder<I> FromInterface(I x) => x;
+            I ToInterface(Giver x) => x;
+            Holder<I> FromValue(Value x) => x;
+        }";
+    assert_eq!(codes(source), ["CS0266", "CS0266"]);
+}
+
+/// A library of higher kinds gives each of its types the same operators,
+/// through extension blocks (C# 14) of its own, so an operator has hundreds
+/// of candidates that all extend some `K<F, A>` and of which the operands
+/// reach one. Each candidate used to walk the whole hierarchy of an operand
+/// again for every conversion the operand declares, and to have its type
+/// arguments inferred, asking the lambda for the other operand what it
+/// returns, before its first parameter was looked at: the file with these
+/// operators took minutes.
+#[test]
+fn an_operator_with_hundreds_of_extension_candidates_binds_in_bounded_time() {
+    use std::fmt::Write as _;
+    const BLOCKS: usize = 150;
+    const INTERFACES: usize = 100;
+    const CONVERSIONS: usize = 8;
+    const METHODS: usize = 10;
+    let mut source = String::from(
+        "delegate R F<A, R>(A a);
+         delegate R F<A, B, C, D, R>(A a, B b, C c, D d);
+         interface K<in M, A> { }
+         interface I0<A> { }
+         interface I1<A> : I0<A> { }
+         class Tag { }
+         static class Own { extension<A, B>(K<Tag, A> self) {
+             public static Eff<B> operator >> (K<Tag, A> ma, F<A, K<Tag, B>> f) => null;
+             public static Eff<B> operator * (F<A, B> f, K<Tag, A> ma) => null; } }
+         ",
+    );
+    let mut put = |text: std::fmt::Arguments<'_>| source.write_fmt(text).expect("a string");
+    for i in 2..INTERFACES {
+        put(format_args!(
+            "interface I{i}<A> : I{}<A>, I{}<A> {{ }}\n",
+            i - 1,
+            i - 2
+        ));
+    }
+    put(format_args!(
+        "class Eff<A> : K<Tag, A>, I{}<A> {{\n",
+        INTERFACES - 1
+    ));
+    for i in 0..CONVERSIONS {
+        put(format_args!(
+            "public class From{i} {{ }}
+             public static implicit operator Eff<A>(From{i} from) => null;\n"
+        ));
+    }
+    put(format_args!("}}\n"));
+    for i in 0..BLOCKS {
+        put(format_args!(
+            "class T{i} {{ }}
+             static class E{i} {{
+                 extension<A, B>(K<T{i}, A> self) {{
+                     public static K<T{i}, B> operator >> (K<T{i}, A> ma, F<A, K<T{i}, B>> f) => null;
+                     public static K<T{i}, B> operator * (F<A, B> f, K<T{i}, A> ma) => null; }}
+                 extension<A, B, C, D, E>(K<T{i}, A> self) {{
+                     public static K<T{i}, F<B, C, D, E, E>> operator * (
+                         F<A, B, C, D, E> f, K<T{i}, A> ma) => null; }} }}\n"
+        ));
+    }
+    put(format_args!("class C {{\n"));
+    for i in 0..METHODS {
+        put(format_args!(
+            "Eff<int> M{i}(Eff<int> a, Eff<int> b, Eff<int> c, Eff<int> d) =>
+                 a >> (x => b >> (y => c >> (z => ((int _) => x) * d)));\n"
+        ));
+    }
+    put(format_args!("}}\n"));
+    let started = std::time::Instant::now();
+    let found = codes(&source);
+    assert!(found.is_empty(), "{found:?}");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(20),
         "binding took {:?}",
@@ -3217,4 +3312,357 @@ fn a_type_argument_that_meets_a_new_or_unmanaged_constraint_is_quiet() {
 }} }}"
     );
     assert_eq!(new_and_unmanaged_errors(&source), Vec::<String>::new());
+}
+
+#[test]
+fn an_async_lambda_for_a_delegate_that_returns_no_task_is_cs4010() {
+    let found = diagnose(
+        "using System;
+class Q {
+    static int N(Func<string> f) => 1;
+    static void Main() { N(async () => \"\"); Func<int> f = async () => 1; Action a = async () => { }; }
+}",
+    );
+    let refused = found.iter().filter(|line| line.starts_with("CS4010"));
+    assert_eq!(refused.count(), 2, "{found:#?}");
+}
+
+#[test]
+fn what_is_wrong_in_a_lambda_of_a_call_nothing_takes_is_reported() {
+    let source = "using System;
+class IO<A> {
+    public IO<B> Bind<B>(Func<A, IO<B>> f) => null;
+    public IO<B> Map<B>(Func<A, B> f) => null;
+}
+static class X {
+    public static IO<B> Then<A, B>(this IO<A> io, Func<A, B> f) => null;
+    public static R One<R>(Func<R> f) => f();
+}
+class P {
+    static void M(IO<int> io) {
+        io.Map(x => nope1);
+        io.Bind(x => io.Bind(y => nope2));
+        io.Then(x => { return nope3; });
+        io.Map(x => x.Foo4).Map(y => y);
+        io.Bind(x => 1);
+        io.Bind((x, y) => io);
+        io.Then(x => { });
+        X.One(() => { });
+    }
+}";
+    let found = diagnose(source);
+    let expected = [
+        "CS0103 'nope1'",
+        "CS0103 'nope2'",
+        "CS0103 'nope3'",
+        "CS1061 'Foo4'",
+        "CS0411 'Bind'",
+        "CS0411 'Bind'",
+        "CS0411 'Then': The type arguments for method 'X.Then<A, B>(IO<A>, Func<A, B>)'",
+        "CS0411 'One'",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, expected) in found.iter().zip(expected) {
+        assert!(found.starts_with(expected), "{found}\n{expected}");
+    }
+}
+
+#[test]
+fn a_method_group_whose_method_returns_another_type_is_cs0407() {
+    let found = diagnose(
+        "using System;
+class P {
+    static long G(int x) => x; static int H(int x) => x; static T Same<T>(T t) => t; static void V(int x) { }
+    static void Main() {
+        Func<int, int> a = G; Func<int, string> b = H; Func<int, object> c = H; Func<int, long> d = Same;
+        Action<int> e = H; Func<int, int> f = V; Func<int, int> g = H; Func<string, object> h = Same; Action<int> i = V;
+    }
+}",
+    );
+    let refused: Vec<&String> = found
+        .iter()
+        .filter(|line| line.starts_with("CS0407"))
+        .collect();
+    assert_eq!(refused.len(), 6, "{found:#?}");
+    assert!(
+        refused[0].contains("'long P.G(int)' has the wrong return type"),
+        "{found:#?}"
+    );
+}
+
+#[test]
+fn a_member_two_interfaces_have_is_ambiguous() {
+    let found = diagnose(
+        "interface I<K> { int this[K k] { get; } int P { get; } int M(); int N(K k); }
+interface IB : I<int>, I<string> { }
+interface IP1 { int Q { get; } } interface IP2 { int Q { get; } } interface IP3 : IP1, IP2 { }
+interface IP4 : IP1, IP2 { new int Q { get; } }
+class P {
+    static int A(IB b) => b.P;
+    static int B(IB b) => b.M();
+    static int C<T>(T t) where T : I<int>, I<string> => t.P;
+    static int D(IP3 p) => p.Q;
+    static int E(IP4 p) => p.Q;
+    static int F(IB b) => b[1] + b[null] + b.N(1) + b.N(null);
+}",
+    );
+    let expected = [
+        "CS0229 'P': Ambiguity between 'I<int>.P' and 'I<string>.P'",
+        "CS0121 'M'",
+        "CS0229 'P'",
+        "CS0229 'Q': Ambiguity between 'IP1.Q' and 'IP2.Q'",
+    ];
+    assert_eq!(found.len(), expected.len(), "{found:#?}");
+    for (found, expected) in found.iter().zip(expected) {
+        assert!(found.starts_with(expected), "{found}\n{expected}");
+    }
+}
+
+#[test]
+fn an_index_no_indexer_takes_is_an_error() {
+    let found = diagnose(
+        "class C { public int this[int i] => i; public int this[string s] => 1; public int this[int i, int j] => i; }
+interface I<K> { int this[K k] { get; } } interface IB : I<int>, I<string> { }
+class P {
+    static int A(C c) => c[1.5];
+    static int B(C c) => c[1, 2, 3];
+    static int D(IB b) => b[1.5];
+    static int E(C c) => c[1] + c[\"a\"] + c[1, 2] + c['a'];
+}",
+    );
+    let codes: Vec<&str> = found.iter().filter_map(|line| line.get(..6)).collect();
+    assert_eq!(codes, ["CS1503", "CS1501", "CS1503"], "{found:#?}");
+}
+
+/// The codes of what is wrong with a file, in order, as `line:code`.
+fn codes_by_line(source: &str) -> Vec<String> {
+    let compilation = Compilation::create(vec![parse(SourceText::new("Program.cs", source))]);
+    let mut found: Vec<(usize, String)> = compilation
+        .semantic_diagnostics()
+        .iter()
+        .filter(|entry| entry.diagnostic.is_error())
+        .map(|entry| {
+            let start = entry.diagnostic.span().start() as usize;
+            let line = source[..start].matches('\n').count() + 1;
+            (line, entry.diagnostic.code().to_string())
+        })
+        .collect();
+    found.sort();
+    found
+        .into_iter()
+        .map(|(line, code)| format!("{line}:{code}"))
+        .collect()
+}
+
+#[test]
+fn a_conditional_whose_branches_agree_on_no_type_is_cs0173() {
+    let found = codes_by_line(
+        "class P { static (int, string) Q() => (1, \"\"); static void F(int i) { } static void M(bool b) {
+    var a = b ? 1 : \"a\"; var c = b ? null : 1; var d = b ? null : null;
+    var (e, f) = b ? Q() : (2L, null);
+    (b ? 1 : \"a\").ToString();
+    int g = b ? \"a\" : 1;
+    int h = b ? null : 1;
+    F(b ? 1 : \"a\");
+    var i = b switch { true => 1, false => \"a\" };
+    int? j = b ? null : 1; object k = b ? 1 : \"a\"; long l = b ? 1 : 2L; var (m, n) = b ? Q() : (2, null);
+} }",
+    );
+    assert_eq!(
+        found,
+        [
+            "2:CS0173", "2:CS0173", "2:CS0173", "3:CS0173", "3:CS8130", "3:CS8130", "3:CS8131",
+            "4:CS0173", "5:CS0029", "6:CS0037", "7:CS1503", "8:CS8506",
+        ]
+    );
+}
+
+#[test]
+fn what_a_lambda_returns_and_does_not_convert_is_an_error_of_the_lambda() {
+    let found = codes_by_line(
+        "using System;
+class P { static void M(int x) {
+    Func<int> a = () => \"a\";
+    Func<int> b = delegate { return \"a\"; };
+    Func<int, byte> c = y => y;
+    Func<Func<int>> d = () => () => \"a\";
+    Func<int> e = () => { return; };
+    Action f = () => { return 1; };
+    Action g = () => 1;
+    Func<(int, string)> h = () => (1, 2);
+    int L() { return \"a\"; }
+    Func<int?> i = () => null; Func<long> j = () => 1; Action k = () => M(1); Action l = () => throw null; Func<Func<int>> m = () => () => 1;
+} }",
+    );
+    assert_eq!(
+        found,
+        [
+            "3:CS0029",
+            "3:CS1662",
+            "4:CS0029",
+            "4:CS1662",
+            "5:CS0266",
+            "5:CS1662",
+            "6:CS0029",
+            "6:CS1662",
+            "6:CS1662",
+            "7:CS0126",
+            "8:CS8030",
+            "9:CS0201",
+            "10:CS0029",
+            "10:CS1662",
+            "11:CS0029",
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+}
+
+/// What is on the framework's side of the attribute checks.
+const ATTRIBUTES: &str = "namespace System {
+    public enum AttributeTargets { All = 32767 }
+    public class AttributeUsageAttribute : Attribute { public AttributeUsageAttribute(AttributeTargets on) { } public bool AllowMultiple { get; set; } }
+}
+namespace System.Diagnostics.CodeAnalysis {
+    public class ExperimentalAttribute : Attribute { public ExperimentalAttribute(string id) { } public string UrlFormat { get; set; } public string Message { get; set; } }
+}
+";
+
+/// Every error of a file compiled beside [`ATTRIBUTES`] and `others`, as
+/// `line: id message`.
+fn reported(source: &str, others: &[&str]) -> Vec<String> {
+    let trees = std::iter::once(source)
+        .chain(others.iter().copied())
+        .chain(std::iter::once(ATTRIBUTES))
+        .enumerate()
+        .map(|(at, text)| parse(SourceText::new(format!("{at}.cs"), text)))
+        .collect();
+    let compilation = Compilation::create(trees);
+    let first = compilation.trees().len() - others.len() - 2;
+    let mut found: Vec<(usize, u32, String)> = compilation
+        .semantic_diagnostics()
+        .iter()
+        .filter(|entry| entry.tree == first && entry.diagnostic.is_error())
+        .map(|entry| {
+            let start = entry.diagnostic.span().start();
+            let line = source[..start as usize].matches('\n').count() + 1;
+            let shown = format!(
+                "{line}: {} {}",
+                entry.diagnostic.id(),
+                entry.diagnostic.message()
+            );
+            (line, start, shown)
+        })
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, _, shown)| shown).collect()
+}
+
+#[test]
+fn an_attribute_that_may_be_given_once_and_is_given_twice_is_cs0579() {
+    let found = reported(
+        "using System;
+[module: Once]
+[module: Once]
+[assembly: Many, Many, Heir, Heir]
+[AttributeUsage(AttributeTargets.All, AllowMultiple = true)] class ManyAttribute : Attribute { }
+class HeirAttribute : ManyAttribute { }
+class OnceAttribute : Attribute { }
+class GenAttribute<T> : Attribute { }
+[Once, OnceAttribute] class A { }
+[Gen<int>, Gen<string>] class B { }
+class C {
+    [field: Once] [Once] [property: Once] int P { get; set; }
+    [return: Once] [method: Once] int M([Once, Once] int a) => a;
+}
+[Once] partial class D { [Once] partial void Q(); }
+[Once] partial class D { [Once] partial void Q() { } }",
+        &[],
+    );
+    assert_eq!(
+        found,
+        [
+            "3: CS0579 Duplicate 'Once' attribute",
+            "9: CS0579 Duplicate 'OnceAttribute' attribute",
+            "10: CS0579 Duplicate 'Gen<>' attribute",
+            "12: CS0579 Duplicate 'Once' attribute",
+            "13: CS0579 Duplicate 'Once' attribute",
+            "16: CS0579 Duplicate 'Once' attribute",
+            "16: CS0579 Duplicate 'Once' attribute",
+        ]
+    );
+}
+
+#[test]
+fn an_attribute_whose_usage_is_not_known_may_be_given_twice() {
+    let found = codes(
+        "[System.AttributeUsage(System.AttributeTargets.All, AllowMultiple = true)] class A : System.Attribute { }
+[A, A] class C { }",
+    );
+    assert!(!found.iter().any(|code| code == "CS0579"), "{found:?}");
+}
+
+#[test]
+fn an_experimental_api_is_reported_under_its_own_id() {
+    let source = "using System.Diagnostics.CodeAnalysis;
+namespace N;
+class Ids { public const string A = \"EXP1\"; }
+[Experimental(Ids.A, UrlFormat = \"https://x/{0}\")] class X { public static void S() { } }
+class C {
+    [Experimental(\"EXP2\", Message = \"use Q\")] public static int P { get; set; }
+    [Experimental(\"EXP3\")] public static C operator +(C a, C b) => a;
+}
+class D {
+    X field;
+    [Experimental(\"EXP4\")] void Quiet() { X.S(); C.P = 1; }
+    void M(C c) {
+        C.P = 1;
+        var sum = c + c;
+#pragma warning disable EXP2
+        C.P = 2;
+#pragma warning restore EXP2
+    }
+}
+[Experimental(\"not an id\")] class Y { }";
+    let tail =
+        "is for evaluation purposes only and is subject to change or removal in future updates";
+    assert_eq!(
+        reported(source, &[]),
+        [
+            format!("10: EXP1 'N.X' {tail}. Suppress this diagnostic to proceed. (https://x/EXP1)"),
+            format!("13: EXP2 'N.C.P' {tail}: 'use Q'. Suppress this diagnostic to proceed."),
+            format!(
+                "14: EXP3 'N.C.operator +(N.C, N.C)' {tail}. Suppress this diagnostic to proceed."
+            ),
+            "20: CS9211 The diagnosticId argument to the 'Experimental' attribute must be a valid identifier"
+                .to_string(),
+        ]
+    );
+    // Code of an experimental assembly uses its own freely.
+    let all = "[assembly: System.Diagnostics.CodeAnalysis.Experimental(\"ALL\")]";
+    assert_eq!(reported(source, &[all]).len(), 1);
+}
+
+#[test]
+fn a_type_named_as_a_variable_of_it_is_not_reported() {
+    let found = reported(
+        "using System.Diagnostics.CodeAnalysis;
+[Experimental(\"T\")] enum Kind { A }
+class C {
+    [Experimental(\"P\")] Kind Kind { get; set; }
+    void M() {
+        var a = Kind.A;
+        var b = Kind;
+        var c = b == Kind.A;
+        var d = nameof(Kind);
+    }
+}
+class D { object o = Kind.A; }",
+        &[],
+    );
+    let ids: Vec<&str> = found
+        .iter()
+        .map(|line| line.split(" '").next().unwrap_or_default())
+        .collect();
+    assert_eq!(ids, ["7: P", "9: P", "12: T"]);
 }

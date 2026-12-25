@@ -95,7 +95,7 @@ dotnet out/Program.dll
 
 # csc-style options: more sources, language version, entry point, checked, defines
 cargo run --release -p rustlyn-emit --example build -- Program.cs out/ --source Other.cs \
-    --langversion 9 --main N.Program --checked --define TRACE
+    --langversion 9 --main N.Program --checked --define TRACE --nowarn CS0618
 ```
 
 Look at what the compiler sees:

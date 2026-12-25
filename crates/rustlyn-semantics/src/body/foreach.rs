@@ -17,6 +17,9 @@ use crate::corlib::SpecialType;
 use crate::symbol::{Modifiers, SymbolId, SymbolKind, TypeKind};
 use crate::types::Type;
 
+const GENERIC_ENUMERABLE: &str = "System.Collections.Generic.IEnumerable`1";
+const ENUMERABLE: &str = "System.Collections.IEnumerable";
+
 impl BodyBinder<'_> {
     pub(super) fn bind_foreach(&mut self, node: &SyntaxNode) -> BoundStatementKind {
         self.push_scope();
@@ -94,7 +97,7 @@ impl BodyBinder<'_> {
             let Some(value) = collection.take() else {
                 unreachable!("a typed collection was bound");
             };
-            match self.async_enumeration_of(value, &collection_type) {
+            match self.async_enumeration_of(value) {
                 Some(found) => asynchronous = Some(found),
                 None => {
                     self.pop_scope();
@@ -118,6 +121,7 @@ impl BodyBinder<'_> {
         let collection_type = if as_written.is_some() {
             collection_type
         } else {
+            collection = collection.and_then(|value| self.value_of_nullable(value));
             self.binder
                 .nullable_underlying(&collection_type)
                 .unwrap_or(collection_type)
@@ -431,6 +435,21 @@ impl BodyBinder<'_> {
         }
     }
 
+    /// What a `T?` that is walked holds, read through its `Value`, which
+    /// throws where there is nothing; any other value is itself.
+    fn value_of_nullable(&mut self, value: BoundExpression) -> Option<BoundExpression> {
+        let Some(inside) = self.binder.nullable_underlying(&value.ty) else {
+            return Some(value);
+        };
+        let property = self
+            .binder
+            .lookup_member(value.ty.symbol()?, "Value")
+            .into_iter()
+            .find(|candidate| self.kind_of(*candidate) == SymbolKind::Property)?;
+        let span = value.span;
+        Some(self.member_access(property, Some(Box::new(value)), inside, span))
+    }
+
     /// The collection as its `GetEnumerator` takes it: an extension's takes
     /// it as its first argument, converted to what that parameter is — `this
     /// object` boxes a struct collection.
@@ -540,7 +559,17 @@ impl BodyBinder<'_> {
             ),
             other => other.clone(),
         };
-        let (found, element) = self.enumeration_of(&walked_as, (collection.span, span))?;
+        let at = (collection.span, span);
+        // As in a `foreach`, an extension may take a `T?` as it is; what it
+        // holds is walked otherwise.
+        let (collection, (found, element)) = match self.enumeration_of(&walked_as, at) {
+            Some(found) => (collection, found),
+            None => {
+                let inside = self.binder.nullable_underlying(&walked_as)?;
+                let found = self.enumeration_of(&inside, at)?;
+                (self.value_of_nullable(collection)?, found)
+            }
+        };
         let element = match &collection_type {
             _ if walks_dynamic => Type::Dynamic,
             Type::Array { .. } => self.element_type_of(&collection_type),
@@ -796,36 +825,21 @@ impl BodyBinder<'_> {
     /// its token left to its default; then an extension (C# 9). The
     /// enumerator is disposed the way `await using` would dispose it, where
     /// it can be.
-    fn async_enumeration_of(
-        &mut self,
-        collection: BoundExpression,
-        collection_type: &Type,
-    ) -> Option<AsyncEnumeration> {
+    fn async_enumeration_of(&mut self, collection: BoundExpression) -> Option<AsyncEnumeration> {
         let span = collection.span;
         // An extension is asked about the collection as it was written.
         let written = collection.clone();
-        let (collection, collection_type) = match self.binder.nullable_underlying(collection_type) {
-            Some(inside) => {
-                let value = self
-                    .binder
-                    .lookup_member(collection_type.symbol()?, "Value")
-                    .into_iter()
-                    .find(|candidate| self.kind_of(*candidate) == SymbolKind::Property)?;
-                let read =
-                    self.member_access(value, Some(Box::new(collection)), inside.clone(), span);
-                (read, inside)
-            }
-            None => (collection, collection_type.clone()),
-        };
+        let collection = self.value_of_nullable(collection)?;
+        let collection_type = &collection.ty.clone();
         let get_enumerator = match self.pattern_call(
             collection.clone(),
-            &collection_type,
+            collection_type,
             "GetAsyncEnumerator",
             span,
             true,
         ) {
             Some(call) => call,
-            None => match self.async_enumerable_call(collection, &collection_type, span) {
+            None => match self.async_enumerable_call(collection, collection_type, span) {
                 Some(call) => call,
                 None => self.extension_call_at("GetAsyncEnumerator", written, span)?,
             },
@@ -997,26 +1011,29 @@ impl BodyBinder<'_> {
         // declares: `new void GetEnumerator()` beside an explicit
         // `IEnumerable.GetEnumerator` walks the collection through the
         // interface (Roslyn warns that the pattern's signature is wrong).
+        let declared_by = |method: SymbolId, interface: &str| {
+            let symbols = self.binder.compilation().symbols();
+            symbols
+                .get(method)
+                .container
+                .is_some_and(|container| symbols.qualified_name(container) == interface)
+        };
+        let through_interface = |interface: &str| {
+            self.member_through_where(collection, "GetEnumerator", SymbolKind::Method, |method| {
+                declared_by(method, interface)
+            })
+        };
         let parameterless = match parameterless {
             Some((method, through)) if matches!(self.member_type(method, &through), Type::Void) => {
-                [
-                    "System.Collections.Generic.IEnumerable`1",
-                    "System.Collections.IEnumerable",
-                ]
-                .iter()
-                .find_map(|interface| {
-                    self.member_through_where(
-                        collection,
-                        "GetEnumerator",
-                        SymbolKind::Method,
-                        |method| {
-                            let symbols = self.binder.compilation().symbols();
-                            symbols.get(method).container.is_some_and(|container| {
-                                symbols.qualified_name(container) == *interface
-                            })
-                        },
-                    )
-                })
+                [GENERIC_ENUMERABLE, ENUMERABLE]
+                    .into_iter()
+                    .find_map(through_interface)
+            }
+            // `class V<T> : IList, IList<T>` lists the plain interface first,
+            // and is a sequence of `T` all the same: the generic one is
+            // walked wherever there is one (§13.9.5.2).
+            Some((method, through)) if declared_by(method, ENUMERABLE) => {
+                through_interface(GENERIC_ENUMERABLE).or(Some((method, through)))
             }
             other => other,
         };
@@ -1043,6 +1060,7 @@ impl BodyBinder<'_> {
                     method,
                     type_arguments,
                     substitution,
+                    ..
                 } =
                     self.resolve_with_lambdas(&candidates, &mut arguments, &Type::Void, &[], true)?;
                 let enumerator_type = self

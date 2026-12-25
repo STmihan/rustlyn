@@ -1,18 +1,21 @@
 //! `[OverloadResolutionPriority(n)]` (C# 13): among the applicable members a
 //! type declares, only those of the highest priority stay candidates.
 
-use std::collections::HashMap;
+use std::cell::Cell;
 
-use rustlyn_syntax::{SyntaxKind, SyntaxNode, TokenValue};
+use rustlyn_syntax::{SyntaxKind, SyntaxNode, SyntaxTree, TokenValue};
 
+use crate::binder::Binder;
+use crate::bound::ConstantValue;
 use crate::compilation::Compilation;
+use crate::source_table::{FileEntries, Reading, SourceTable};
 use crate::symbol::SymbolId;
 
-/// Every `[OverloadResolutionPriority]` declared in source files, computed once.
-pub(crate) fn declared_priorities_map(compilation: &Compilation) -> &HashMap<SymbolId, i32> {
-    compilation
-        .priorities
-        .get_or_init(|| declared_priorities(compilation))
+thread_local! {
+    /// Whether this thread is finding the priorities out. One written as a
+    /// constant is bound, and a call in what is bound, wrong as it is there,
+    /// would ask for the priorities again.
+    static FINDING: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The priority a member's `[OverloadResolutionPriority]` gives it: 0
@@ -21,67 +24,68 @@ pub(crate) fn priority(compilation: &Compilation, member: SymbolId) -> i32 {
     if let Some(priority) = compilation.loaded.priorities.get(&member) {
         return *priority;
     }
-    declared_priorities_map(compilation)
+    if FINDING.get() {
+        return 0;
+    }
+    declared_priorities(compilation)
+        .symbols
         .get(&member)
-        .copied()
-        .unwrap_or(0)
+        .map_or(0, |(priority, _)| *priority)
 }
 
-/// Extracts every `[OverloadResolutionPriority]` declaration in a single
-/// already-parsed tree.
-pub(crate) fn declared_priorities_in_tree(
+/// How the priorities of a file are read.
+pub(crate) const PRIORITIES: Reading<i32> = Reading {
+    words: &["OverloadResolutionPriority"],
+    read: declared_in_tree,
+};
+
+/// Every `[OverloadResolutionPriority]` declared in the source, computed once.
+pub(crate) fn declared_priorities(compilation: &Compilation) -> &SourceTable<i32> {
+    compilation
+        .priorities
+        .get_or_init(|| SourceTable::build(compilation, PRIORITIES))
+}
+
+fn declared_in_tree(
     compilation: &Compilation,
     tree: usize,
-    syntax: &rustlyn_syntax::SyntaxTree,
-) -> Vec<(SymbolId, i32)> {
-    let mut entries = Vec::new();
-    for list in syntax
-        .root()
+    syntax: &SyntaxTree,
+) -> FileEntries<i32> {
+    let outer = FINDING.replace(true);
+    let root = syntax.root();
+    let binder = Binder::before_notices(compilation, tree, root.clone());
+    let mut found = FileEntries::default();
+    for list in root
         .descendants()
         .filter(|node| node.kind() == SyntaxKind::AttributeList)
     {
         let Some(declaration) = list.parent() else {
             continue;
         };
-        let Some(priority) = priority_of(declaration) else {
+        let Some((attribute, value)) = priority_attribute(declaration) else {
             continue;
         };
-        if let Some(symbol) = compilation.declared_symbol(tree, declaration.span()) {
-            entries.push((symbol, priority));
+        // Next to every one is a number as it stands.
+        let priority = integer(&value).or_else(|| {
+            found.from_constants = true;
+            let bound = binder.bind_attribute(tree, declaration, &attribute)?;
+            match binder.folded(bound.arguments.first()?)? {
+                ConstantValue::Int32(priority) => Some(priority),
+                _ => None,
+            }
+        });
+        if let Some(priority) = priority
+            && let Some(symbol) = compilation.declared_symbol(tree, declaration.span())
+        {
+            found.symbols.push((symbol, priority));
         }
     }
-    entries
-}
-
-/// Every declaration in the source with a priority on it. A file that never
-/// says `OverloadResolutionPriority` is neither parsed nor walked: the text
-/// is asked before the tree, as in `obsolete`.
-fn declared_priorities(compilation: &Compilation) -> HashMap<SymbolId, i32> {
-    const EPHEMERAL_THRESHOLD: usize = 64;
-    let total = compilation.trees().len();
-    let use_ephemeral = total > EPHEMERAL_THRESHOLD;
-    let matching: Vec<usize> = (compilation.corlib_trees..total)
-        .filter(|&tree| crate::obsolete::says(compilation, tree, "OverloadResolutionPriority"))
-        .collect();
-    let per_tree = crate::parallel::map(&matching, |&tree| {
-        let syntax = if use_ephemeral {
-            compilation.trees().get_ephemeral(tree)
-        } else {
-            compilation.trees().get(tree)
-        };
-        let Some(syntax) = syntax else {
-            return Vec::new();
-        };
-        declared_priorities_in_tree(compilation, tree, &syntax)
-    });
-    let mut found = HashMap::new();
-    for (symbol, priority) in per_tree.into_iter().flatten() {
-        found.insert(symbol, priority);
-    }
+    FINDING.set(outer);
     found
 }
 
-fn priority_of(node: &SyntaxNode) -> Option<i32> {
+/// The `[OverloadResolutionPriority]` on a declaration, and its argument.
+fn priority_attribute(node: &SyntaxNode) -> Option<(SyntaxNode, SyntaxNode)> {
     let attribute = node
         .children()
         .filter(|child| child.kind() == SyntaxKind::AttributeList)
@@ -111,7 +115,7 @@ fn priority_of(node: &SyntaxNode) -> Option<i32> {
         .find(|child| child.kind() == SyntaxKind::AttributeArgument)?
         .children()
         .last()?;
-    integer(&value)
+    Some((attribute, value))
 }
 
 /// An `int` written as a literal, negated or parenthesized.

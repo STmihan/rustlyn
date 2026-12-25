@@ -389,13 +389,35 @@ impl BodyBinder<'_> {
     /// A place that is read and then written, with what locates it — the
     /// object a property or field is on, an indexer's receiver and indices,
     /// an array and its indices — kept in temporaries: the assignments that
-    /// fill them, and the place reading them. `None` where the place is on
-    /// a struct that is not a variable, whose copy would take the write.
+    /// fill them, and the place reading them. A struct is located by where it
+    /// lives, and `None` is for one that is not a variable, whose copy would
+    /// take the write.
     pub(super) fn kept_place(
         &mut self,
         target: &BoundExpression,
     ) -> Option<(Vec<BoundExpression>, BoundExpression)> {
+        if self.hands_back_reference(target) {
+            return Some(self.referenced_variable(target));
+        }
         let mut prelude = Vec::new();
+        let mut place = target.clone();
+        // A struct's member is reached through the struct's own place.
+        if let BoundExpressionKind::Field {
+            receiver: Some(receiver),
+            ..
+        }
+        | BoundExpressionKind::Property {
+            receiver: Some(receiver),
+            ..
+        }
+        | BoundExpressionKind::IndexerAccess { receiver, .. } = &mut place.kind
+            && !receiver
+                .ty
+                .is_reference_type(self.binder.compilation().symbols())
+            && !matches!(receiver.ty, Type::Array { .. })
+        {
+            **receiver = self.stable_part(receiver, &mut prelude)?;
+        }
         let mut keep = |this: &mut Self, value: &mut BoundExpression| {
             if matches!(
                 value.kind,
@@ -425,7 +447,6 @@ impl BodyBinder<'_> {
         let symbols = self.binder.compilation().symbols();
         let reference =
             |ty: &Type| ty.is_reference_type(symbols) || matches!(ty, Type::Array { .. });
-        let mut place = target.clone();
         match &mut place.kind {
             BoundExpressionKind::Field {
                 receiver: Some(receiver),
@@ -435,20 +456,18 @@ impl BodyBinder<'_> {
                 receiver: Some(receiver),
                 ..
             } => {
-                if !reference(&receiver.ty) {
-                    return None;
+                if reference(&receiver.ty) {
+                    keep(self, receiver);
                 }
-                keep(self, receiver);
             }
             BoundExpressionKind::IndexerAccess {
                 receiver,
                 arguments,
                 ..
             } => {
-                if !reference(&receiver.ty) {
-                    return None;
+                if reference(&receiver.ty) {
+                    keep(self, receiver);
                 }
-                keep(self, receiver);
                 for argument in arguments.iter_mut() {
                     if matches!(argument.kind, BoundExpressionKind::RefArgument { .. }) {
                         return None;
@@ -1071,26 +1090,41 @@ impl BodyBinder<'_> {
             return BoundExpression::new(BoundExpressionKind::Sequence(prelude), stored, span);
         }
         // `n += a` on an `int?` is `n = (int?)(n + a)` with the `+` lifted
-        // (§12.21.4): null in, null out.
-        if plain_place
-            && !is_delegate
-            && operator != BinaryOperator::Coalesce
-            && self.binder.nullable_underlying(&stored).is_some()
-            && !typeless(&value)
-        {
-            let combined = self.bind_binary_on(operator, target.clone(), value, span);
-            if !combined.ty.is_error() {
+        // (§12.21.4): null in, null out. A dearer place does without only
+        // where the operator is a predefined one, which the emitter lifts.
+        let lifted = (!is_delegate && operator != BinaryOperator::Coalesce && !typeless(&value))
+            .then(|| self.binder.nullable_underlying(&stored))
+            .flatten();
+        if let Some(underlying) = lifted {
+            let located = if plain_place {
+                Some((Vec::new(), target.clone()))
+            } else if self.compound_operand_kind(&underlying).is_none()
+                && !self.is_decimal(&underlying)
+            {
+                self.kept_place(&target)
+            } else {
+                None
+            };
+            if let Some((mut steps, place)) = located {
+                let combined = self.bind_binary_on(operator, place.clone(), value, span);
+                if combined.ty.is_error() {
+                    return combined;
+                }
                 let result = self.convert(combined, &stored);
-                return BoundExpression::new(
+                let assignment = BoundExpression::new(
                     BoundExpressionKind::Assignment {
-                        target: Box::new(target),
+                        target: Box::new(place),
                         value: Box::new(result),
                     },
-                    stored,
+                    stored.clone(),
                     span,
                 );
+                if steps.is_empty() {
+                    return assignment;
+                }
+                steps.push(assignment);
+                return BoundExpression::new(BoundExpressionKind::Sequence(steps), stored, span);
             }
-            return combined;
         }
         // `y += 5` on an `IntHolder?` that converts to and from `int`: the
         // predefined `+` through the conversions, and the result converted

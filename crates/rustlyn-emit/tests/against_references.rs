@@ -6181,9 +6181,7 @@ static class Program
 
 #[test]
 fn an_extern_method_and_an_extern_local_function_call_into_an_unmanaged_library() {
-    check(
-        "pinvoke",
-        r#"
+    let source = r#"
 using System;
 using System.Runtime.InteropServices;
 static class Program
@@ -6202,9 +6200,16 @@ static class Program
         Console.WriteLine(Twice(-4));
     }
 }
-"#,
-        "True\n8\n",
-    );
+"#;
+    // The C library goes by another name on Windows, and so does its `getpid`.
+    let source = if cfg!(windows) {
+        source
+            .replace("\"libc\"", "\"msvcrt\"")
+            .replace("\"getpid\"", "\"_getpid\"")
+    } else {
+        source.to_string()
+    };
+    check("pinvoke", &source, "True\n8\n");
 }
 
 #[test]
@@ -6416,6 +6421,8 @@ static class Program
 {
     static void Main()
     {
+        // A Windows console would get the letters in its own code page.
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
         var names = typeof(Program).Assembly.GetManifestResourceNames();
         Console.WriteLine(string.Join(",", names));
         var manager = new ResourceManager("Demo.Strings", typeof(Program).Assembly);
@@ -6876,6 +6883,8 @@ static class Program
 {
     static void Main()
     {
+        // A Windows console would get the letters in its own code page.
+        Console.OutputEncoding = System.Text.Encoding.UTF8;
         var root = new Sym { Local = 3 };
         var child = new Sym { Parent = root };
         var chars = "héllo".ToCharArray();
@@ -9662,6 +9671,232 @@ namespace System
 }
 
 #[test]
+fn a_collection_with_two_type_parameters_is_built_of_what_it_enumerates() {
+    check(
+        "collection_built_of_pairs",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+[CollectionBuilder(typeof(Map), nameof(Map.Create))]
+readonly struct Map<K, V> : IEnumerable<KeyValuePair<K, V>>, IEnumerable<(K Key, V Value)>
+{
+    readonly List<(K Key, V Value)> all;
+    public Map(IEnumerable<(K, V)> pairs) { all = new List<(K Key, V Value)>(); foreach (var pair in pairs) all.Add(pair); }
+    public List<(K Key, V Value)>.Enumerator GetEnumerator() => all.GetEnumerator();
+    IEnumerator<(K Key, V Value)> IEnumerable<(K Key, V Value)>.GetEnumerator() => all.GetEnumerator();
+    IEnumerator<KeyValuePair<K, V>> IEnumerable<KeyValuePair<K, V>>.GetEnumerator() => throw null;
+    IEnumerator IEnumerable.GetEnumerator() => all.GetEnumerator();
+}
+static class Map
+{
+    public static Map<K, V> Create<K, V>(IEnumerable<(K, V)> pairs) { Console.Write("sequence "); return new(pairs); }
+    public static Map<K, V> Create<K, V>(ReadOnlySpan<(K, V)> pairs) { Console.Write("span "); return new(pairs.ToArray()); }
+}
+class P
+{
+    static Map<K, V> One<K, V>(K key, V value) => [(key, value)];
+    static void Main()
+    {
+        Map<int, string> none = [], two = [(1, "a"), (2, "b")], more = [.. two, (3, "c")];
+        foreach (var map in new[] { none, two, more, One(7, "x") })
+        {
+            foreach (var (key, value) in map) Console.Write(key + value);
+            Console.WriteLine();
+        }
+    }
+}
+"#,
+        "span span span span \n1a2b\n1a2b3c\n7x\n",
+    );
+}
+
+#[test]
+fn a_record_derives_from_the_record_of_its_base_s_arity() {
+    check(
+        "record_base_arity",
+        r#"
+using System;
+class Val { }
+abstract partial record Val<F, A> { public abstract bool Is { get; } }
+abstract partial record Val<F, A>
+{
+    public sealed record Success(A Value) : Val<F, A> { public override bool Is => true; }
+    public sealed record Fail(F Value) : Val<F, A> { public override bool Is => false; }
+}
+class Outer<T> { public abstract record Part(T Of); }
+sealed record Whole(int N) : Outer<string>.Part("p");
+class P
+{
+    static void Main()
+    {
+        Val<int, string> made = new Val<int, string>.Success("a");
+        Console.WriteLine(made);
+        Console.WriteLine(made == new Val<int, string>.Success("a"));
+        Console.WriteLine(new Whole(3));
+    }
+}
+"#,
+        "Success { Is = True, Value = a }\nTrue\nWhole { Of = p, N = 3 }\n",
+    );
+}
+
+#[test]
+fn a_generic_method_fills_no_slot_of_one_that_is_not() {
+    check(
+        "generic_equals_slot",
+        r#"
+using System;
+struct Maybe<A> : IEquatable<Maybe<A>>
+{
+    public bool Equals(Maybe<A> other) => true;
+    public bool Equals<By>(Maybe<A> other) => false;
+}
+class P
+{
+    static void Main()
+    {
+        IEquatable<Maybe<int>> one = new Maybe<int>();
+        Console.WriteLine(one.Equals(default));
+        foreach (var method in typeof(Maybe<int>).GetMethods())
+            if (method.Name == "Equals" && method.IsGenericMethod) Console.WriteLine(method.IsVirtual);
+    }
+}
+"#,
+        "True\nFalse\n",
+    );
+}
+
+#[test]
+fn a_static_member_with_tuples_of_the_type_s_parameter_answers_its_interface() {
+    check(
+        "static_abstract_tuples",
+        r#"
+using System;
+struct Maybe<A> { }
+interface IConflict<V>
+{
+    static abstract (long At, Maybe<V> Value) Resolve((long At, Maybe<V> Value) current, (long At, Maybe<V> Value) proposed);
+}
+struct Last<V> : IConflict<V>
+{
+    public static (long At, Maybe<V> Value) Resolve((long At, Maybe<V> Value) current, (long At, Maybe<V> Value) proposed) =>
+        proposed.At >= current.At ? proposed : current;
+}
+class P
+{
+    static long Resolve<C, V>() where C : IConflict<V> => C.Resolve((1, default), (2, default)).At;
+    static void Main() => Console.WriteLine(Resolve<Last<int>, int>());
+}
+"#,
+        "2\n",
+    );
+}
+
+#[test]
+fn a_static_explicit_implementation_answers_for_the_interface_it_names() {
+    check(
+        "static_explicit_implementations",
+        r#"
+using System;
+interface IOne<F> where F : IOne<F>
+{
+    static abstract string Empty<A>();
+    static abstract string Name { get; }
+    static abstract F operator +(F a, F b);
+}
+interface ITwo<F> where F : ITwo<F>
+{
+    static abstract string Empty<A>();
+    static abstract string Name { get; }
+    static abstract F operator +(F a, F b);
+}
+interface IBase { static abstract string Of(); }
+interface IDerived : IBase { static string IBase.Of() => "derived"; }
+class Through : IDerived { }
+class Both : IOne<Both>, ITwo<Both>
+{
+    static string IOne<Both>.Empty<A>() => "one";
+    static string ITwo<Both>.Empty<A>() => "two";
+    static string IOne<Both>.Name => "One";
+    static string ITwo<Both>.Name => "Two";
+    static Both IOne<Both>.operator +(Both a, Both b) => null;
+    static Both ITwo<Both>.operator +(Both a, Both b) => a;
+}
+class Mixed : IOne<Mixed>, ITwo<Mixed>
+{
+    public static string Empty<A>() => "public";
+    static string ITwo<Mixed>.Empty<A>() => "two";
+    public static string Name => "Public";
+    static string IOne<Mixed>.Name => "One";
+    public static Mixed operator +(Mixed a, Mixed b) => a;
+    static Mixed IOne<Mixed>.operator +(Mixed a, Mixed b) => null;
+}
+class P
+{
+    static void One<F>(F f) where F : IOne<F> => Console.WriteLine(F.Empty<int>() + F.Name + (f + f == null));
+    static void Two<F>(F f) where F : ITwo<F> => Console.WriteLine(F.Empty<int>() + F.Name + (f + f == null));
+    static string Of<T>() where T : IBase => T.Of();
+    static void Main()
+    {
+        One(new Both());
+        Two(new Both());
+        One(new Mixed());
+        Two(new Mixed());
+        Console.WriteLine(Of<Through>());
+    }
+}
+"#,
+        "oneOneTrue\ntwoTwoFalse\npublicOneTrue\ntwoPublicFalse\nderived\n",
+    );
+}
+
+#[test]
+fn a_capturing_local_function_of_a_struct_may_iterate_or_await() {
+    check(
+        "struct_closure_machines",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+struct S
+{
+    public int N;
+    public IEnumerable<int> Walk(int a) { return Each(); IEnumerable<int> Each() { yield return a; } }
+    public Task<int> Wait(int a) { return Later(); async Task<int> Later() { await Task.Yield(); return a + 1; } }
+    public Func<Task<int>> Made(int a) => async () => { await Task.Yield(); return a + 3; };
+    public async IAsyncEnumerable<int> Both(int a)
+    {
+        await foreach (var x in Each()) yield return x;
+        async IAsyncEnumerable<int> Each() { await Task.Yield(); yield return a + 2; }
+    }
+    public IEnumerable<int> Nested(int a)
+    {
+        Func<int, IEnumerable<int>> f = b => { return Each(); IEnumerable<int> Each() { yield return a + b; } };
+        return f(5);
+    }
+    public IEnumerable<int> Own() { yield return N; }
+}
+class P
+{
+    static async Task Main()
+    {
+        var s = new S { N = 9 };
+        foreach (var x in s.Walk(1)) Console.WriteLine(x);
+        Console.WriteLine(await s.Wait(1));
+        await foreach (var x in s.Both(1)) Console.WriteLine(x);
+        Console.WriteLine(await s.Made(1)());
+        foreach (var x in s.Nested(1)) Console.WriteLine(x);
+        foreach (var x in s.Own()) Console.WriteLine(x);
+    }
+}
+"#,
+        "1\n2\n3\n4\n6\n9\n",
+    );
+}
+
+#[test]
 fn a_collection_expression_takes_with_arguments_and_infers_its_element_type() {
     check(
         "collection_with_arguments",
@@ -10710,6 +10945,79 @@ class C
 }
 "#,
         "index 2\n",
+    );
+}
+
+#[test]
+fn a_struct_field_reached_through_a_type_parameter_is_written_in_the_object() {
+    // Only a class constraint gives a `T` fields, so a `T` variable holds a
+    // reference to them: the address of `t.Span` is an offset from the
+    // object, not from the variable `t`.
+    check(
+        "StructFieldThroughTypeParameter",
+        r#"
+using System;
+struct Inner { public int N; public void Bump() => N++; }
+struct Span
+{
+    public string File;
+    public int Start { get; set; }
+    public Inner In;
+    public override string ToString() => File + ":" + Start + ":" + In.N;
+}
+class Node { public Span Span; }
+class Leaf : Node { }
+class Holder<T> where T : Node, new()
+{
+    public T Value = new T();
+    public void Write() { Value.Span.Start += 2; Value.Span.In.Bump(); }
+}
+class Program
+{
+    static void Add(ref int n, int by) => n += by;
+    static T Create<T>() where T : Node, new() =>
+        new T() { Span = { File = "a", Start = 3, In = { N = 7 } } };
+    static void Local<T>(T node) where T : Node
+    {
+        var t = node;
+        t.Span.File = "b";
+        t.Span.Start += 5;
+        t.Span.In.N++;
+        t.Span.In.Bump();
+        Add(ref t.Span.In.N, 10);
+        ref Inner inner = ref t.Span.In;
+        inner.N += 100;
+    }
+    static void ByValue<T>(T t) where T : Node { t.Span.Start = 20; t.Span.In.Bump(); }
+    static void ByRef<T>(ref T t) where T : Node { t.Span.Start++; t.Span.In.Bump(); }
+    // `in` makes the reference read-only, not the object it refers to.
+    static void ByIn<T>(in T t) where T : Node { t.Span.Start++; t.Span.In.Bump(); }
+    static void Each<T>(T[] all) where T : Node
+    {
+        all[0].Span.In.Bump();
+        foreach (var t in all) { t.Span.Start++; t.Span.In.Bump(); }
+    }
+    static void Main()
+    {
+        var leaf = Create<Leaf>();
+        Console.WriteLine(leaf.Span);
+        Local(leaf);
+        Console.WriteLine(leaf.Span);
+        ByValue(leaf);
+        Console.WriteLine(leaf.Span);
+        ByRef(ref leaf);
+        Console.WriteLine(leaf.Span);
+        ByIn(in leaf);
+        Console.WriteLine(leaf.Span);
+        Each(new[] { leaf });
+        Console.WriteLine(leaf.Span);
+        var holder = new Holder<Leaf>();
+        holder.Write();
+        Console.WriteLine(holder.Value.Span);
+    }
+}
+"#,
+        "a:3:7\nb:8:119\nb:20:120\nb:21:121\nb:22:122\nb:23:124\n:2:1\n",
     );
 }
 
@@ -16922,6 +17230,306 @@ static class Program
 }
 
 #[test]
+fn a_generic_method_forwards_an_in_parameter_to_its_interface() {
+    // The forwarder of a generic method is as generic as it, constraints and
+    // all: on a generic struct, called constrained and boxed, and on a plain
+    // one with two overloads and a `ref readonly` return.
+    check(
+        "GenericMethodInForwarder",
+        r#"
+using System;
+public interface IEq<T> { bool Eq(T a, T b); }
+public struct IntEq : IEq<int> { public bool Eq(int a, int b) => a == b; }
+public interface IList2<T>
+{
+    int Add(in T item);
+    int Find<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T>;
+}
+public struct L<T, TStack> : IList2<T> where TStack : struct
+{
+    T last; int count;
+    public int Add(in T item) { last = item; return count++; }
+    public int Find<TEq>(in T item, TEq eq = default) where TEq : struct, IEq<T> => eq.Eq(item, last) ? 7 : -1;
+}
+public interface IHandler { void Hit(int x); }
+public struct Handler : IHandler { public int Total; public void Hit(int x) { Total += x; } }
+public interface IShape
+{
+    void Ray<T>(in int pose, in long ray, ref float t, ref T handler) where T : struct, IHandler;
+    void Ray<T>(in int pose, ref string rays, ref T handler) where T : struct, IHandler;
+    ref readonly int At<T>(in T index);
+}
+public struct Shape : IShape
+{
+    static int held = 3;
+    public void Ray<T>(in int pose, in long ray, ref float t, ref T handler) where T : struct, IHandler { handler.Hit(pose + (int)ray); t = 2; }
+    public void Ray<T>(in int pose, ref string rays, ref T handler) where T : struct, IHandler { handler.Hit(pose * 100); rays = "z"; }
+    public ref readonly int At<T>(in T index) => ref held;
+}
+static class Program
+{
+    static int Find<TList>(ref TList list) where TList : IList2<int> { list.Add(5); return list.Find<IntEq>(5) * 10 + list.Find<IntEq>(6); }
+    static void Main()
+    {
+        var list = new L<int, long>();
+        Console.WriteLine(Find(ref list));
+        IList2<int> boxed = list;
+        Console.WriteLine(boxed.Find<IntEq>(5));
+        IShape shape = new Shape();
+        var handler = new Handler(); float t = 0; string rays = "a";
+        shape.Ray(1, 2, ref t, ref handler);
+        shape.Ray(4, ref rays, ref handler);
+        Console.WriteLine(handler.Total + " " + t + " " + rays + " " + shape.At("x"));
+    }
+}
+"#,
+        "69\n7\n403 2 z 3\n",
+    );
+}
+
+#[test]
+fn an_in_parameter_is_forwarded_by_the_overload_that_answers_the_interface() {
+    // Which overload answers `I<int>.M(in T)` is known only once the
+    // construction says what `T` is; an overload that answers nothing leaves
+    // a default implementation alone; and an explicit implementation speaks
+    // for its own interface, not for another's member of the same name.
+    check(
+        "InForwarderOverloads",
+        r#"
+using System;
+public interface I<T> { void M(in T x); void G<U>(in T x, U u); }
+public class C : I<int>
+{
+    public void M(in string x) => Console.WriteLine("M string");
+    public void M(int x) => Console.WriteLine("M by value");
+    public void M(in int x) => Console.WriteLine("M int");
+    public void G<U>(in string x, U u) => Console.WriteLine("G string");
+    public void G<U>(in int x, U u) => Console.WriteLine("G int");
+}
+public interface IDefault<T> { void D(in T x) => Console.WriteLine("default"); }
+public class E : IDefault<int> { public void D(in string x) => Console.WriteLine("D string"); }
+public interface IA { void M(in int x); void G<T>(in T x); }
+public interface IB { void M(in int x); void M(in string x); void G<T>(in T x); }
+public class F : IA, IB
+{
+    void IA.M(in int x) => Console.WriteLine("IA.M");
+    public void M(in int x) => Console.WriteLine("F.M int");
+    public void M(in string x) => Console.WriteLine("F.M string");
+    void IA.G<T>(in T x) => Console.WriteLine("IA.G");
+    public void G<T>(in T x) => Console.WriteLine("F.G");
+}
+static class Program
+{
+    static void Main()
+    {
+        I<int> i = new C(); i.M(1); i.G(1, "u");
+        ((IDefault<int>)new E()).D(1);
+        IA a = new F(); a.M(1); a.G(1);
+        IB b = new F(); b.M(1); b.M("s"); b.G(1);
+    }
+}
+"#,
+        "M int\nG int\ndefault\nIA.M\nIA.G\nF.M int\nF.M string\nF.G\n",
+    );
+}
+
+#[test]
+fn a_static_abstract_member_with_an_in_parameter_is_answered_through_a_forwarder() {
+    // The interface's `in` is under `modreq(InAttribute)` for a static member
+    // too, and a static method's is not: a private static method with the
+    // interface's signature is what the `MethodImpl` row names. A generic
+    // method is paired by its type parameters whatever they are called.
+    check(
+        "StaticInForwarder",
+        r#"
+using System;
+public interface IAdd<TSelf, TOther, TResult> where TSelf : IAdd<TSelf, TOther, TResult>
+{
+    static abstract TResult operator +(in TSelf a, in TOther b);
+    static virtual int Kind(in TSelf a) => 1;
+    static abstract int Count<U>(in TSelf a, U u);
+    static abstract int Plain<U>(U u);
+}
+public struct V<T> : IAdd<V<T>, int, long>, IAdd<V<T>, string, string>
+{
+    public int X;
+    public static long operator +(in V<T> a, in int b) => a.X + b;
+    public static string operator +(in V<T> a, in string b) => a.X + b;
+    public static int Kind(in V<T> a) => 2;
+    public static int Count<TItem>(in V<T> a, TItem u) => 3;
+    public static int Plain<TItem>(TItem u) => 4;
+}
+static class Program
+{
+    static R Add<S, O, R>(S s, O o) where S : IAdd<S, O, R>
+    {
+        Console.Write(S.Kind(s) + " " + S.Count(s, 'c') + " " + S.Plain(1.5) + " ");
+        return s + o;
+    }
+    static void Main()
+    {
+        var v = new V<byte> { X = 1 };
+        Console.WriteLine(Add<V<byte>, int, long>(v, 2));
+        Console.WriteLine(Add<V<byte>, string, string>(v, "s"));
+    }
+}
+"#,
+        "2 3 4 3\n2 3 4 1s\n",
+    );
+}
+
+#[test]
+fn an_element_of_an_array_of_pointers_is_not_loaded_as_a_reference() {
+    // `ldelem.ref` gives an object, which the runtime refuses to pass where
+    // a pointer goes: "Common Language Runtime detected an invalid program".
+    check(
+        "PointerArrayElement",
+        r#"
+static unsafe class Program
+{
+    static long Address(void* p) => (long)p;
+    static int Twice(int x) => x * 2;
+    static void Main()
+    {
+        var blocks = new byte*[2];
+        blocks[1] = (byte*)7;
+        System.Console.WriteLine(Address(blocks[1]));
+        byte* held = blocks[1];
+        System.Console.WriteLine(Address(held));
+        var functions = new delegate*<int, int>[] { &Twice };
+        delegate*<int, int> twice = functions[0];
+        System.Console.WriteLine(twice(4) + functions[0](1));
+    }
+}
+"#,
+        "7\n7\n10\n",
+    );
+}
+
+#[test]
+fn an_indexer_of_a_generic_type_forwards_its_in_parameter() {
+    // The accessors are called on the type's own construction, as a method
+    // of a generic type is.
+    check(
+        "GenericIndexerInForwarder",
+        r#"
+using System;
+public interface IMap<TKey, TValue> { TValue this[in TKey key] { get; set; } }
+public class Map<TKey, TValue> : IMap<TKey, TValue>
+{
+    TValue held;
+    public TValue this[in TKey key] { get => held; set => held = value; }
+}
+public struct Shared<T> : IMap<T, int>
+{
+    static int held;
+    public int this[in T key] { get { return held + 1; } set { held = value; } }
+}
+static class Program
+{
+    static void Main()
+    {
+        IMap<int, string> map = new Map<int, string>();
+        map[3] = "three";
+        IMap<string, int> shared = new Shared<string>();
+        shared["x"] = 5;
+        Console.WriteLine(map[3] + " " + shared["x"]);
+        Console.WriteLine(typeof(Map<int, int>).GetMethod("get_Item").IsVirtual);
+    }
+}
+"#,
+        "three 6\nFalse\n",
+    );
+}
+
+#[test]
+fn an_interface_is_answered_by_a_method_of_a_base_class_the_runtime_cannot_find() {
+    // The base's `in` has no modifier where the interface's has one, or the
+    // member is static and has no slot: the class that lists the interface
+    // calls the base's from a method of its own, generic where the base's
+    // is, with its constraints said in the class's terms.
+    check(
+        "InheritedInForwarder",
+        r#"
+using System;
+using System.Collections.Generic;
+public interface IEq<T> { }
+public struct Eq : IEq<int> { }
+public interface I<T>
+{
+    void M(in T x);
+    int F<U>(in T x, U u) where U : struct, IEq<T>;
+    T this[in T key] { get; set; }
+    int Default(in T x) => 0;
+}
+public class Base<TOther, T>
+{
+    T held;
+    public void M(in T x) => Console.WriteLine("Base.M " + x);
+    public int F<U>(in T x, U u) where U : struct, IEq<T> => 5;
+    public T this[in T key] { get => held; set => held = value; }
+    public int Default(in T x) => 7;
+}
+public class Middle<T> : Base<string, T> { }
+public class Derived<T> : Middle<T>, I<T> { public void M(string other, int more) { } public void M(long other) { } }
+public interface IStatic<T> where T : IStatic<T>
+{
+    static abstract int N { get; }
+    static abstract int Add(int x);
+    static abstract int Count<U>(in U u);
+    static virtual int Own => 1;
+}
+public class Statics { public static int N => 2; public static int Add(int x) => x + 1; public static int Count<U>(in U u) => 4; }
+public class E : Statics, IStatic<E> { public static int Own => 3; }
+public interface IConvert { List<TOut> ConvertAll<TOut>(Converter<int, TOut> converter); }
+public class Numbers : List<int>, IConvert { }
+static class Program
+{
+    static string Ask<T>() where T : IStatic<T> => T.N + " " + T.Add(9) + " " + T.Count("u") + " " + T.Own;
+    static void Main()
+    {
+        I<int> i = new Derived<int>();
+        i.M(1);
+        i[2] = 8;
+        Console.WriteLine(i.F(1, new Eq()) + " " + i[2] + " " + i.Default(1));
+        Console.WriteLine(Ask<E>());
+        IConvert numbers = new Numbers { 1, 2 };
+        Console.WriteLine(string.Join(",", numbers.ConvertAll(x => "n" + x)));
+    }
+}
+"#,
+        "Base.M 1\n5 8 7\n2 10 4 3\nn1,n2\n",
+    );
+}
+
+#[test]
+fn a_forwarder_is_named_for_the_constructed_interface() {
+    // Two constructions of one interface, and two interfaces of one name,
+    // each get a method of their own: `N.I<System.Int32>.M`, as an explicit
+    // implementation is named.
+    check(
+        "ForwarderNames",
+        r#"
+using System;
+using System.Linq;
+using System.Reflection;
+namespace N { public interface I<T> { void M(in int x); } public interface J { void M(in int x); } }
+namespace O { public interface J { void M(in int x); } }
+public class C : N.I<int>, N.I<string>, N.J, O.J { public void M(in int x) { } }
+static class Program
+{
+    static void Main()
+    {
+        var methods = typeof(C).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly);
+        Console.WriteLine(string.Join(" ", methods.Select(m => m.Name).OrderBy(name => name, StringComparer.Ordinal)));
+    }
+}
+"#,
+        "M N.I<System.Int32>.M N.I<System.String>.M N.J.M O.J.M\n",
+    );
+}
+
+#[test]
 fn operators_reach_a_struct_through_its_conversions_to_int() {
     // Unity's `LayerMask`: no `~`, `|` or `==` of its own, only conversions
     // to and from `int`, which the predefined operators go through.
@@ -18330,6 +18938,27 @@ class CheckedNative {
 /// `CS0000 'underlined'`, in the order of where they are; `None` where there
 /// is no framework to bind against.
 fn errors_with_library(name: &str, library: &str, source: &str) -> Option<Vec<String>> {
+    Some(
+        diagnosed_with_library(name, library, source)?
+            .iter()
+            .map(|diagnostic| {
+                let span = diagnostic.span();
+                format!(
+                    "{} '{}'",
+                    diagnostic.code(),
+                    &source[span.start() as usize..span.end() as usize]
+                )
+            })
+            .collect(),
+    )
+}
+
+/// The errors [`errors_with_library`] names.
+fn diagnosed_with_library(
+    name: &str,
+    library: &str,
+    source: &str,
+) -> Option<Vec<rustlyn_diagnostics::Diagnostic>> {
     let mut bytes = references()?.to_vec();
     let library_name = format!("{name}Library");
     let compilation = compiled(&library_name, library, &bytes);
@@ -18348,19 +18977,7 @@ fn errors_with_library(name: &str, library: &str, source: &str) -> Option<Vec<St
         .filter(rustlyn_diagnostics::Diagnostic::is_error)
         .collect();
     found.sort_by_key(|diagnostic| (diagnostic.span().start(), diagnostic.code()));
-    Some(
-        found
-            .iter()
-            .map(|diagnostic| {
-                let span = diagnostic.span();
-                format!(
-                    "{} '{}'",
-                    diagnostic.code(),
-                    &source[span.start() as usize..span.end() as usize]
-                )
-            })
-            .collect(),
-    )
+    Some(found)
 }
 
 /// What a library keeps for the types derived from its own.
@@ -20147,7 +20764,7 @@ class P {
   static string J2<T>() where T : I => (default(T) != null) + "" + (default(T) is null);
   static string N<T>() where T : class? => default(T) == null ? "null" : "nonnull";
   static void Show<T>() { Console.WriteLine(typeof(T).Name + ": " + A<T>() + A2<T>() + A3<T>() + A4<T>() + A5<T>() + A6<T>() + A7<T>() + A8<T>() + A9<T>() + A10<T>() + A11<T>() + A12(default(T)) + A13(default(T))); }
-  static void Main() {
+  static void Main() { System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
     Show<int>(); Show<SV>(); Show<string>(); Show<int?>(); Show<DateTime>(); Show<C>(); Show<SI>(); Show<I>(); Show<(int, int)>(); Show<object>(); Show<int[]>();
     Console.WriteLine(K<C>() + K<string>() + K2<C>());
     Console.WriteLine(S<int>() + S<SV>());
@@ -20270,7 +20887,7 @@ ref struct RS { public int A; public int Get() => A; }
 class P {
   static void T(string name, Action a) {
     try { a(); Console.WriteLine(name + ": no throw"); }
-    catch (SwitchExpressionException ex) { Console.WriteLine(name + ": " + ex.Message.Replace("\n", "\\n") + "|" + (ex.UnmatchedValue?.ToString() ?? "<null>") + "|" + (ex.UnmatchedValue?.GetType().Name ?? "-")); }
+    catch (SwitchExpressionException ex) { Console.WriteLine(name + ": " + ex.Message.Replace(Environment.NewLine, "\\n") + "|" + (ex.UnmatchedValue?.ToString() ?? "<null>") + "|" + (ex.UnmatchedValue?.GetType().Name ?? "-")); }
   }
   static int G<TT>(TT t) => t switch { string s => 1 };
   static int Dyn(dynamic d) => d switch { 1 => 1 };
@@ -20888,7 +21505,7 @@ static class Dump {
 }
 class P {
   static void Show<T>(Expression<T> e) { Console.WriteLine(e); Console.Write(Dump.Of(e)); }
-  static void Main() {
+  static void Main() { System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
     try { Show<Func<double,double>>(n => n + Math.PI); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
     try { Show<Func<int,int>>(n => n + int.MaxValue); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
     try { Show<Func<int,int>>(n => ~n); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
@@ -22995,7 +23612,7 @@ enum Status { Off, On }
 class Dto { public int Id { get; set; } public string Name { get; set; } public List<int> Items { get; set; } = new List<int>(); }
 class P {
   static void Show<T>(Expression<T> e) { Console.WriteLine(e); Console.Write(Dump.Of(e)); }
-  static void Main() {
+  static void Main() { System.Globalization.CultureInfo.CurrentCulture = System.Globalization.CultureInfo.InvariantCulture;
     var q = new List<Person>().AsQueryable();
     int min = 3; string nm = "x"; var ids = new List<int> { 1, 2 }; var arr = new[] { 1, 2 }; Status st = Status.On; DateTime d0 = DateTime.Today; int? nn = 4; decimal dec = 2.5m;
     try { Show<Func<IQueryable<Person>>>(() => q.Where(p => p.Id > min && p.Name.StartsWith(nm))); } catch (Exception ex) { Console.WriteLine("EX " + ex.GetType().Name + ": " + ex.Message); }
@@ -26314,7 +26931,8 @@ class P {
   }
 }
 "##,
-        r"Pk Public, SequentialLayout, Sealed, UnicodeClass, BeforeFieldInit layout=Sequential pack=1 size=0 charset=Unicode attrs=
+        // Only Windows reads the element type of a `SAFEARRAY` back.
+        &r"Pk Public, SequentialLayout, Sealed, UnicodeClass, BeforeFieldInit layout=Sequential pack=1 size=0 charset=Unicode attrs=
   A Public off=- attrs=
   B Public off=- attrs=
   S Public, HasFieldMarshal off=- attrs=MarshalAsAttribute ma=ByValTStr/8/0/0/VT_EMPTY///0
@@ -26443,7 +27061,15 @@ SpecialName
 21 9 64 16 40 16 8 8
 1 5 1 4 8 4 8
 ArgumentException
-",
+"
+        .replace(
+            "SafeArray/0/0/0/VT_EMPTY",
+            if cfg!(windows) {
+                "SafeArray/0/0/0/VT_I4"
+            } else {
+                "SafeArray/0/0/0/VT_EMPTY"
+            },
+        ),
     );
 }
 
@@ -30689,5 +31315,1506 @@ class Program {
 }
 "#,
         "True\n",
+    );
+}
+
+/// An interface that is several constructions of one generic interface is
+/// called through the one the arguments pick, on the variable itself where
+/// it is a type parameter's. The output is `csc`'s.
+#[test]
+fn a_call_reaches_the_construction_its_arguments_pick() {
+    check(
+        "Constructions",
+        r#"
+using System;
+using System.Linq.Expressions;
+using System.Threading.Tasks;
+
+interface IOne<T>
+{
+    string M(T value);
+    T Sum(T[] items);
+    string Map(Func<T, T> map, T value);
+    string Two(T first, T second);
+    string Gen<U>(T value, U other);
+    string Pick<U>(T value, Func<T, U> pick);
+    string All(params T[] items);
+}
+interface IBoth : IOne<int>, IOne<string>, IOne<double[]> { string Own(); }
+interface ISelf : IOne<int>, IOne<string>
+{
+    string Inside() => M("in") + M(7);
+}
+class Impl : IBoth, ISelf
+{
+    public string M(int value) => "int " + value;
+    public string M(string value) => "string " + value;
+    public string M(double[] value) => "doubles " + value.Length;
+    public int Sum(int[] items) => items.Length;
+    public string Sum(string[] items) => string.Join("+", items);
+    public double[] Sum(double[][] items) => items[0];
+    public string Map(Func<int, int> map, int value) => "int " + map(value);
+    public string Map(Func<string, string> map, string value) => "string " + map(value);
+    public string Map(Func<double[], double[]> map, double[] value) => "doubles " + map(value).Length;
+    public string Two(int first, int second) => "int " + first + second;
+    public string Two(string first, string second) => "string " + first + second;
+    public string Two(double[] first, double[] second) => "doubles";
+    public string Gen<U>(int value, U other) => "int " + typeof(U).Name;
+    public string Gen<U>(string value, U other) => "string " + typeof(U).Name;
+    public string Gen<U>(double[] value, U other) => "doubles " + typeof(U).Name;
+    public string Pick<U>(int value, Func<int, U> pick) => "int " + pick(value) + typeof(U).Name;
+    public string Pick<U>(string value, Func<string, U> pick) => "string " + pick(value) + typeof(U).Name;
+    public string Pick<U>(double[] value, Func<double[], U> pick) => "doubles " + pick(value) + typeof(U).Name;
+    public string All(params int[] items) => "ints " + items.Length;
+    public string All(params string[] items) => "strings " + items.Length;
+    public string All(params double[][] items) => "doubles " + items.Length;
+    public string Own() => "own";
+}
+interface ICount<T> { void Add(T value); }
+struct Counter : ICount<int>, ICount<string>
+{
+    public int Total;
+    void ICount<int>.Add(int value) => Total += value;
+    void ICount<string>.Add(string value) => Total += value.Length * 100;
+}
+class Program
+{
+    static void Fill<T>(ref T counter) where T : ICount<int>, ICount<string>
+    {
+        counter.Add("abc");
+        counter.Add(7);
+    }
+    static async Task<T> FillAsync<T>(T counter) where T : ICount<int>, ICount<string>
+    {
+        counter.Add(await Task.FromResult("abcd"));
+        counter.Add(await Task.FromResult(5));
+        return counter;
+    }
+    static string Through<T>(T both) where T : class, IOne<int>, IOne<string> => both.M("t") + both.M(1);
+    static string Loose<T>(T both) where T : IOne<int>, IOne<string>
+    {
+        Func<string, string> f = both.M;
+        return f("loose") + both?.M("q");
+    }
+    static async Task Main()
+    {
+        IBoth both = new Impl();
+        Console.WriteLine(both.M(1));
+        Console.WriteLine(both.M("a"));
+        Console.WriteLine(both.M(new double[3]));
+        Console.WriteLine(both.Sum(new[] { 1, 2 }) + 1);
+        Console.WriteLine(both.Sum(new[] { "x", "y" }).Length);
+        Console.WriteLine(both.Sum(new[] { new double[4] }).Length);
+        Console.WriteLine(both.Map(x => x + "!", "s"));
+        Console.WriteLine(both.Map(x => x + 1, 4));
+        Console.WriteLine(both.Map(x => new double[x.Length + 1], new double[1]));
+        Console.WriteLine(both.Two(second: "b", first: "a"));
+        Console.WriteLine(both.Gen("g", 1.5) + both.Gen(1, "u"));
+        Console.WriteLine(both.Gen<long>("g", 1));
+        Console.WriteLine(both.Pick("pick", s => s.Length) + both.Pick(3, n => n * 0.5));
+        Console.WriteLine(both.All("a", "b", "c") + both.All(1, 2));
+        Console.WriteLine(both?.M("cond") + both.Own());
+        Func<string, string> group = both.M;
+        Func<double[], string> other = new Func<double[], string>(both.M);
+        Console.WriteLine(group("group") + other(new double[2]));
+        Console.WriteLine(((ISelf)both).Inside());
+        Expression<Func<IBoth, string>> tree = b => b.M("tree");
+        Console.WriteLine(tree + " " + tree.Compile()(both));
+        var counter = new Counter();
+        Fill(ref counter);
+        Console.WriteLine(counter.Total);
+        Console.WriteLine((await FillAsync(new Counter())).Total);
+        Console.WriteLine(Through(new Impl()));
+        Console.WriteLine(Loose(new Impl()));
+    }
+}
+"#,
+        "int 1\n\
+         string a\n\
+         doubles 3\n\
+         3\n\
+         3\n\
+         4\n\
+         string s!\n\
+         int 5\n\
+         doubles 2\n\
+         string ab\n\
+         string Doubleint String\n\
+         string Int64\n\
+         string 4Int32int 1.5Double\n\
+         strings 3ints 2\n\
+         string condown\n\
+         string groupdoubles 2\n\
+         string inint 7\n\
+         b => b.M(\"tree\") string tree\n\
+         307\n\
+         405\n\
+         string tint 1\n\
+         string loosestring q\n",
+    );
+}
+
+/// A collection that lists `IList` before `IList<T>` is walked as the
+/// sequence of `T`, and one seen as a plain `IList` through the plain
+/// enumerator. The output is `csc`'s.
+#[test]
+fn a_loop_walks_the_generic_sequence_listed_after_a_plain_one() {
+    check(
+        "GenericSequence",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+
+class Sequence<T> : IList, IList<T>
+{
+    readonly List<T> items = new List<T>();
+    public Sequence(params T[] values) { items.AddRange(values); }
+    IEnumerator<T> IEnumerable<T>.GetEnumerator() => items.GetEnumerator();
+    IEnumerator IEnumerable.GetEnumerator() => throw new Exception("walked as objects");
+    int IList.Add(object value) => 0;
+    void IList.Clear() { }
+    bool IList.Contains(object value) => false;
+    int IList.IndexOf(object value) => -1;
+    void IList.Insert(int index, object value) { }
+    void IList.Remove(object value) { }
+    void IList.RemoveAt(int index) { }
+    bool IList.IsFixedSize => false;
+    bool IList.IsReadOnly => false;
+    object IList.this[int index] { get => items[index]; set { } }
+    void ICollection.CopyTo(Array array, int index) { }
+    int ICollection.Count => items.Count;
+    bool ICollection.IsSynchronized => false;
+    object ICollection.SyncRoot => this;
+    int IList<T>.IndexOf(T item) => -1;
+    void IList<T>.Insert(int index, T item) { }
+    void IList<T>.RemoveAt(int index) { }
+    T IList<T>.this[int index] { get => items[index]; set { } }
+    void ICollection<T>.Add(T item) { }
+    void ICollection<T>.Clear() { }
+    bool ICollection<T>.Contains(T item) => false;
+    void ICollection<T>.CopyTo(T[] array, int index) { }
+    bool ICollection<T>.Remove(T item) => false;
+    int ICollection<T>.Count => items.Count;
+    bool ICollection<T>.IsReadOnly => false;
+}
+class Program
+{
+    static void Main()
+    {
+        var total = 1.0;
+        foreach (var item in new Sequence<double>(1.5, 2)) total *= item;
+        Console.WriteLine(total);
+        IList plain = new Sequence<int>();
+        try { foreach (var item in plain) { } } catch (Exception e) { Console.WriteLine(e.Message); }
+    }
+}
+"#,
+        "3\nwalked as objects\n",
+    );
+}
+
+/// `ValueTuple<A, B>` and `(A, B)` are one type: a method written over
+/// either answers an interface constructed over the other. The output is
+/// `csc`'s.
+#[test]
+fn a_method_over_a_tuple_answers_an_interface_of_its_value_tuple() {
+    check(
+        "ValueTupleInterface",
+        r#"
+using System;
+
+interface IOrder<T> { static abstract int Compare(T x, T y); }
+interface IPick<T> { T Pick(T x); }
+
+struct First<A, B> : IOrder<ValueTuple<A, B>>, IPick<ValueTuple<A, B>[]>
+{
+    public static int Compare((A, B) x, (A, B) y) => 1;
+    (A, B)[] IPick<ValueTuple<A, B>[]>.Pick((A, B)[] x) => x;
+}
+struct Second<A, B> : IOrder<(A Left, B Right)>
+{
+    public static int Compare(ValueTuple<A, B> x, ValueTuple<A, B> y) => 2;
+}
+class Program
+{
+    static int Compare<TOrder, T>(T x) where TOrder : IOrder<T> => TOrder.Compare(x, x);
+
+    static void Main()
+    {
+        Console.WriteLine(Compare<First<int, string>, (int, string)>((1, "")));
+        Console.WriteLine(Compare<Second<int, string>, (int, string)>((1, "")));
+        IPick<(int, string)[]> pick = new First<int, string>();
+        Console.WriteLine(pick.Pick(new[] { (3, "a") })[0]);
+    }
+}
+"#,
+        "1\n\
+         2\n\
+         (3, a)\n",
+    );
+}
+
+/// `x.E += h` on a `T` calls the accessor through the variable's address
+/// with `constrained.`, so that a struct keeps the handler. The output is
+/// `csc`'s.
+#[test]
+fn an_event_of_a_type_parameter_is_changed_where_the_struct_lives() {
+    check(
+        "EventsOfTypeParameters",
+        r#"
+using System;
+
+interface ISource { event Action E; void Fire(); }
+struct Value : ISource
+{
+    Action held;
+    public event Action E { add { held += value; } remove { held -= value; } }
+    public void Fire() { if (held == null) Console.WriteLine("none"); else held(); }
+}
+class Reference : ISource
+{
+    public event Action E;
+    public void Fire() { if (E == null) Console.WriteLine("none"); else E(); }
+}
+class Holder<T> where T : ISource, new()
+{
+    public T Source = new T();
+    public void Go() { Source.E += () => Console.WriteLine("field"); Source.Fire(); }
+}
+class Program
+{
+    static void Handler() => Console.WriteLine("fired");
+    static void OfValue<T>(T x) where T : ISource { x.E += Handler; x.Fire(); x.E -= Handler; x.Fire(); }
+    static void OfRef<T>(ref T x) where T : ISource { x.E += Handler; }
+    static void OfElement<T>(T[] x) where T : ISource { x[0].E += Handler; x[0].Fire(); }
+    static void OfIn<T>(in T x) where T : ISource { x.E += Handler; x.Fire(); }
+
+    static void Main()
+    {
+        OfValue(new Reference()); OfValue(new Value());
+        var reference = new Reference(); OfRef(ref reference); reference.Fire();
+        var value = new Value(); OfRef(ref value); value.Fire();
+        OfElement(new[] { new Reference() }); OfElement(new[] { new Value() });
+        OfIn(new Reference()); OfIn(new Value());
+        new Holder<Reference>().Go(); new Holder<Value>().Go();
+    }
+}
+"#,
+        "fired\n\
+         none\n\
+         fired\n\
+         none\n\
+         fired\n\
+         fired\n\
+         fired\n\
+         fired\n\
+         fired\n\
+         none\n\
+         field\n\
+         field\n",
+    );
+}
+
+/// `a[i].V += x` with an operator of the type's own: what locates the place
+/// is evaluated once, whatever the struct is held in. The output is
+/// `csc`'s.
+#[test]
+fn a_compound_assignment_through_an_operator_reaches_a_struct_where_it_lives() {
+    check(
+        "CompoundPlaces",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+
+struct Vec
+{
+    public int N;
+    public Vec(int n) { N = n; }
+    public static Vec operator +(Vec a, Vec b) => new Vec(a.N + b.N);
+    public static Vec operator -(Vec a, Vec b) => new Vec(a.N - b.N);
+    public static Vec operator ++(Vec a) => new Vec(a.N + 1);
+    public override string ToString() => $"<{N}>";
+}
+struct Inner { public Vec V; public Vec P { get => V; set => V = value; } public Vec this[int i] { get => V; set => V = value; } }
+struct Pose { public Vec Position; public Inner In; public Vec? Maybe; }
+class Holder { public Pose Pose; public Pose[] Row = new Pose[2]; public Pose[,] Grid = new Pose[2, 2]; public ref Pose Ref { get { Console.Write("R"); return ref Pose; } } }
+class Program
+{
+    static int calls;
+    static int Next() { Console.Write("n"); return calls++ % 2; }
+    static Holder holder = new Holder();
+    static Holder Get() { Console.Write("g"); return holder; }
+    static ref Pose ByRef() { Console.Write("r"); return ref holder.Pose; }
+    static unsafe void Pointers(Vec m)
+    {
+        Pose pose = default; Pose* p = &pose;
+        p->Position += m; (*p).In.V -= m; p[0].Position += m;
+        Console.WriteLine($"{pose.Position} {pose.In.V}");
+    }
+    static async Task Async(Pose[] a, Vec m)
+    {
+        await Task.Yield(); a[Next()].Position -= m; await Task.Yield(); a[Next()].In.V += await Task.FromResult(m);
+        a.AsSpan()[0].In.V -= m;
+        Console.WriteLine($"{a[0].Position} {a[0].In.V} {a[1].Position} {a[1].In.V}");
+    }
+    static void Main()
+    {
+        var m = new Vec(3); var a = new Pose[2];
+        a[Next()].Position -= m; a[Next()].In.V += m; a[0].In.P += m; a[1].In[Next()] += m; a[Next()].Position++;
+        Console.WriteLine($"{a[0].Position} {a[0].In.V} {a[1].Position} {a[1].In.V}");
+        Get().Pose.Position += m; Get().Pose.In.V -= m; Get().Row[Next()].Position += m; Get().Grid[Next(), Next()].In.V += m; Get().Pose.In.P += m;
+        ByRef().Position += m; ByRef().In.V -= m; holder.Ref.Position += m; holder.Ref.In.P -= m;
+        Console.WriteLine($"{holder.Pose.Position} {holder.Pose.In.V} {holder.Row[0].Position} {holder.Row[1].Position} {holder.Grid[0, 1].In.V} {holder.Grid[1, 0].In.V}");
+        Pointers(m); Async(new Pose[2], m).Wait();
+        Span<Pose> span = new Pose[2]; span[Next()].Position += m; span[1].In.V -= m; Console.WriteLine($"{span[0].Position} {span[1].Position} {span[1].In.V}");
+        a[0].Maybe += m; Console.Write(a[0].Maybe.HasValue); a[0].Maybe = m; a[Next() * 0].Maybe += m; Console.WriteLine(a[0].Maybe);
+        Vec?[] maybe = { m, null }; maybe[0] += m; maybe[1] += m; Console.WriteLine($"{maybe[0]} {maybe[1].HasValue}");
+        Console.WriteLine(a[Next()].Position += m);
+        var map = new Dictionary<string, Pose>(); CollectionsMarshal.GetValueRefOrAddDefault(map, "x", out _).Position += m; Console.WriteLine(map["x"].Position);
+    }
+}
+"#,
+        "nnnn<-3> <3> <1> <6>\n\
+         gggngnngrrRR<9> <-6> <3> <0> <0> <3>\n\
+         <6> <-3>\n\
+         nn<0> <0> <-3> <0>\n\
+         n<0> <3> <-3>\n\
+         Falsen<6>\n\
+         <6> False\n\
+         n<4>\n\
+         <3>\n",
+    );
+}
+
+/// `for (...; await more(); i = await next(i))` and `do ... while (await
+/// more())`, with `continue`, captured variables and `finally` on the way.
+/// The output is `csc`'s.
+#[test]
+fn a_loop_may_await_in_its_condition_and_its_step() {
+    check(
+        "AwaitingLoops",
+        r#"
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
+
+class Program
+{
+    static Task<bool> More(int i) => Task.FromResult(i < 4);
+    static async Task<int> Next(int i) { await Task.Yield(); return i + 1; }
+    static bool Twice(int i, out int x) { x = i * 2; return true; }
+    static async IAsyncEnumerable<int> Walk(int s) { for (var i = s; await More(i); i = await Next(i)) { if (i == 1) continue; yield return i; } }
+
+    static async Task Main()
+    {
+        for (var i = 0; await More(i); i++) { if (i == 1) continue; Console.Write(i + " "); }
+        for (var i = 0; i < 9; i = await Next(i)) { if (i == 1) continue; if (i == 5) break; Console.Write(i + " "); }
+        await foreach (var x in Walk(0)) Console.Write(x + " ");
+        Console.WriteLine();
+        var kept = new List<Func<int>>();
+        for (int i = 0; await More(i); i = await Next(i)) { int k = i; kept.Add(() => k * 10 + i); if (k == 0) continue; kept.Add(() => k); }
+        for (int i = 0; Twice(i, out var x) && await More(i); i++, kept.Add(() => x)) { kept.Add(() => x++); if (i == 2) continue; }
+        foreach (var f in kept) Console.Write(f() + " ");
+        Console.WriteLine();
+        int n = 0;
+        do { n++; try { if (n == 2) continue; Console.Write("do" + n + " "); } finally { await Task.Yield(); Console.Write("f "); } } while (await More(n));
+        for (int i = 0; await More(i); i = await Next(i))
+            for (int j = 0; await More(j); j = await Next(j)) { if (j == 1) continue; if (j == 3) break; if (i == 2) goto done; Console.Write($"{i}{j} "); }
+        done: Console.WriteLine();
+        switch (n) { case 4: for (int i = 0; await More(i); i++) { switch (i) { case 1: continue; default: break; } Console.Write("s" + i + " "); } break; }
+        Func<Task<int>> count = async () => { int s = 0; for (; await More(s); s++) { if (s == 1) continue; } return s; };
+        Console.WriteLine(await count());
+    }
+}
+"#,
+        "0 2 3 0 2 3 4 0 2 3 \n\
+         4 14 1 24 2 34 3 0 1 2 3 4 5 6 7 \n\
+         do1 f f do3 f do4 f 00 02 10 12 \n\
+         s0 s2 s3 4\n",
+    );
+}
+
+/// `async` lambdas pass over the overloads whose delegate returns anything
+/// but a task (§12.19.3). The output is `csc`'s.
+#[test]
+fn an_async_lambda_is_for_a_delegate_that_returns_a_task() {
+    check(
+        "AsyncLambdaOverloads",
+        r#"
+using System;
+using System.Threading.Tasks;
+
+class Box<A> { }
+class Program
+{
+    static int Of(Func<int> f) => 1;
+    static int Of(Func<Task<int>> f) => 2;
+    static int Run(Action a) => 1;
+    static int Run(Func<Task> a) => 2;
+    static int Lift<A>(Func<int, Box<A>> f) => 1;
+    static int Lift<A>(Func<int, A> f) => 2;
+    static int Lift<A>(Func<int, Task<Box<A>>> f) => 3;
+    static int Lift<A>(Func<int, ValueTask<A>> f) => 4;
+
+    static void Main()
+    {
+        Console.WriteLine($"{Of(async () => 1)} {Of(async () => { await Task.Yield(); return 1; })} {Of(() => 1)}");
+        Console.WriteLine($"{Run(async () => { })} {Run(async () => await Task.Yield())} {Run(() => { })}");
+        Console.WriteLine(Lift<string>(async e => { while (true) { await Task.Yield(); if (e == 1) return new Box<string>(); } }));
+        Console.WriteLine(Lift<string>(async e => { while (true) { await Task.Yield(); if (e == 1) return ""; } }));
+        Console.WriteLine(Lift<string>(e => { while (true) { if (e == 1) return ""; } }));
+    }
+}
+"#,
+        "2 2 1\n\
+         2 2 1\n\
+         3\n\
+         4\n\
+         2\n",
+    );
+}
+
+/// `record R<A>(R<int, A> From)` and a constructor taking an `R<int>`
+/// declare no copy constructor, so the language still gives one. The output
+/// is `csc`'s.
+#[test]
+fn a_record_made_from_another_construction_keeps_its_copy_constructor() {
+    check(
+        "RecordOfAnotherArity",
+        r#"
+using System;
+
+public record Eff<R, A>(R Env, A Value);
+public record Eff<A>(Eff<int, A> From) { public A Value => From.Value; }
+public record Box<T>(T Item) { public Box(Box<int> other) : this(default(T)) { Tag = "from " + other.Item; } public string Tag { get; init; } }
+public record Own<T>(T Item) { protected Own(Own<T> other) { Item = other.Item; Console.Write("copied "); } }
+class Outer<T> { public record In(T Item) { public In(Outer<T>.In other) { Item = other.Item; Console.Write("in "); } } }
+class Program
+{
+    static void Main()
+    {
+        var a = new Eff<string>(new Eff<int, string>(1, "x")); var b = a with { };
+        Console.WriteLine($"{b.Value} {a == b} {ReferenceEquals(a, b)}");
+        Console.WriteLine(new Box<string>("s") with { Tag = "q" });
+        Console.WriteLine(new Box<string>(new Box<int>(4)) with { Item = "i" });
+        Console.WriteLine(new Own<int>(5) with { });
+        Console.WriteLine(new Outer<int>.In(6) with { });
+    }
+}
+"#,
+        "x True False\n\
+         Box { Item = s, Tag = q }\n\
+         Box { Item = i, Tag = from 4 }\n\
+         copied Own { Item = 5 }\n\
+         in In { Item = 6 }\n",
+    );
+}
+
+/// `Count = n` in a constructor stores into the backing field of the
+/// override the type declares, not into the property it overrides. The
+/// output is `csc`'s.
+#[test]
+fn a_constructor_writes_the_field_of_a_get_only_override() {
+    check(
+        "OverriddenGetOnly",
+        r#"
+using System;
+
+abstract class Items<T>
+{
+    public abstract long Count { get; }
+    public virtual string Name { get; } = "base";
+    public class Lazy : Items<T>
+    {
+        public Lazy(long n) { Count = n; this.Name = "lazy"; Count += 0; }
+        public override long Count { get { if (field < 0) field = 7; return field; } }
+        public override string Name { get; }
+        public string BaseName => base.Name;
+    }
+    public class Plain : Items<T> { public Plain() { Count = 3; } public override long Count { get; } }
+}
+struct Lazily
+{
+    public int Once { get => field * 2; }
+    public static string Shared { get => field + "!"; }
+    static Lazily() { Shared = "shared"; }
+    public Lazily(int n) { Once = n; Once++; }
+}
+class Program
+{
+    static void Main()
+    {
+        var lazy = new Items<int>.Lazy(-1);
+        Console.WriteLine($"{lazy.Count} {lazy.Name} {lazy.BaseName} {new Items<int>.Lazy(2).Count} {new Items<string>.Plain().Count} {new Items<string>.Plain().Name}");
+        Console.WriteLine($"{new Lazily(4).Once} {Lazily.Shared}");
+    }
+}
+"#,
+        "7 lazy base 2 3 base\n\
+         18 shared!\n",
+    );
+}
+
+/// `extension<A, B>(K<Op, A>)` gives `a >>> b` to an `Op<int>`, though the
+/// receiver says nothing of `B`; a method group of an extension block is
+/// inferred from its receiver. The output is `csc`'s.
+#[test]
+fn an_extension_operator_reaches_a_class_through_the_interface_its_block_extends() {
+    check(
+        "OperatorsThroughInterfaces",
+        r#"
+using System;
+
+public interface K<in F, A> { }
+public class Op { }
+public class Op<A> : K<Op, A>
+{
+    public A Value;
+    public static implicit operator Op<A>(A value) => new Op<A> { Value = value };
+}
+public static class Operators
+{
+    extension<A, B>(K<Op, A> self)
+    {
+        public static Op<B> operator >>> (K<Op, A> a, K<Op, B> b) => (Op<B>)b;
+        public static Op<B> operator >> (K<Op, A> a, K<Op, B> b) => (Op<B>)b;
+        public static Op<B> operator >> (K<Op, A> a, Func<A, K<Op, B>> b) => (Op<B>)b(((Op<A>)a).Value);
+    }
+    extension<F, A>(K<F, A> self)
+    {
+        public K<F, B> Map<B>(Func<A, B> f) => (K<F, B>)(object)new Op<B> { Value = f(((Op<A>)(object)self).Value) };
+    }
+}
+class Program
+{
+    static K<Op, B> Apply<A, B>(K<Op, Func<A, B>> f, K<Op, A> a) => f >> a.Map;
+
+    static void Main()
+    {
+        Op<int> a = 1; Op<string> b = "x"; Op<Func<int, string>> f = new Op<Func<int, string>> { Value = n => "f" + n };
+        Console.WriteLine($"{(a >> b).Value} {(a >>> b).Value} {(a >>> a >>> b).Value} {(a >> (x => (Op<string>)("q" + x))).Value}");
+        Console.WriteLine(((Op<string>)Apply(f, a)).Value);
+    }
+}
+"#,
+        "x x x q1\n\
+         f1\n",
+    );
+}
+
+/// An `F : IB<F>` is no type argument for `where F : IA<F>`: the
+/// constraints of the caller's own type parameters decide between extension
+/// methods (C# 7.3). The output is `csc`'s.
+#[test]
+fn a_candidate_whose_constraints_a_type_parameter_breaks_gives_way() {
+    check(
+        "ConstraintsOfTypeParameters",
+        r#"
+using System;
+
+interface IA<F> { }
+interface IB<F> { }
+class A : IA<A> { }
+class B : IB<B> { }
+class Base { public virtual string Over<T>(T t) where T : struct => ""; }
+class Derived : Base { public override string Over<T>(T t) => t.Kind(); }
+static class First
+{
+    public static string M<F, X>(this Func<F, X> f, int a) where F : IA<F> => "A";
+    public static string Kind<T>(this T t) where T : struct => "struct";
+    public static string New<T>(this T t) where T : new() => "new";
+}
+static class Second
+{
+    public static string M<F, X>(this Func<F, X> f, int a) where F : IB<F> => "B";
+    public static string Kind<T>(this T t, int x = 0) where T : class => "class";
+    public static string New<T>(this T t, int x = 0) => "any";
+}
+class Program
+{
+    static string OfA<F>(Func<F, int> f) where F : IA<F> => f.M(1);
+    static string OfB<F>(Func<F, int> f) where F : IB<F> => f.M(1);
+    static string OfStruct<T>(T t) where T : struct => t.Kind() + " " + t.New();
+    static string OfBase<T>(T t) where T : Base => t.Kind() + " " + t.New();
+    static string OfUnmanaged<T>(T t) where T : unmanaged => t.Kind() + " " + t.New();
+    static string OfNew<T>(T t) where T : new() => t.New();
+    static string OfEnum<T>(T t) where T : struct, Enum => t.Kind();
+
+    static void Main()
+    {
+        Console.WriteLine($"{OfA<A>(null)} {OfB<B>(null)} {OfStruct(1)} {OfBase(new Base())} {OfUnmanaged(1)} {OfNew(1)}");
+        Console.WriteLine($"{OfEnum(DayOfWeek.Friday)} {new Derived().Over(1)}");
+    }
+}
+"#,
+        "A B struct new class any struct new new\n\
+         struct struct\n",
+    );
+}
+
+/// A `T : struct` boxes to `ValueType` (§15.2.5), and so meets the
+/// constraint a `struct` one has in metadata. The output is `csc`'s.
+#[test]
+fn a_type_parameter_constrained_to_a_struct_converts_to_value_type() {
+    check(
+        "StructParameterIsAValueType",
+        r#"
+using System;
+using System.Runtime.InteropServices;
+
+class Program
+{
+    delegate bool Parser<T>(string s, out T value);
+    static ValueType Boxed<T>(T t) where T : struct => t;
+    static Enum AsEnum<T>(T t) where T : struct, Enum => t;
+    static bool Parse<T>(string s, out T value) where T : struct => Enum.TryParse(s, out value);
+    static Parser<T> Group<T>() where T : struct => Enum.TryParse;
+    static int Bytes<T>(T[] a) where T : unmanaged { Span<T> s = a; return MemoryMarshal.AsBytes(s).Length; }
+
+    static void Main()
+    {
+        Console.WriteLine($"{Boxed(1)} {AsEnum(DayOfWeek.Monday)} {Parse<DayOfWeek>("Friday", out var day)} {day}");
+        Console.WriteLine($"{Group<DayOfWeek>()("Monday", out var other)} {other} {Bytes(new int[3])}");
+    }
+}
+"#,
+        "1 Monday True Friday\n\
+         True Monday 12\n",
+    );
+}
+
+/// `ma.Map` leaves out the extension methods of other receivers, and
+/// `Bind(identity)` the overloads whose delegate returns what `identity`
+/// would not. The output is `csc`'s.
+#[test]
+fn a_method_group_is_of_the_methods_its_receiver_and_its_delegate_take() {
+    check(
+        "GroupsByReceiverAndReturn",
+        r#"
+using System;
+using System.Collections.Generic;
+
+class Fail { }
+class Fin<A>
+{
+    public A Value;
+    public Fin<B> Bind<B>(Func<A, Fin<B>> f) => f(Value);
+    public Fin<A> Bind(Func<A, Fail> f) => this;
+}
+static class OfTuples { public static ValueTuple<B> Map<A, B>(this ValueTuple<A> t, Func<A, B> f) => new ValueTuple<B>(f(t.Item1)); }
+static class OfLists { public static List<B> Map<A, B>(this List<A> l, Func<A, B> f) => l.ConvertAll(x => f(x)); }
+static class OfFins { public static Fin<B> Map<A, B>(this Fin<A> l, Func<A, B> f) => new Fin<B> { Value = f(l.Value) }; }
+class Program
+{
+    static T Identity<T>(T t) => t;
+    static R Give<T, R>(Func<T, R> f, T t) => f(t);
+    static Fin<A> First<A>(List<Fin<A>> l) => l[0];
+    static List<A> First<A>(List<List<A>> l) => l[0];
+
+    static void Main()
+    {
+        var nested = new Fin<Fin<string>> { Value = new Fin<string> { Value = "inner" } };
+        Fin<string> flat = nested.Bind(Identity);
+        Console.WriteLine(flat.Value);
+        Func<Func<int, string>, List<string>> map = new List<int> { 1, 2 }.Map;
+        Console.WriteLine(string.Join(",", map(x => "m" + x)));
+        Console.WriteLine(Give(new Fin<int> { Value = 3 }.Map, (int x) => x + 0.5).Value);
+        Console.WriteLine(Give(First, new List<List<int>> { new() { 7 } })[0]);
+    }
+}
+"#,
+        "inner\n\
+         m1,m2\n\
+         3.5\n\
+         7\n",
+    );
+}
+
+/// `Select` of a nearer namespace asks for an `F : Functor<F>` and is
+/// passed over, lambda or not; a method group gives its most specific
+/// overload to inference. The output is `csc`'s.
+#[test]
+fn a_lone_nearer_extension_method_whose_constraint_is_broken_gives_way() {
+    check(
+        "NearerExtensionThatDoesNotApply",
+        r#"
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace Near
+{
+    public interface K<F, A> { }
+    public interface Functor<F> { }
+    public class Range { }
+    public class Range<A> : K<Range, A>, IEnumerable<A>
+    {
+        public IEnumerator<A> GetEnumerator() { yield return default; }
+        IEnumerator IEnumerable.GetEnumerator() => GetEnumerator();
+    }
+    public class Fork<A> { public A Value; }
+    public static class FunctorExtensions
+    {
+        public static K<F, B> Select<F, A, B>(this K<F, A> k, Func<A, B> f) where F : Functor<F> => null;
+        public static string Only<T>(this T t, Func<T, int> f) where T : class => "class";
+    }
+    class Program
+    {
+        static A Any<A>(List<A> forks) => forks[0];
+        static A Any<A>(List<Fork<A>> forks) => forks[0].Value;
+        static R Give<T, R>(T t, Func<T, R> f) => f(t);
+
+        static void Main()
+        {
+            foreach (var s in new Range<int>().Select(x => "lambda" + x)) Console.WriteLine(s);
+            Func<int, string> f = x => "delegate" + x;
+            foreach (var s in new Range<int>().Select(f)) Console.WriteLine(s);
+            Console.WriteLine(5.Only(x => x) + " " + "s".Only(x => 1));
+            Console.WriteLine(Give(new List<Fork<int>> { new Fork<int> { Value = 4 } }, Any) + 1);
+        }
+    }
+}
+static class Far { public static string Only<T>(this T t, Func<T, int> f) => "any" + f(t); }
+"#,
+        "lambda0\n\
+         delegate0\n\
+         any5 class\n\
+         5\n",
+    );
+}
+
+/// Overloads that return something else are no candidates (C# 7.3), and of
+/// generic ones the most specific is taken. The output is `csc`'s.
+#[test]
+fn a_method_group_becomes_a_delegate_through_a_method_that_returns_what_it_does() {
+    check(
+        "GroupsByReturn",
+        r#"
+using System;
+using System.Collections.Generic;
+
+class Program
+{
+    static int F(object o) => 1;
+    static string F(string s) => "s";
+    static T Same<T>(T t) => t;
+    static List<T> Of<T>(T t) => new List<T> { t };
+    static T Of<T>(T t, int d = 0) => t;
+    static object R(string s) => "r" + s;
+    static string R(object s) => "R" + s;
+    static A Any<A>(List<A> l) => l[0];
+    static A Any<A>(List<List<A>> l) => l[0][0];
+
+    static void Main()
+    {
+        Func<string, int> a = F; Func<string, string> b = F; Func<string, object> c = F;
+        Console.WriteLine($"{a("")} {b("")} {c("")}");
+        Func<int, List<int>> d = Of; Func<string, string> e = R; Func<string, object> f = R; Func<string, IEnumerable<char>> g = Same;
+        Console.WriteLine($"{d(1).Count} {e("x")} {f("x")} {g("q")}");
+        Func<List<List<int>>, int> h = Any; Func<List<List<int>>, List<int>> i = Any;
+        Console.WriteLine($"{h(new() { new() { 5 } })} {i(new() { new() { 5, 6 } }).Count}");
+    }
+}
+"#,
+        "1 s s\n\
+         1 Rx rx q\n\
+         5 2\n",
+    );
+}
+
+/// `throw new("...")` makes a `System.Exception` (§13.10.6), as a statement
+/// and as an expression, and a conditional that throws is taken apart by
+/// its other branch. The output is `csc`'s.
+#[test]
+fn a_thrown_new_without_a_type_makes_an_exception() {
+    check(
+        "ThrownNew",
+        r#"
+using System;
+
+class Program
+{
+    static void Statement() { throw new("statement"); }
+    static string Expression(string s) => s ?? throw new("expression");
+    static void Arms(bool b) { throw b switch { true => new("arm"), _ => new InvalidOperationException("other") }; }
+    static void Try(Action a) { try { a(); } catch (Exception e) { Console.WriteLine(e.GetType().Name + " " + e.Message); } }
+    static void Apart(bool found, (int, string) pair)
+    {
+        (int a, string b) = found ? pair : throw new("not found");
+        Console.WriteLine(a + b);
+        var (c, d) = !found ? throw new("not found") : pair;
+        Console.WriteLine(c + d);
+    }
+
+    static void Main()
+    {
+        Try(Statement); Try(() => Expression(null)); Try(() => Arms(true)); Try(() => Arms(false));
+        Apart(true, (1, "one")); Try(() => Apart(false, default));
+    }
+}
+"#,
+        "Exception statement\n\
+         Exception expression\n\
+         InvalidOperationException arm\n\
+         InvalidOperationException other\n\
+         1one\n\
+         1one\n\
+         Exception not found\n",
+    );
+}
+
+/// `t[1]` and `t["a"]` on a `T : I<int, string>, I<string, string>` are two
+/// indexers of one declaration, in `async` code, iterators, lambdas and by
+/// reference as well. The output is `csc`'s.
+#[test]
+fn an_indexer_is_read_and_written_through_the_construction_its_index_takes() {
+    check(
+        "IndexersOfConstructions",
+        r#"
+using System; using System.Threading.Tasks; using System.Collections.Generic;
+interface I<K, V> { V this[K k] { get; set; } } interface IR<K> { ref int this[K k] { get; } } interface IP<T> { T P { get; set; } }
+class C : I<int, string>, I<string, string>, I<long, int>, IR<int>, IR<string> { Dictionary<object, object> d = new(); int[] a = new int[4]; string I<int, string>.this[int k] { get => "i" + d.GetValueOrDefault(k); set => d[k] = value; } string I<string, string>.this[string k] { get => "s" + d.GetValueOrDefault(k); set => d[k] = value; } int I<long, int>.this[long k] { get => (int)(d.GetValueOrDefault(k) ?? 0); set => d[k] = value; } ref int IR<int>.this[int k] => ref a[k]; ref int IR<string>.this[string k] => ref a[k.Length]; }
+interface IAll : I<int, string>, I<string, string>, I<long, int> { }
+class A : IAll { C c = new(); string I<int, string>.this[int k] { get => ((I<int, string>)c)[k]; set => ((I<int, string>)c)[k] = value; } string I<string, string>.this[string k] { get => ((I<string, string>)c)[k]; set => ((I<string, string>)c)[k] = value; } int I<long, int>.this[long k] { get => ((I<long, int>)c)[k]; set => ((I<long, int>)c)[k] = value; } }
+class P {
+ static async Task<T> D<T>(T t) { await Task.Yield(); return t; }
+
+ static async Task<string> As<T>(T t) where T : I<int, string>, I<string, string>, I<long, int> { t[await D(1)] = await D("one"); t["k"] += await D("v"); t[5L] += await D(4); t[await D(6L)]++; return t[await D(1)] + t["k"] + t[5L] + t[6L]; }
+
+ static async Task<string> AsI(IAll t) { t[await D(1)] = await D("one"); t["k"] += await D("v"); t[5L] += await D(4); return t[await D(1)] + t["k"] + t[5L]; }
+
+ static void Out(ref int x) => x += 10;
+ static string Rf<T>(T t) where T : IR<int>, IR<string> { Out(ref t[1]); Out(ref t["ab"]); t["ab"] *= 2; ref int r = ref t[1]; r++; return t[1] + " " + t["ab"]; }
+
+ static string Null(IAll t) => t?["a"] + t?[1] + t?[3L];
+ static IEnumerable<string> It<T>(T t) where T : I<int, string>, I<string, string> { yield return t[1]; t["z"] = "zz"; yield return t["z"]; }
+
+ static string Lam<T>(T t) where T : I<int, string>, I<string, string> { Action<string> s = v => t["q"] = v; s("Q"); Func<int, string> g = i => t[i]; return g(1) + t["q"]; }
+
+ static void Main() { Console.WriteLine(As(new C()).Result + " " + AsI(new A()).Result + " " + Rf(new C()) + " " + Null(new A()) + " " + string.Join("|", It(new C())) + " " + Lam(new C())); } }
+"#,
+        "ionessv41 ionessv4 11 20 si0 i|szz isQ\n",
+    );
+}
+
+/// `T : IZ<T>` and `U : IZ<U>` name one interface: each member goes to its
+/// own type, methods, properties, events, operators, conversions and method
+/// groups alike. The output is `csc`'s.
+#[test]
+fn a_static_abstract_member_is_called_on_the_type_parameter_it_is_named_on() {
+    check(
+        "StaticsOfTwoTypeParameters",
+        r#"
+using System; using System.Numerics;
+interface IZ<T> where T : IZ<T> { static abstract string Tag { get; set; } static abstract string M(int x);
+  static virtual string V() => "v";
+  static abstract T operator +(T a, T b);
+  static abstract T operator -(T a);
+  static abstract event Action E;
+  static abstract implicit operator string(T t);
+  static abstract bool operator ==(T a, T b);
+  static abstract bool operator !=(T a, T b);
+  static abstract T operator ++(T a); }
+struct A : IZ<A> {
+  public static string Tag { get; set; } = "At";
+  public static string M(int x) => "A" + x;
+  public static A operator +(A a, A b) { Console.Write("A+ "); return a; }
+  public static A operator -(A a) { Console.Write("A- "); return a; }
+  public static A operator ++(A a) { Console.Write("A++ "); return a; }
+  public static event Action E { add { Console.Write("Ae "); } remove { } }
+  public static implicit operator string(A a) => "As";
+  public static bool operator ==(A a, A b) => true;
+  public static bool operator !=(A a, A b) => false; }
+struct B : IZ<B> {
+  public static string Tag { get; set; } = "Bt";
+  public static string M(int x) => "B" + x;
+  static string IZ<B>.V() => "bv";
+  public static B operator +(B a, B b) { Console.Write("B+ "); return a; }
+  public static B operator -(B a) { Console.Write("B- "); return a; }
+  public static B operator ++(B a) { Console.Write("B++ "); return a; }
+  public static event Action E { add { Console.Write("Be "); } remove { } }
+  public static implicit operator string(B a) => "Bs";
+  public static bool operator ==(B a, B b) => false;
+  public static bool operator !=(B a, B b) => true; }
+class G<T> where T : IZ<T> {
+  public static string N<U>(T t, U u) where U : IZ<U> { T.Tag += "!"; U.Tag += "?"; T.E += null; U.E += null; var a = t + t; var b = u + u; a = -a; b = -b; a++; b++; Func<string> f = () => T.M(1) + U.M(2) + T.V() + U.V(); string s = t, w = u; Func<int, string> g = U.M, h = T.M; return T.Tag + U.Tag + f() + s + w + (t == t) + (u == u) + g(3) + h(4); } }
+class P { static string N<T, U>() where T : INumber<T> where U : INumber<U> => $"{T.One / (T.One + T.One)} {U.One / (U.One + U.One)} {T.Parse("5", null)} {U.CreateChecked(3)}";
+ static R Conv<T, R>(T t) where T : INumber<T> where R : INumber<R> => R.CreateTruncating(t) / R.CreateTruncating(2);
+ static void Main() { Console.WriteLine(N<int, double>() + " " + N<double, int>() + " " + Conv<int, double>(5) + " " + Conv<double, int>(5.5)); Console.WriteLine(G<A>.N(new A(), new B())); } }
+"#,
+        "0 0.5 5 3 0.5 0 5 3 2.5 2\n\
+         Ae Be A+ B+ A- B- A++ B++ At!Bt?A1B2vbvAsBsTrueFalseB3A4\n",
+    );
+}
+
+/// `T.Add(t, 5)` and `T.Add(t, "2")` on a `T : AR<T, int>, AR<T, string>`,
+/// with operators and conversions. The output is `csc`'s.
+#[test]
+fn a_static_abstract_member_is_called_through_the_construction_its_arguments_take() {
+    check(
+        "StaticsOfConstructions",
+        r#"
+using System;
+interface AR<S, O> where S : AR<S, O> { static abstract S Add(S l, O r);
+  static abstract S operator +(S l, O r);
+  static virtual string Name(O o) => typeof(O).Name;
+  static abstract O Z { get; } static abstract explicit operator O(S s);
+  static abstract bool operator true(S s);
+  static abstract bool operator false(S s); }
+struct M : AR<M, int>, AR<M, string> { public int C; public M(int c) { C = c; }
+  public static M Add(M l, int r) => new(l.C + r);
+  public static M Add(M l, string r) => new(l.C + 100 * int.Parse(r));
+  public static M operator +(M l, int r) => Add(l, r);
+  public static M operator +(M l, string r) => Add(l, r);
+  static string AR<M, string>.Name(string o) => "text";
+  static int AR<M, int>.Z => 5;
+  static string AR<M, string>.Z => "z";
+  public static explicit operator int(M m) => m.C;
+  public static explicit operator string(M m) => "m" + m.C;
+  public static bool operator true(M m) => m.C > 0;
+  public static bool operator false(M m) => m.C <= 0; }
+class P { static string F<T>(T t) where T : AR<T, int>, AR<T, string> { var a = T.Add(t, 5); a = T.Add(a, "2"); var b = a + 1; b += "1"; return (int)b + (string)a + T.Name(1) + T.Name("a"); }
+ static void Main() { Console.WriteLine(F(new M(10))); } }
+"#,
+        "316m215Int32text\n",
+    );
+}
+
+/// What another assembly says is experimental is reported under the id it
+/// gives, on a member, on a type and on the assembly as a whole; and an
+/// attribute of an assembly is held to its own `AllowMultiple`.
+#[test]
+fn what_an_assembly_says_of_its_api_is_read() {
+    let marked = "
+using System.Diagnostics.CodeAnalysis;
+[Experimental(\"L1\", UrlFormat = \"https://x/{0}\", Message = \"soon\")] public class A { public static void M() { } }
+public class B { [Experimental(\"L2\")] public static void M() { } public static void N() { } }
+";
+    let uses = "
+[module: System.Runtime.CompilerServices.SkipLocalsInit]
+[module: System.Runtime.CompilerServices.SkipLocalsInit]
+[assembly: System.Reflection.AssemblyMetadata(\"a\", \"b\")]
+[assembly: System.Reflection.AssemblyMetadata(\"a\", \"b\")]
+class P { static void Main() { A.M(); B.M(); B.N(); } }
+";
+    let shown = |name: &str, library: &str, source: &str| -> Option<Vec<String>> {
+        let found = diagnosed_with_library(name, library, source)?;
+        Some(found.iter().map(ToString::to_string).collect())
+    };
+    let Some(found) = shown("Experimental", marked, uses) else {
+        return;
+    };
+    let has = |found: &[String], text: &str| found.iter().any(|line| line.contains(text));
+    assert_eq!(found.len(), 3, "{found:#?}");
+    assert!(has(&found, "CS0579"), "{found:#?}");
+    assert!(
+        has(&found, "L1: 'A' is for evaluation purposes only")
+            && has(&found, "'soon'")
+            && has(&found, "(https://x/L1)"),
+        "{found:#?}"
+    );
+    assert!(has(&found, "L2: 'B.M()' is for"), "{found:#?}");
+
+    let whole = "[assembly: System.Diagnostics.CodeAnalysis.Experimental(\"ALL\")]
+public class A { public static void M() { } }";
+    let uses = "class P { static void Main() { A.M(); } }";
+    let found = shown("ExperimentalWhole", whole, uses).expect("a framework");
+    assert!(
+        has(&found, "ALL: 'A' is for") && has(&found, "ALL: 'A.M()' is for"),
+        "{found:#?}"
+    );
+}
+
+/// A `foreach` over a `T?` reads its `Value` and walks that, once, and
+/// throws where there is nothing; an extension that takes the `T?` itself
+/// is given it. The output is `csc`'s.
+#[test]
+fn a_foreach_over_a_nullable_struct_walks_what_it_holds() {
+    check(
+        "ForeachOverNullable",
+        r#"
+using System; using System.Collections.Generic; using System.Collections.Immutable; using System.Threading.Tasks; using System.Runtime.InteropServices; using System.Linq;
+struct S { public int N; public S(int n) { N = n; } public E GetEnumerator() => new E { Left = N }; public struct E { public int Left; public int Current => Left; public bool MoveNext() => Left-- > 0; } }
+struct A { public async IAsyncEnumerator<int> GetAsyncEnumerator() { yield return 1; await Task.Yield(); yield return 2; } }
+struct I : IEnumerable<string> { IEnumerator<string> IEnumerable<string>.GetEnumerator() { yield return "x"; } System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => null; }
+struct X { public int K; } static class Ext { public static IEnumerator<int> GetEnumerator(this X x) { yield return x.K; } public static IEnumerator<int> GetEnumerator(this int? x) { yield return x ?? -1; } }
+static class P {
+  static S? Make(int? n) { Console.Write("m "); return n is int k ? new S(k) : null; }
+  static async Task Main() {
+    S? s = new S(3); foreach (var i in s) Console.Write(i + " "); foreach (var i in Make(2)) Console.Write(i + " ");
+    try { foreach (var i in Make(null)) Console.Write("no"); } catch (InvalidOperationException e) { Console.Write("null "); }
+    ImmutableArray<string>? im = ImmutableArray.Create("a", "b"); foreach (var x in im) Console.Write(x); if (im != null) foreach (object x in im) Console.Write(x);
+    ArraySegment<int>? seg = new ArraySegment<int>(new[] { 5, 6 }); foreach (long x in seg) Console.Write(x);
+    I? it = new I(); foreach (var x in it) Console.Write(x); await foreach (var x in (A?)new A()) Console.Write(x);
+    X? xx = new X { K = 9 }; int? five = 5; foreach (var q in five) Console.Write(q);
+    List<int>.Enumerator? no = null; var arr = new S?[] { new S(1) }; foreach (var x in arr[0]) Console.Write(x);
+    foreach (var (a, b) in (ImmutableArray<(int, int)>?)ImmutableArray.Create((1, 2))) Console.WriteLine(a + b);
+  }
+}
+"#,
+        "2 1 0 m 1 0 m null abab56x12503\n",
+    );
+}
+
+/// `..items` of a `T?` in a collection expression walks what it holds,
+/// whatever is made of the elements. The output is `csc`'s.
+#[test]
+fn a_spread_of_a_nullable_struct_adds_what_it_holds() {
+    check(
+        "SpreadOfNullable",
+        r#"
+using System; using System.Collections.Generic; using System.Collections.Immutable; using System.Linq;
+struct S { public int N; public S(int n) { N = n; } public E GetEnumerator() => new E { Left = N }; public struct E { public int Left; public int Current => Left; public bool MoveNext() => Left-- > 0; } }
+class Bag : System.Collections.IEnumerable { public List<int> L = new(); public void Add(int x) => L.Add(x); public System.Collections.IEnumerator GetEnumerator() => L.GetEnumerator(); }
+static class P { static int x = 0; static S? Next() { x++; return new S(x); }
+  static IEnumerable<int> It() { foreach (var i in Next()) yield return i; }
+  static void Main() {
+    S? s = new S(3); int[] a = [..s, 7]; List<int> l = [..s, ..Next()]; Bag b = [..s]; Console.WriteLine(string.Join(",", a) + " " + string.Join(",", l) + " " + b.L.Count);
+    ImmutableArray<int>? im = [4, 5]; int[] c = [..im]; IEnumerable<int> d = [..im, 6]; Span<int> e = [..im]; Console.WriteLine(string.Join(",", c.Concat(d)) + e.Length);
+    Console.WriteLine(string.Join(",", It())); im = null; try { int[] z = [..im]; } catch (InvalidOperationException) { Console.WriteLine("none"); }
+  } }
+"#,
+        "2,1,0,7 2,1,0,0 3\n\
+         4,5,4,5,62\n\
+         1,0\n\
+         none\n",
+    );
+}
+
+/// A conversion a generic struct declares is that of the construction the
+/// `T?` on either side is of. The output is `csc`'s.
+#[test]
+fn an_operator_of_a_generic_struct_converts_to_its_nullable() {
+    check(
+        "ConversionsToNullable",
+        r#"
+using System; using System.Collections.Generic; using System.Threading.Tasks;
+class B<T> { public int C = 1; public static implicit operator R<T>(B<T> b) => new R<T>(b.C); }
+readonly struct R<T> { public readonly int N; public R(int n) { N = n; }
+  public static implicit operator R<T>(List<T> l) => new R<T>(l.Count + 100); public static implicit operator string(R<T>? r) => r.HasValue ? typeof(T).Name + r.Value.N : "none"; public static explicit operator R<T>(T[] a) => new R<T>(a.Length + 200); public static explicit operator long(R<T>? r) => r?.N ?? -1; }
+readonly struct Q<T> { public readonly T V; public Q(T v) { V = v; } public static implicit operator Q<T>?(List<T> l) => l == null ? null : new Q<T>(l[0]); public static implicit operator Q<T>(T v) => new Q<T>(v); public static implicit operator Q<T>(in KeyValuePair<T, T> p) => new Q<T>(p.Value); }
+static class P {
+  static string F(R<string>? r) => r?.N + "|"; static string G<T>(R<T>? r) => r?.N + "|"; static string Q(Q<string>? q) => q?.V + "|";
+  static string Gen<T>(List<T> l, T one) { R<T>? r = l; Q<T>? q = l; Q<T>? v = one; string s = r; return s + q.Value.V + v.Value.V; }
+  static async Task<R<int>?> Later(List<int> l) { await Task.Yield(); return l; }
+  static async Task Main() {
+    B<string> b = new(); List<string> l = new() { "y" };
+    Console.WriteLine(F(b) + F(l) + F(null) + G<string>(b) + G<string>(l) + Q(l) + Q((List<string>)null) + Q("z") + Q(new KeyValuePair<string, string>("k", "v")));
+    R<string>? r = b; r = l; string s = r; Console.WriteLine(r.Value.N + s + (string)(R<int>?)null + (long)r + (long)(R<int>?)null + ((R<int>?)new[] { 1, 2 }).Value.N);
+    Console.WriteLine(Gen(new List<DateTimeKind> { DateTimeKind.Utc }, DateTimeKind.Local) + (await Later(new() { 1 })).Value.N);
+    var all = new R<string>?[] { l, b, null }; R<string>? c = l.Count > 5 ? null : l; r = null; r ??= l; Console.WriteLine(all[0].Value.N + all[1].Value.N + " " + c.Value.N + r.Value.N);
+  }
+}
+"#,
+        "1|101||1|101|y||z|v|\n\
+         101String101none101-1202\n\
+         DateTimeKind101UtcLocal101\n\
+         102 101101\n",
+    );
+}
+
+/// Every part of a `[DllImport]` may be a constant declared elsewhere: a
+/// field's, another type's, a local one or an expression of them. The
+/// output is `csc`'s.
+#[test]
+fn a_dll_import_is_read_from_constants() {
+    check(
+        "DllImportConstants",
+        r#"
+using System; using System.Runtime.InteropServices; using System.Reflection; using System.Linq;
+static class Names { public const string Lib = "kern" + "el32.dll"; public const string Entry = "GetTickCount64"; public const bool Yes = true; public const CharSet Wide = CharSet.Unicode; public const CallingConvention C = CallingConvention.Cdecl; }
+static class P {
+  private const string Own = "kernel32";
+  [DllImport(Own)] static extern uint GetCurrentProcessId();
+  [DllImport(Names.Lib, EntryPoint = Names.Entry, SetLastError = Names.Yes, ExactSpelling = !false)] static extern ulong Ticks();
+  [DllImport("x" + "y", CharSet = Names.Wide, CallingConvention = Names.C, BestFitMapping = false, ThrowOnUnmappableChar = true, PreserveSig = false)] static extern void A();
+  [DllImport(dllName: Own, CharSet = (CharSet)4, CallingConvention = (CallingConvention)3)] static extern void B();
+  [DllImport(@"C:\a\b.dll", CharSet = CharSet.Ansi)] static extern void D();
+  [DllImport("""raw"lib""", EntryPoint = "Twelve", CharSet = CharSet.None)] static extern void E();
+  static void Main(string[] args) {
+    const string Local = "user32.dll";
+    [DllImport(Local, EntryPoint = nameof(IsWindow))] static extern bool IsWindow(IntPtr h);
+    [DllImport(Names.Lib)] static extern uint GetCurrentThreadId();
+    if (args.Length > 5) { IsWindow(default); GetCurrentThreadId(); }
+    foreach (var m in typeof(P).GetMethods(BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.DeclaredOnly).OrderBy(m => m.Name.Contains('_') ? "z" + m.Name[(m.Name.IndexOf("g__") + 3)..^4] : m.Name)) {
+      var d = m.GetCustomAttribute<DllImportAttribute>(); if (d != null) Console.WriteLine($"{d.Value} {d.EntryPoint} {d.CharSet} {d.CallingConvention} {d.SetLastError} {d.ExactSpelling} {d.BestFitMapping} {d.ThrowOnUnmappableChar} {d.PreserveSig} {m.MethodImplementationFlags}"); }
+  }
+}
+"#,
+        "xy A Unicode Cdecl False False False True False IL\n\
+         kernel32 B Auto StdCall False False False False True PreserveSig\n\
+         C:\\a\\b.dll D Ansi Winapi False False False False True PreserveSig\n\
+         raw\"lib Twelve None Winapi False False False False True PreserveSig\n\
+         kernel32 GetCurrentProcessId None Winapi False False False False True PreserveSig\n\
+         kernel32.dll GetTickCount64 None Winapi True True False False True PreserveSig\n\
+         kernel32.dll GetCurrentThreadId None Winapi False False False False True PreserveSig\n\
+         user32.dll IsWindow None Winapi False False False False True PreserveSig\n",
+    );
+}
+
+/// An attribute on a local function, on a lambda or on a parameter of one
+/// may name the `const` locals of the blocks around it. The output is
+/// `csc`'s.
+#[test]
+fn an_attribute_in_a_body_names_the_constants_around_it() {
+    check(
+        "ConstantsInAttributes",
+        r#"
+using System; using System.Reflection; using System.Linq; using System.Runtime.CompilerServices;
+[AttributeUsage(AttributeTargets.All)] class TagAttribute : Attribute { public object V; public TagAttribute(object v) { V = v; } }
+static class P { static string Show(MemberInfo m) => m.GetCustomAttribute<TagAttribute>()?.V + "";
+ static void Main() { const string L = "loc"; const int N = 3; const string M = L + "al"; if (N == 3) { const int Inner = N * 2; const MethodImplOptions Flag = MethodImplOptions.NoInlining;
+   [Tag(M)] static void F([Tag(Inner)] int a) { } [Tag(typeof(int))] void G() { } [method: Tag(N)] [MethodImpl(Flag)] static void H() { } F(1); G(); H();
+   Action<int> l = [Tag(L)] ([Tag(N + 1)] int q) => { }; l(1); Console.WriteLine(Show(l.Method) + " " + l.Method.GetParameters()[0].GetCustomAttribute<TagAttribute>().V); }
+   foreach (var m in typeof(P).GetMethods(BindingFlags.Static | BindingFlags.NonPublic).Where(m => m.Name.Contains("g__")).OrderBy(m => m.Name.Split("__")[1])) Console.WriteLine(Show(m) + " " + string.Join(",", m.GetParameters().Select(p => p.GetCustomAttribute<TagAttribute>()?.V)) + " " + m.MethodImplementationFlags); } }
+"#,
+        "loc 4\n\
+         local 6 IL\n\
+         System.Int32  IL\n\
+         3  NoInlining\n",
+    );
+}
+
+/// The number of an `[OverloadResolutionPriority]` may be any constant
+/// expression. The output is `csc`'s.
+#[test]
+fn a_priority_given_as_a_constant_counts() {
+    check(
+        "PriorityConstants",
+        r#"
+using System; using System.Runtime.CompilerServices;
+static class Pri { public const int High = Base * 2; const int Base = 1 + 1; }
+static class P { const int Low = -1; [OverloadResolutionPriority(Low)] static string F(int a) => "int"; static string F(long a) => "long"; [OverloadResolutionPriority(1 + 1)] static string G(object o) => "object"; static string G(string s) => "string";
+ [OverloadResolutionPriority(priority: Pri.High)] static string H(object o) => "object"; [OverloadResolutionPriority((int)DayOfWeek.Wednesday)] static string H(string s) => "string"; [OverloadResolutionPriority(+1)] static string I(object o) => "object"; static string I(string s) => "string";
+ static void Main() { Console.WriteLine(F(1) + G("") + H("") + I("")); } }
+"#,
+        "longobjectobjectobject\n",
+    );
+}
+
+/// `Give(First<int>, list)` where `First` has several overloads with one
+/// type parameter: inference looks at the one that takes the list. The
+/// output is `csc`'s.
+#[test]
+fn a_method_group_with_type_arguments_is_the_overload_that_takes_what_is_passed() {
+    check(
+        "GroupsWithTypeArguments",
+        r#"
+using System; using System.Collections.Generic;
+static class P {
+ static R Give<T, R>(Func<T, R> f, T t) => f(t); static A First<A>(List<A> l) => l[0]; static List<A> First<A>(List<List<A>> l) => l[0]; static int Any<T>(object o) => 1; static string Any<T>(List<T> l) => "list";
+ static string One<A>(A a) => typeof(A).Name; static int Two<A>(A a) => 2; static int Two<A, B>(A a) => 3;
+ static void Main() {
+  Console.WriteLine(Give(First<int>, new List<int> { 7 })); Console.WriteLine(Give(First<int>, new List<List<int>> { new List<int> { 8 } })[0]); Console.WriteLine(Give(Any<int>, new List<int>())); Console.WriteLine(Give(Any<int>, (object)1));
+  Console.WriteLine(Give(One<string>, "a") + Give(One<object>, "b")); Console.WriteLine(Give(Two<int>, 1) + Give(Two<int, string>, 1)); Func<int, int> f = Two<int>; Console.WriteLine(f(1));
+ } }
+"#,
+        "7\n\
+         8\n\
+         list\n\
+         1\n\
+         StringObject\n\
+         5\n\
+         2\n",
+    );
+}
+
+/// Of the operators a cast may use it is the one giving the target itself,
+/// then the widest type inside the target, then the narrowest around it.
+/// The output is `csc`'s.
+#[test]
+fn a_cast_takes_the_operator_giving_the_most_specific_type() {
+    check(
+        "OperatorsOfACast",
+        r#"
+using System;
+struct S { public static implicit operator int(S n) { Console.Write("int "); return 0; } public static implicit operator int?(S n) { Console.Write("int? "); return null; } }
+struct E { public static explicit operator int(E n) { Console.Write("eint "); return 1; } public static implicit operator int?(E n) { Console.Write("iint? "); return 2; } }
+struct L { public static implicit operator int(L n) { Console.Write("iint "); return 1; } public static explicit operator long(L n) { Console.Write("elong "); return 2; } }
+struct D { public static implicit operator double(D n) { Console.Write("idouble "); return 1; } public static explicit operator int(D n) { Console.Write("eint "); return 2; } }
+class P { static void Main() { S s = default; E e = default; L l = default; D d = default;
+ Console.WriteLine(((int?)s).HasValue + " " + (int)s + " " + ((long?)s).HasValue + " " + (long)s);
+ Console.WriteLine((int?)e + " " + (int)e + " " + (long)e); Console.WriteLine((int)l + " " + (long)l + " " + (short)l + " " + (double)l); Console.WriteLine((double)d + " " + (int)d + " " + (float)d + " " + (short)d + " " + (int?)d);
+ S? sn = s; Console.WriteLine(((int?)sn).HasValue); } }
+"#,
+        "int? int int? int False 0 False 0\n\
+         iint? eint eint 2 1 1\n\
+         iint elong iint elong 1 2 1 2\n\
+         idouble eint eint eint eint 1 2 2 2 2\n\
+         int? False\n",
+    );
+}
+
+/// An operator that takes exactly what is converted goes first, and one
+/// whose result only a narrowing that is no standard conversion reaches is
+/// not used. The output is `csc`'s.
+#[test]
+fn a_cast_and_a_conversion_choose_among_operators_by_what_they_take() {
+    check(
+        "OperatorsOfACastByOperand",
+        r#"
+using System;
+struct S { public static implicit operator int(S n) { Console.Write("int "); return 0; } public static implicit operator int?(S n) { Console.Write("int? "); return null; } }
+struct A { public static implicit operator A(double d) { Console.Write("fromdouble "); return default; } public static explicit operator A(int d) { Console.Write("fromint "); return default; } public static explicit operator byte(A a) { Console.Write("byte "); return 1; } public static implicit operator float(A a) { Console.Write("float "); return 2; } }
+class B0 { public static explicit operator int(B0 b) { Console.Write("b0int "); return 1; } } class B1 : B0 { public static implicit operator long(B1 b) { Console.Write("b1long "); return 2; } }
+class P { static void Main() { S s = default; long? x = s; double? y = s; int? z = s; long w = s; Console.WriteLine(x + "|" + y + "|" + z + "|" + w); A a = (A)1; a = (A)1L; a = (A)1.5f; a = 3; Console.WriteLine((int)a + " " + (byte)a + " " + (double)a + " " + (char)a + " " + (byte?)a + " " + (float?)a);
+ B1 b = new(); Console.WriteLine((long)b + " " + (double)b); checked { Console.WriteLine((byte)a); } } }
+"#,
+        "int? int? int? int |||0\n\
+         fromint fromdouble fromdouble fromdouble byte byte float float byte float 1 1 2  1 2\n\
+         b1long b1long 2 2\n\
+         byte 1\n",
+    );
+}
+
+/// The first member of an enum over `ulong` with no value of its own is
+/// zero like any other's. The output is `csc`'s.
+#[test]
+fn the_first_member_of_an_enum_of_ulong_is_zero() {
+    check(
+        "EnumFirstUnsigned",
+        r#"
+using System;
+enum U64 : ulong { None, A, Top = 18446744073709551615 }
+enum Half : ulong { Top = 9223372036854775808, Next }
+enum Alone : ulong { Only }
+class P { static void Main() { Console.WriteLine((ulong)U64.None + " " + U64.A + " " + (ulong)U64.Top + " " + (ulong)Half.Next + " " + Alone.Only + (ulong)Alone.Only); } }
+"#,
+        "0 A 18446744073709551615 9223372036854775809 Only0\n",
+    );
+}
+
+/// A lambda's `out`, `in` and `ref readonly` parameters are marked in
+/// metadata as a method's are, a local function's too. The output is
+/// `csc`'s.
+#[test]
+fn a_lambdas_parameters_say_how_they_are_passed() {
+    check(
+        "LambdaParameterRows",
+        r#"
+using System; using System.Linq; using System.Reflection;
+delegate bool TryP(string s, out int v); delegate int InP(in int v, ref int r); delegate int RoP(ref readonly int v);
+class P {
+  static void Show(string name, MethodInfo m) { foreach (var q in m.GetParameters()) Console.WriteLine(name + " " + q.Name + " " + q.Attributes + " [" + string.Join(",", q.GetCustomAttributesData().Select(a => a.AttributeType.Name)) + "] " + string.Join(",", q.GetRequiredCustomModifiers().Select(t => t.Name)) + " " + q.HasDefaultValue); }
+  static void Main() {
+    TryP p = (s, out v) => int.TryParse(s, out v); Show("implicit", p.Method);
+    TryP p2 = (string s, out int v) => int.TryParse(s, out v); Show("typed", p2.Method);
+    InP p3 = (in int a, ref int b) => a + b; Show("in", p3.Method);
+    InP p4 = (in a, ref b) => a + b; Show("in implicit", p4.Method);
+    RoP p5 = (ref readonly int a) => a; Show("ref readonly", p5.Method);
+    var p7 = (out int x) => { x = 1; }; Show("natural", p7.Method);
+    TryP p8 = delegate (string s, out int v) { v = 1; return true; }; Show("anonymous", p8.Method);
+    int n = 3; TryP p9 = (string s, out int v) => { v = n; return true; }; Show("captures", p9.Method);
+    static int L(in int a, out int b, ref readonly int c, int d = 4) { b = 1; return a; }
+    TryQ q = L; Show("local", q.Method);
+  }
+  delegate int TryQ(in int a, out int b, ref readonly int c, int d);
+}
+"#,
+        "implicit s None []  False\n\
+         implicit v Out [OutAttribute]  False\n\
+         typed s None []  False\n\
+         typed v Out [OutAttribute]  False\n\
+         in a In [InAttribute,IsReadOnlyAttribute]  False\n\
+         in b None []  False\n\
+         in implicit a In [InAttribute,IsReadOnlyAttribute]  False\n\
+         in implicit b None []  False\n\
+         ref readonly a In [InAttribute,RequiresLocationAttribute]  False\n\
+         natural x Out [OutAttribute]  False\n\
+         anonymous s None []  False\n\
+         anonymous v Out [OutAttribute]  False\n\
+         captures s None []  False\n\
+         captures v Out [OutAttribute]  False\n\
+         local a In [InAttribute,IsReadOnlyAttribute]  False\n\
+         local b Out [OutAttribute]  False\n\
+         local c In [InAttribute,RequiresLocationAttribute]  False\n\
+         local d Optional, HasDefault [OptionalAttribute]  True\n",
+    );
+}
+
+/// A negative `int`, `short` or `sbyte` cast to `ulong` keeps its sign
+/// bits, a constant, a variable, an enum and a nullable alike. The output
+/// is `csc`'s.
+#[test]
+fn a_signed_integer_becomes_a_ulong_by_its_sign() {
+    check(
+        "SignedToUlong",
+        r#"
+using System;
+enum E { Low = -2 } enum U : ulong { None }
+class P { static T Id<T>(T t) => t; static void Main() {
+  int i = -2; short s = -3; sbyte b = -4; long l = -5; nint n = -6; int? m = -7;
+  Console.WriteLine((ulong)i + " " + (ulong)s + " " + (ulong)b + " " + (ulong)l + " " + (ulong)n + " " + (ulong?)m);
+  Console.WriteLine(unchecked((ulong)(-2)) + " " + Id(unchecked((ulong)(sbyte)-1)) + " " + (ulong)Id(E.Low) + " " + (ulong)(U)i);
+  uint u = 4000000000; char c = (char)65535; byte y = 200; double d = 1.5; Console.WriteLine((ulong)u + " " + (ulong)c + " " + (ulong)y + " " + (ulong)d);
+  ulong sum = 1; unchecked { sum += (ulong)i; sum ^= (ulong)s; } Console.WriteLine(sum);
+  try { Console.WriteLine(checked((ulong)i)); } catch (OverflowException) { Console.WriteLine("overflow"); }
+} }
+"#,
+        "18446744073709551614 18446744073709551613 18446744073709551612 18446744073709551611 18446744073709551610 18446744073709551609\n\
+         18446744073709551614 18446744073709551615 18446744073709551614 18446744073709551614\n\
+         4000000000 65535 200 1\n\
+         2\n\
+         overflow\n",
+    );
+}
+
+/// `new int[0] { }` and `new int[] { }` in an expression tree list no
+/// elements, where `new int[0]` says a size. The output is `csc`'s.
+#[test]
+fn an_empty_array_initializer_in_a_tree_is_an_initializer() {
+    check(
+        "TreeEmptyArray",
+        r#"
+using System; using System.Linq.Expressions;
+class P { static int N(params int[] xs) => xs.Length;
+  static void Main() {
+    Expression<Func<int[]>> a = () => new int[0] { }, b = () => new int[] { }, c = () => new int[0], d = () => new int[2] { 1, 2 };
+    Expression<Func<int>> e = () => N(), f = () => N(new int[0]);
+    foreach (var t in new LambdaExpression[] { a, b, c, d, e, f }) Console.WriteLine(t.Body.NodeType + " " + t);
+  } }
+"#,
+        "NewArrayInit () => new [] {}\n\
+         NewArrayInit () => new [] {}\n\
+         NewArrayBounds () => new System.Int32[](0)\n\
+         NewArrayInit () => new [] {1, 2}\n\
+         Call () => N(new [] {})\n\
+         Call () => N(new System.Int32[](0))\n",
+    );
+}
+
+/// A conditional with a branch that waits for a type waits with it, however
+/// deep: `a ? null : b ? null : 2`. The output is `csc`'s.
+#[test]
+fn nested_conditionals_wait_for_a_type_together() {
+    check(
+        "NestedUndecidedConditionals",
+        r#"
+using System; using System.Collections.Generic;
+class P {
+ static int F()=>5; static int H()=>6;
+ static string G(int? x)=>"int? "+x; static string G(long? x)=>"long? "+x; static string G(string x)=>"string "+x;
+ static string O(int? x)=>"O"+x; static string Ps(params int?[] x)=>"Ps"+(x==null?"null":x.Length.ToString()); static string Obj(object o)=>"obj "+(o??"null");
+ static string L(List<int> l)=>"L"+(l==null?-1:l.Count);
+ static int? R(bool a,bool b,bool c){ return a ? null : b ? null : c ? null : 2; }
+ static int? E(bool a,bool b,bool c)=> a ? null : b ? 1 : c ? null : 2;
+ static T Id<T>(T x)=>x;
+ static void Main() {
+  foreach (int m in new[]{0,1,2,4,7}) { bool a=(m&1)!=0,b=(m&2)!=0,c=(m&4)!=0;
+   int? r = a ? null : b ? null : c ? null : 2; int? q = a ? 1 : b ? null : c ? 3 : null;
+   object o = a ? null : b ? null : c ? null : 2; object o2 = a ? 1 : b ? "s" : c ? null : 2.5;
+   int? s = m switch { 0 => 3, 1 => c ? null : b ? null : 2, _ => null };
+   int? s2 = a ? null : m switch { 0 => null, 2 => 5, _ => b ? null : 7 };
+   Func<int> f = a ? null : b ? null : F; Func<int> f2 = a ? F : b ? null : c ? H : null;
+   Func<int> f3 = a ? null : b ? null : c ? null : () => 9;
+   Func<int> f4 = a ? null : m switch { 0 => F, _ => null };
+   byte? by = a ? null : b ? null : c ? (byte)1 : (byte)2; long? lo = a ? 1 : b ? null : c ? 3L : null;
+   List<int> l = a ? null : b ? [] : c ? null : [1,2];
+   DayOfWeek? d = a ? null : b ? null : c ? DayOfWeek.Friday : 0;
+   Console.WriteLine($"{r}|{q}|{o}|{o2}|{s}|{s2}|{f?.Invoke()}|{f2?.Invoke()}|{f3?.Invoke()}|{f4?.Invoke()}|{by}|{lo}|{l?.Count}|{d}|{R(a,b,c)}|{E(a,b,c)}");
+   Console.WriteLine(O(a ? null : b ? null : c ? null : 2)+Ps(a ? null : b ? 1 : 2, 3)+Obj(a ? null : b ? null : c ? null : 2)+L(a ? null : b ? null : c ? null : [1]));
+   var t = Id<int?>(a ? null : b ? null : 4); (int?, string) tu = (a ? null : b ? null : 4, a ? null : b ? null : "x"); Console.WriteLine(t+"|"+tu);
+   int?[] ar = { a ? null : b ? null : 4, b ? null : 1 }; Console.WriteLine(ar[0]+"|"+ar[1]);
+   string st = a ? null : b ? null : c ? null : "z"; decimal? dm = a ? null : b ? 1 : c ? 2.5m : null; Console.WriteLine(st+"|"+dm+"|"+(a ? null : b ? null : c ? null : "zz"));
+  }
+ } }
+"#,
+        "2||2|2.5|3||5||9|5|2||2|Sunday|2|2\n\
+         O2Ps2obj 2L1\n\
+         4|(4, x)\n\
+         4|1\n\
+         z||zz\n\
+         |1||1|2|||5||||1||||\n\
+         OPs2obj nullL-1\n\
+         |(, )\n\
+         |1\n\
+         ||\n\
+         |||s||5|||||||0|||1\n\
+         OPs2obj nullL-1\n\
+         |(, )\n\
+         |\n\
+         |1|\n\
+         |3||||7|5|6|||1|3||Friday||\n\
+         OPs2obj nullL-1\n\
+         4|(4, x)\n\
+         4|1\n\
+         |2.5|\n\
+         |1||1||||5||||1||||\n\
+         OPs2obj nullL-1\n\
+         |(, )\n\
+         |\n\
+         ||\n",
+    );
+}
+
+/// A conditional without a type of its own is one element of a `params`
+/// array where its branches are, and the array where they are arrays. The
+/// output is `csc`'s.
+#[test]
+fn a_conditional_is_an_element_of_a_params_array() {
+    check(
+        "ConditionalParamsElement",
+        r#"
+using System;
+class P { static string A(params int?[] x)=>"A"+(x==null?"null":x.Length+":"+string.Join(",",x)); static string B(string s, params object[] x)=>s+(x==null?"null":x.Length.ToString());
+ static string C(params int?[] x)=>"C"+(x==null?"null":x.Length+""); static string C(string s)=>"Cs"; static string S(params ReadOnlySpan<int?> x)=>"S"+x.Length;
+ static void Main(){ foreach(var a in new[]{true,false}) foreach (var b in new[]{true,false}) {
+ Console.WriteLine(A(a ? null : 1)+A(a ? null : b ? null : 1)+A(a?null:1, b?1:null)+A(a ? null : new int?[]{1,2}));
+ Console.WriteLine(B("x", a ? 1 : "s")+B("y", a ? null : 5)+B("z", 1, a ? null : b ? 'c' : "q")+B("w", b switch { true => 1, _ => "k" }));
+ Console.WriteLine(C(a ? null : 1)+C(b ? null : a ? 5 : null, 2)+S(a?null:1)+S(1,a?null:b?null:4)); } } }
+"#,
+        "A1:A1:A2:,1Anull\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n\
+         A1:A1:A2:,Anull\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n\
+         A1:1A1:A2:1,1A2:1,2\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n\
+         A1:1A1:1A2:1,A2:1,2\n\
+         x1y1z2w1\n\
+         C1C2S1S2\n",
+    );
+}
+
+/// A cast to a type no operator gives picks among implicit operators as
+/// among explicit ones, by what they give (§10.5.5). The output is `csc`'s.
+#[test]
+fn a_cast_past_two_implicit_operators_takes_the_most_specific() {
+    check(
+        "CastPastImplicits",
+        r#"
+using System;
+struct IF { public static implicit operator int(IF j) => 7; public static implicit operator float(IF j) => 1.5f; }
+struct BU { public static implicit operator byte(BU j) => 3; public static implicit operator ulong(BU j) => 9; }
+struct SL { public static implicit operator short(SL j) => -3; public static implicit operator long(SL j) => 9; }
+struct Dl { public static implicit operator int(Dl j) => 4; public static explicit operator double(Dl j) => 2.5; }
+struct Ni { public static implicit operator int?(Ni j) => 4; public static implicit operator double(Ni j) => 2.5; }
+struct LB { public static explicit operator byte(LB j) => 3; public static explicit operator long?(LB j) => 8; }
+class One { public static implicit operator int(One j) => 11; }
+class P { static void Main() {
+ Console.WriteLine((long)new IF() + "|" + (double)new IF() + "|" + (int)new IF());
+ Console.WriteLine((uint)new BU() + "|" + (ulong)new BU() + "|" + (byte)new BU() + "|" + (int)new BU());
+ Console.WriteLine((int)new SL() + "|" + (long)new SL() + "|" + (short)new SL());
+ Console.WriteLine((long)new Dl() + "|" + (double)new Dl());
+ Console.WriteLine((long?)new Ni() + "|" + (int?)new Ni());
+ Console.WriteLine((byte)new One() + "|" + (long)new One() + "|" + (long?)new One());
+ LB? lb = new LB(); LB? no = null; Console.WriteLine((long?)lb + "|" + (byte?)lb + "|" + (int?)lb + "|" + ((long?)no).HasValue);
+ IF? n = new IF(); Console.WriteLine((long?)n);
+} }
+"#,
+        "7|1.5|7\n\
+         3|9|3|3\n\
+         -3|9|-3\n\
+         4|2.5\n\
+         4|4\n\
+         11|11|11\n\
+         8|3|3|False\n\
+         7\n",
     );
 }

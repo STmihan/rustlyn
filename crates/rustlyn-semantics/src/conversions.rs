@@ -127,7 +127,7 @@ impl Binder<'_> {
             let reference = to.is_reference_type(self.compilation().symbols());
             return matches!(from, Type::Dynamic)
                 || (reference && matches!(from, Type::Null))
-                || (reference && self.inherits_from(from, to, 0))
+                || (reference && self.inherits_from(from, to))
                 || self.implicit_operator(from, to).is_some();
         }
         // Neither the type nor what it wraps is a union here, so no union
@@ -365,7 +365,16 @@ impl Binder<'_> {
             return true;
         }
 
-        if self.inherits_from(from, to, 0) {
+        if self.inherits_from(from, to) {
+            return true;
+        }
+
+        // A `T : struct` has `ValueType` for its base (§15.2.5), and boxes
+        // to it as any struct does.
+        if let Type::TypeParameter(symbol) = from
+            && self.is_struct_parameter(*symbol)
+            && self.named("System.ValueType").as_ref() == Some(to)
+        {
             return true;
         }
 
@@ -373,7 +382,7 @@ impl Binder<'_> {
         // null (§10.2.9): an `AssemblyOptions?` is an `Enum`.
         if let Some(inner) = self.nullable_underlying(from)
             && to.is_reference_type(self.compilation().symbols())
-            && self.inherits_from(&inner, to, 0)
+            && self.inherits_from(&inner, to)
         {
             return true;
         }
@@ -455,6 +464,19 @@ impl Binder<'_> {
                 )
             })
         })
+    }
+
+    /// Whether a type parameter is constrained to be a struct, by the
+    /// `where` it wrote or the one it inherits.
+    fn is_struct_parameter(&self, mut parameter: SymbolId) -> bool {
+        while let Some(overridden) = self.overridden_type_parameter(parameter) {
+            parameter = overridden;
+        }
+        self.compilation()
+            .symbols()
+            .get(parameter)
+            .as_type_parameter()
+            .is_some_and(|detail| detail.value_type || detail.unmanaged)
     }
 
     fn variance_allows(&self, definition: SymbolId, mine: &[Type], wanted: &[Type]) -> bool {
@@ -541,6 +563,18 @@ impl Binder<'_> {
         if from.symbol().is_none() && to.symbol().is_none() {
             return None;
         }
+        // Nor does one lead from an interface or to one, not even where an
+        // operator of a generic type is constructed to: what converts to an
+        // interface is the same object seen another way. As Roslyn, both
+        // ends are looked at, and not what the operator itself takes and
+        // gives.
+        let symbols = self.compilation().symbols();
+        if [from, to].into_iter().any(|ty| {
+            ty.symbol()
+                .is_some_and(|symbol| symbols.get(symbol).type_kind() == Some(TypeKind::Interface))
+        }) {
+            return None;
+        }
         let key = (from.clone(), to.clone());
         if let Some(cached) = self.compilation().cached_conversion(&key) {
             return cached;
@@ -613,10 +647,17 @@ impl Binder<'_> {
         names
             .iter()
             .find_map(|name| self.operator_matching(from, to, name, false))
+            // `(int?)s` is `implicit operator int?(S)` where there is one,
+            // and not an `int` that is wrapped.
+            .or_else(|| self.operator_matching(from, to, "op_Implicit", false))
             .or_else(|| {
-                names
+                let mut found: Vec<_> = names
                     .iter()
-                    .find_map(|name| self.operator_matching(from, to, name, true))
+                    .map(|name| self.operators_matching(from, to, name, true, true))
+                    .find(|found| !found.is_empty())
+                    .unwrap_or_default();
+                found.extend(self.operators_matching(from, to, "op_Implicit", true, true));
+                self.most_specific_of_a_cast(found, to)
             })
             // A cast may use an implicit operator too, with the explicit
             // conversions around it: `(S)i` reaches `implicit operator
@@ -661,7 +702,9 @@ impl Binder<'_> {
         };
         match (self.special_of(&gives), self.special_of(target)) {
             (Some(given), Some(wanted)) if given.is_numeric() && wanted.is_numeric() => {
-                explicit || implicit_numeric(given, wanted)
+                // A narrowing is a standard conversion only where the way
+                // back is a widening (§10.4.3): a `byte` is no way to a `char`.
+                implicit_numeric(given, wanted) || explicit && implicit_numeric(wanted, given)
             }
             _ => false,
         }
@@ -686,6 +729,19 @@ impl Binder<'_> {
         loose: bool,
         explicit: bool,
     ) -> Option<SymbolId> {
+        let found = self.operators_matching(from, to, name, loose, explicit);
+        self.most_specific_target(found, to)
+    }
+
+    /// Every operator of a name that applies, with what it gives.
+    fn operators_matching(
+        &self,
+        from: &Type,
+        to: &Type,
+        name: &str,
+        loose: bool,
+        explicit: bool,
+    ) -> Vec<(SymbolId, Type)> {
         let symbols = self.compilation().symbols();
         let inner_target = self.nullable_underlying(to);
         let mut found: Vec<(SymbolId, Type)> = Vec::new();
@@ -815,11 +871,11 @@ impl Binder<'_> {
                             && loose
                             && reference(base)
                             && reference(derived)
-                            && self.inherits_from(derived, base, 0)
+                            && self.inherits_from(derived, base)
                     };
                     let gives_to = gives == *to
                         || inner_target.as_ref() == Some(&gives)
-                        || self.inherits_from(&gives, to, 0)
+                        || self.inherits_from(&gives, to)
                         || (loose && self.standard_after(&gives, to, explicit))
                         || (loose && tuples(&gives, to))
                         || down(&gives, to);
@@ -849,7 +905,7 @@ impl Binder<'_> {
                         || widens
                         || wraps
                         || lifted_widens
-                        || self.inherits_from(from, &takes, 0)
+                        || self.inherits_from(from, &takes)
                         // Before C# 14 only: from then on an array reaches a
                         // span by the language's own span conversions, which
                         // leave the span's operators out.
@@ -863,7 +919,47 @@ impl Binder<'_> {
                 }
             }
         }
-        self.most_specific_target(found, to)
+        found
+    }
+
+    /// Which of the operators that apply is the one for a cast, where none
+    /// gives the target itself (§10.5.5). Of results that convert to the
+    /// target implicitly it is the widest: `(double)x` takes a `long` rather
+    /// than an `int`. Where none does it is the narrowest: `(short)x` takes
+    /// the `int`. For a `T?` an operator giving a `long` counts as giving a
+    /// `long?`, as Roslyn has it, and one that does give that goes first.
+    fn most_specific_of_a_cast(&self, found: Vec<(SymbolId, Type)>, to: &Type) -> Option<SymbolId> {
+        let bare = |ty: &Type| self.nullable_underlying(ty).unwrap_or_else(|| ty.clone());
+        let lifts = self.nullable_underlying(to).is_some();
+        let reaches = |one: &Type, other: &Type| {
+            if lifts {
+                self.standard_after(&bare(one), &bare(other), false)
+            } else {
+                self.standard_after(one, other, false)
+            }
+        };
+        let inside: Vec<_> = found
+            .iter()
+            .filter(|(_, gives)| reaches(gives, to))
+            .collect();
+        let best: Vec<_> = if inside.is_empty() {
+            found
+                .iter()
+                .filter(|(_, gives)| found.iter().all(|(_, other)| reaches(gives, other)))
+                .collect()
+        } else {
+            inside
+                .iter()
+                .copied()
+                .filter(|(_, gives)| inside.iter().all(|(_, other)| reaches(other, gives)))
+                .collect()
+        };
+        best.iter()
+            .copied()
+            .find(|(_, gives)| lifts && self.nullable_underlying(gives).is_some())
+            .or(best.first().copied())
+            .or(found.first())
+            .map(|(operator, _)| *operator)
     }
 
     /// Which of the operators that apply is the one (§10.5.4): the one
@@ -875,10 +971,11 @@ impl Binder<'_> {
     /// stands out, the first one found stays.
     fn most_specific_target(&self, found: Vec<(SymbolId, Type)>, to: &Type) -> Option<SymbolId> {
         let inner = self.nullable_underlying(to);
-        if let Some((operator, _)) = found
-            .iter()
-            .find(|(_, gives)| gives == to || inner.as_ref() == Some(gives))
-        {
+        if let Some((operator, _)) = found.iter().find(|(_, gives)| gives == to).or_else(|| {
+            found
+                .iter()
+                .find(|(_, gives)| inner.as_ref() == Some(gives))
+        }) {
             return Some(*operator);
         }
         if found.len() > 1
@@ -886,6 +983,8 @@ impl Binder<'_> {
                 let bare = |ty: &Type| self.nullable_underlying(ty).unwrap_or_else(|| ty.clone());
                 found.iter().all(|(_, other)| {
                     other == gives
+                        // An `int` is an `int?` too, and not the other way.
+                        || self.nullable_underlying(gives).as_ref() == Some(other)
                         || self.standard_after(&bare(other), &bare(gives), false)
                             && !self.standard_after(&bare(gives), &bare(other), false)
                 })
@@ -915,7 +1014,7 @@ impl Binder<'_> {
                 from_element == to_element
                     || (from_element.is_reference_type(symbols)
                         && to_element.is_reference_type(symbols)
-                        && (self.inherits_from(from_element, to_element, 0)
+                        && (self.inherits_from(from_element, to_element)
                             || self.array_covariant(from_element, to_element)))
             }
             _ => false,
@@ -931,35 +1030,97 @@ impl Binder<'_> {
     /// definition.
     #[must_use]
     pub fn constructed_from(&self, ty: &Type, definition: SymbolId) -> Option<Type> {
-        self.constructed_from_at(ty, definition, 0)
+        let Some(symbol) = ty.symbol() else {
+            // An array's interfaces depend on its element, and are no
+            // declaration's.
+            return self
+                .direct_bases(ty)
+                .iter()
+                .find_map(|base| self.constructed_from(base, definition));
+        };
+        if symbol == definition {
+            return Some(ty.clone());
+        }
+        self.all_bases_of(symbol)
+            .iter()
+            .find(|base| base.symbol() == Some(definition))
+            .map(|base| base.substitute(&self.type_substitution(ty)))
     }
 
-    fn constructed_from_at(&self, ty: &Type, definition: SymbolId, depth: usize) -> Option<Type> {
-        self.constructed_through(ty, definition, depth, &mut Vec::new())
+    /// Every type the declaration of `symbol` derives from or implements,
+    /// however far up, nearest path first, in terms of its own type
+    /// parameters; for a type parameter, what its constraints say it is.
+    ///
+    /// Worked out once per declaration. The questions asked of it are about
+    /// constructions, of which overload resolution makes new ones for every
+    /// candidate: a walk for each pair of types, over the dozens of
+    /// interfaces a type may have, was most of what binding an operator with
+    /// a thousand extension candidates cost.
+    pub(crate) fn all_bases_of(&self, symbol: SymbolId) -> std::sync::Arc<[Type]> {
+        if let Some(known) = self.compilation().cached_all_bases(symbol) {
+            return known;
+        }
+        // With no type arguments, a type's bases stay as they were declared.
+        let declared = match self.compilation().symbols().get(symbol).as_type_parameter() {
+            Some(_) => Type::TypeParameter(symbol),
+            None => Type::named(symbol),
+        };
+        let mut seen = Vec::new();
+        self.collect_bases(&declared, 0, &mut seen);
+        let bases: std::sync::Arc<[Type]> = seen.into_iter().skip(1).map(|(ty, _)| ty).collect();
+        self.compilation().cache_all_bases(symbol, bases.clone());
+        bases
     }
 
-    /// The walk behind [`Self::constructed_from_at`], which skips a type met
-    /// again as [`Self::inherits_through`] does: the first construction
-    /// found is the one a walk without skipping would find first.
-    fn constructed_through(
+    /// The walk behind [`Self::all_bases_of`], remembering how deep each
+    /// type was met. Interfaces make diamonds — a `List<T>` reaches
+    /// `IEnumerable<T>` along four paths — and a type met again no shallower
+    /// than before has nothing new to say: its walk from there was already
+    /// made, with at least as much depth left.
+    fn collect_bases(&self, ty: &Type, depth: usize, seen: &mut Vec<(Type, usize)>) {
+        if depth > 16 || !first_visit(seen, ty, depth) {
+            return;
+        }
+        for base in self.direct_bases(ty) {
+            self.collect_bases(&base, depth + 1, seen);
+        }
+    }
+
+    /// Every construction of `definition` that `ty` is, in the order the
+    /// walk of [`Self::constructed_from`] meets them, so that its answer is
+    /// the first: `interface IBoth : IOne<int>, IOne<string>` is two of
+    /// `IOne<T>`. Two that differ only in tuple names or in `dynamic` are
+    /// one.
+    #[must_use]
+    pub fn constructions_of(&self, ty: &Type, definition: SymbolId) -> Vec<Type> {
+        let mut found = Vec::new();
+        self.collect_constructions(ty, definition, 0, &mut Vec::new(), &mut found);
+        found
+    }
+
+    fn collect_constructions(
         &self,
         ty: &Type,
         definition: SymbolId,
         depth: usize,
         seen: &mut Vec<(Type, usize)>,
-    ) -> Option<Type> {
+        found: &mut Vec<Type>,
+    ) {
         if depth > 16 {
-            return None;
+            return;
         }
         if ty.symbol() == Some(definition) {
-            return Some(ty.clone());
+            if !found.iter().any(|known| self.identity_converts(known, ty)) {
+                found.push(ty.clone());
+            }
+            return;
         }
         if !first_visit(seen, ty, depth) {
-            return None;
+            return;
         }
-        self.direct_bases(ty)
-            .iter()
-            .find_map(|base| self.constructed_through(base, definition, depth + 1, seen))
+        for base in self.direct_bases(ty) {
+            self.collect_constructions(&base, definition, depth + 1, seen, found);
+        }
     }
 
     /// What a *type* directly derives from and implements, with its own
@@ -1295,39 +1456,31 @@ impl Binder<'_> {
         if let Some(answer) = self.compilation().cached_inheritance(&key) {
             return answer;
         }
-        let answer = self.inherits_from(from, to, 0);
+        let answer = self.inherits_from(from, to);
         self.compilation().cache_inheritance(key, answer);
         answer
     }
 
-    fn inherits_from(&self, from: &Type, to: &Type, depth: usize) -> bool {
-        self.inherits_through(from, to, depth, &mut Vec::new())
-    }
-
-    /// The walk behind [`Self::inherits_from`], remembering how deep each
-    /// type was met. Interfaces make diamonds — a `List<T>` reaches
-    /// `IEnumerable<T>` along four paths — and a type met again no shallower
-    /// than before has nothing new to say: its walk from there was already
-    /// made, with at least as much depth left, and found nothing.
-    fn inherits_through(
-        &self,
-        from: &Type,
-        to: &Type,
-        depth: usize,
-        seen: &mut Vec<(Type, usize)>,
-    ) -> bool {
-        if depth > 16 {
-            return false;
-        }
+    fn inherits_from(&self, from: &Type, to: &Type) -> bool {
         if from == to {
             return true;
         }
-        if !first_visit(seen, from, depth) {
+        let Some(symbol) = from.symbol() else {
+            return self
+                .direct_bases(from)
+                .iter()
+                .any(|base| self.inherits_from(base, to));
+        };
+        let bases = self.all_bases_of(symbol);
+        let mut constructions = bases
+            .iter()
+            .filter(|base| base.symbol() == to.symbol())
+            .peekable();
+        if constructions.peek().is_none() {
             return false;
         }
-        self.direct_bases(from)
-            .iter()
-            .any(|base| self.inherits_through(base, to, depth + 1, seen))
+        let substitution = self.type_substitution(from);
+        constructions.any(|base| self.identity_converts(&base.substitute(&substitution), to))
     }
 
     /// The type `left op right` produces, or `None` when the operator does not
@@ -1517,16 +1670,12 @@ impl Binder<'_> {
         }
     }
 
-    /// The types a tuple holds, however it was spelled.
-    ///
-    /// `(int, string)` and `ValueTuple<int, string>` are one type with two
-    /// spellings, and a signature read out of metadata only ever uses the
-    /// second.
     /// A type with every `ValueTuple<...>` in it spelled as the tuple it is,
     /// so that `ArrayBuilder<ValueTuple<A, B>>` and `ArrayBuilder<(A, B)>`
     /// compare equal: they are one type with two spellings, and element
     /// names are not part of it (§8.3.11).
-    fn canonical(&self, ty: &Type) -> Type {
+    #[must_use]
+    pub fn canonical(&self, ty: &Type) -> Type {
         match ty {
             Type::Tuple(elements) => Type::Tuple(
                 elements
@@ -1545,10 +1694,10 @@ impl Binder<'_> {
                     .iter()
                     .map(|argument| self.canonical(argument))
                     .collect();
+                let symbols = self.compilation().symbols();
                 if !arguments.is_empty()
-                    && self
-                        .compilation()
-                        .symbols()
+                    && symbols.get(*symbol).name.starts_with("ValueTuple")
+                    && symbols
                         .qualified_name(*symbol)
                         .starts_with("System.ValueTuple`")
                 {
@@ -1574,6 +1723,11 @@ impl Binder<'_> {
         }
     }
 
+    /// The types a tuple holds, however it was spelled.
+    ///
+    /// `(int, string)` and `ValueTuple<int, string>` are one type with two
+    /// spellings, and a signature read out of metadata only ever uses the
+    /// second.
     #[must_use]
     pub fn tuple_elements(&self, ty: &Type) -> Option<Vec<Type>> {
         match ty {
