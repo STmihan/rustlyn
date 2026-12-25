@@ -45,6 +45,7 @@ pub mod hot;
 pub mod index;
 pub mod navigate;
 pub mod outline;
+pub mod outlines;
 pub mod project;
 pub mod search;
 pub mod selection;
