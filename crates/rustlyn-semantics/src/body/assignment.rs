@@ -176,17 +176,7 @@ impl BodyBinder<'_> {
     ) {
         let compilation = self.binder.compilation();
         let symbols = compilation.symbols();
-        let constructing = self.in_initializer
-            || self.member.is_none_or(|member| {
-                symbols.get(member).as_method().is_some_and(|detail| {
-                    matches!(
-                        detail.method_kind,
-                        MethodKind::Constructor
-                            | MethodKind::StaticConstructor
-                            | MethodKind::PropertySet
-                    )
-                }) || symbols.get(member).kind == SymbolKind::Field
-            });
+        let constructing = self.may_be_constructing();
         let at = target_node.span();
         match &target.kind {
             BoundExpressionKind::Property { property, .. }
@@ -851,6 +841,70 @@ impl BodyBinder<'_> {
         true
     }
 
+    /// Whether the code being bound may be what gives a readonly field its
+    /// value.
+    fn may_be_constructing(&self) -> bool {
+        let symbols = self.binder.compilation().symbols();
+        self.in_initializer
+            || self.member.is_none_or(|member| {
+                symbols.get(member).as_method().is_some_and(|detail| {
+                    matches!(
+                        detail.method_kind,
+                        MethodKind::Constructor
+                            | MethodKind::StaticConstructor
+                            | MethodKind::PropertySet
+                    )
+                }) || symbols.get(member).kind == SymbolKind::Field
+            })
+    }
+
+    /// Reports a readonly field passed by a `ref` that may be written through
+    /// (CS0192, CS0199).
+    pub(super) fn check_may_be_written(&mut self, passed: &BoundExpression) {
+        let compilation = self.binder.compilation();
+        let BoundExpressionKind::Field { field, .. } = &passed.kind else {
+            return;
+        };
+        let symbol = compilation.symbols().get(*field);
+        if symbol.kind != SymbolKind::Field
+            || !symbol.modifiers.contains(Modifiers::READONLY)
+            || compilation.options().writes_readonly_fields
+            || self.may_be_constructing()
+            || matches!(
+                self.binder.type_of(*field, &mut Diagnostics::new()),
+                Type::ByRef(_)
+            )
+        {
+            return;
+        }
+        let code = if symbol.modifiers.contains(Modifiers::STATIC) {
+            ErrorCode::ErrRefReadonlyStatic
+        } else {
+            ErrorCode::ErrRefReadonly
+        };
+        self.report(code, passed.span, &[]);
+    }
+
+    /// The right of `target op= value`, given a type where it waits for one:
+    /// what the operator takes there. A delegate or an event says itself what
+    /// it combines with. `None` where nothing takes it, which is reported.
+    fn compound_value(
+        &mut self,
+        operator: BinaryOperator,
+        target: &BoundExpression,
+        value: BoundExpression,
+        span: TextSpan,
+    ) -> Option<BoundExpression> {
+        let is_delegate = target.ty.symbol().is_some_and(|symbol| {
+            self.binder.compilation().symbols().get(symbol).type_kind() == Some(TypeKind::Delegate)
+        });
+        if operator == BinaryOperator::Coalesce || is_delegate {
+            return Some(value);
+        }
+        self.operands_with_types(operator, target.clone(), value, span)
+            .map(|(_, value)| value)
+    }
+
     pub(super) fn bind_compound_assignment(&mut self, node: &SyntaxNode) -> BoundExpression {
         let span = node.span();
         let Some(operator) = compound_operator(node.kind()) else {
@@ -886,6 +940,9 @@ impl BodyBinder<'_> {
             kind => BoundExpression::new(kind, target.ty, target.span),
         };
         if matches!(target.kind, BoundExpressionKind::ConditionalAccess { .. }) {
+            let Some(value) = self.compound_value(operator, &target, value, span) else {
+                return BoundExpression::error(span);
+            };
             return self.write_through(target, span, &mut |this, target| {
                 if operator != BinaryOperator::Coalesce
                     && let Some(call) =
@@ -915,6 +972,9 @@ impl BodyBinder<'_> {
             });
         }
         let stored = target.ty.clone();
+        let Some(value) = self.compound_value(operator, &target, value, span) else {
+            return BoundExpression::error(span);
+        };
         // `x.E += h` on an event of another type, or of a referenced
         // assembly, is a call to its `add_E` (§12.21.5): only inside the
         // type that declares a field-like event is the event its field.
@@ -1002,6 +1062,12 @@ impl BodyBinder<'_> {
                 let mut value = value;
                 if let Some(underlying) = self.binder.nullable_underlying(&stored)
                     && matches!(value.kind, BoundExpressionKind::Default(Type::Error))
+                {
+                    value = self.convert(value, &underlying);
+                    ty = underlying;
+                } else if let Some(underlying) = self.binder.nullable_underlying(&stored)
+                    && super::own_type::waits_for_a_type(&value)
+                    && self.reaches_by_branches(&value, &underlying)
                 {
                     value = self.convert(value, &underlying);
                     ty = underlying;

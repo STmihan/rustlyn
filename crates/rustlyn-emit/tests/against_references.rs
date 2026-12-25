@@ -32818,3 +32818,687 @@ class P { static void Main() {
          7\n",
     );
 }
+
+/// A `ref` argument goes to a `ref readonly` parameter in every version of the
+/// language: `Volatile.Read` takes one, and code written for Unity (C# 9) calls
+/// it with a `ref`, as the parameter used to be. The output is `csc`'s.
+#[test]
+fn a_ref_goes_to_a_ref_readonly_parameter_before_csharp_12() {
+    use rustlyn_syntax::LanguageVersion;
+    let source = r#"
+using System;
+using System.Runtime.CompilerServices;
+using System.Threading;
+delegate int ByRef(ref int x);
+delegate int ByIn(in int x);
+static unsafe class P
+{
+    static int mask = 7;
+    static long total = 8;
+    static readonly int fixedMask = 9;
+    static int Use(ByRef read) => read(ref mask);
+    static void Main()
+    {
+        byte[] bytes = { 1, 0, 0, 0 };
+        Console.WriteLine(Volatile.Read(ref mask) + " " + Interlocked.Read(ref total)
+            + " " + Unsafe.ReadUnaligned<int>(ref bytes[0]));
+        ByRef byRef = Volatile.Read;
+        ByIn byIn = Volatile.Read;
+        delegate*<ref int, int> pointer = &Volatile.Read;
+        Console.WriteLine(byRef(ref mask) + " " + byIn(in fixedMask) + " " + Use(Volatile.Read)
+            + " " + pointer(ref mask));
+    }
+}
+"#;
+    check_with_options(
+        "RefToRefReadonly9",
+        LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions {
+            allow_unsafe: true,
+            ..Default::default()
+        },
+        source,
+        "7 8 1\n\
+         7 9 7 7\n",
+    );
+}
+
+/// The guard of a `case` or of a `switch` arm is a condition like an `if`'s:
+/// its type may convert to `bool`, or have an `operator true`. The output is
+/// `csc`'s.
+#[test]
+fn a_guard_converts_to_bool_as_a_condition_does() {
+    check(
+        "GuardConversions",
+        r#"
+using System;
+class C
+{
+    public int V;
+    public static implicit operator bool(C c) { Console.Write("[bool]"); return c.V > 1; }
+}
+struct S
+{
+    public int V;
+    public static bool operator true(S s) { Console.Write("[true]"); return s.V > 1; }
+    public static bool operator false(S s) => s.V <= 1;
+}
+static class P
+{
+    static int Arm(object o) => o switch { C c when c => 1, S s when s => 2, C => 3, _ => 4 };
+    static string Label(C c)
+    {
+        switch (c.V)
+        {
+            case 0 when c: return "zero";
+            case 5 when c: return "five";
+            case var x when c: return "over " + x;
+            default: return "none";
+        }
+    }
+    static void Main()
+    {
+        Console.WriteLine(Arm(new C { V = 2 }) + " " + Arm(new C()) + " " + Arm(new S { V = 2 }) + " " + Arm(new S()));
+        Console.WriteLine(Label(new C()) + " " + Label(new C { V = 5 }) + " " + Label(new C { V = 6 }));
+    }
+}
+"#,
+        "[bool][bool][true][true]1 3 2 4\n\
+         [bool][bool][bool][bool]none five over 6\n",
+    );
+}
+
+/// A method group may hold an instance method and a static one. The conversion
+/// to a delegate says which is meant, and only the instance one is closed over
+/// `this` — which a lambda around the group then has no need to capture. The
+/// output is `csc`'s.
+#[test]
+fn a_static_method_beside_an_instance_one_of_its_name_is_no_delegate_on_this() {
+    check(
+        "StaticMethodsOfMixedGroups",
+        r#"
+using System;
+using System.Linq;
+class Generic<T>
+{
+    protected void V(int a) { }
+    protected static void V(object o) => Console.WriteLine(typeof(T).Name + " static " + o);
+    protected static void W(int a) { }
+    protected void W(object o) => Console.WriteLine(typeof(T).Name + " instance " + o + (this != null));
+}
+class Derived : Generic<string>
+{
+    static Action<object> held = V;
+    Action<object> kept = V;
+    static readonly Derived self = new Derived();
+    public static void Static() { Action<object> a = V; a(1); held(2); self.kept(3); }
+    public void Instance()
+    {
+        Action<object> a = V, b = W, c = this.W, d = Derived.V;
+        a(4); b(5); c(6); d(7);
+    }
+}
+class Base
+{
+    public void X(string s) => Console.WriteLine("instance " + s);
+    public static void X(object o) => Console.WriteLine("static " + o);
+    public static Action<string> InStatic() => X;
+    public Action<string> InInstance() => X;
+    public Action<string> OnThis() => this.X;
+    public static Action<string> OnType() => Base.X;
+    public Func<Action<string>> InLambda() => () => X;
+    public Func<Action<object>> StaticInLambda() => () => X;
+}
+class Virtual
+{
+    public static string F(object o) => "static";
+    public virtual string F(string s) => "Virtual";
+    public Func<string, string> G() => F;
+}
+class Overriding : Virtual
+{
+    public override string F(string s) => "Overriding";
+}
+struct Value
+{
+    public void F(int a) { }
+    public static int F(object a) => 1;
+    // A lambda of a struct cannot read `this`, and has no need to.
+    public Func<Func<object, int>> G() => () => F;
+}
+class Named
+{
+    Named() : this(First) { }
+    Named(Func<object, int> f) { Console.WriteLine(f(null)); }
+    int First(int a) => 0;
+    static int First(object a) => 8;
+    static void Two(int a, Func<object, int> f) => Console.WriteLine(f(null) + a);
+    static Named Color => new Named(First);
+    void Run() { Two(f: First, a: 1); Console.WriteLine(new[] { "" }.Select(First).Sum()); }
+    public static void Test() => new Named().Run();
+}
+class Color
+{
+    public string M(int i) => "instance";
+    public static string M(string s) => "static";
+}
+class Holder
+{
+    Color Color { get; } = new Color();
+    public void Run()
+    {
+        Func<string, string> a = Color.M;
+        Func<int, string> b = Color.M;
+        Console.WriteLine(a("") + " " + b(1));
+    }
+}
+static class P
+{
+    static void Main()
+    {
+        Derived.Static();
+        new Derived().Instance();
+        var b = new Base();
+        Base.InStatic()("a"); b.InInstance()("b"); b.OnThis()("c"); Base.OnType()("d"); b.InLambda()()("e");
+        var held = b.StaticInLambda();
+        held()("f");
+        Console.WriteLine(held.Target == b);
+        Console.WriteLine(new Overriding().G()("") + " " + new Value().G()()(1));
+        Named.Test();
+        new Holder().Run();
+    }
+}
+"#,
+        "String static 1\n\
+         String static 2\n\
+         String static 3\n\
+         String static 4\n\
+         String instance 5True\n\
+         String instance 6True\n\
+         String static 7\n\
+         static a\n\
+         instance b\n\
+         instance c\n\
+         static d\n\
+         instance e\n\
+         static f\n\
+         False\n\
+         Overriding 1\n\
+         8\n\
+         9\n\
+         8\n\
+         static instance\n",
+    );
+}
+
+/// Where the types of two branches convert to each other neither is the type of
+/// the whole, and each branch converts to what the whole is given to (C# 9):
+/// `Vector3 v = flag ? vector2 : vector3` keeps the `z` of its `vector3`. The
+/// output is `csc`'s.
+#[test]
+fn branches_that_convert_to_each_other_convert_to_the_target() {
+    check(
+        "BranchesThatConvertToEachOther",
+        r#"
+using System;
+using System.Collections.Generic;
+struct Small { public int X; public static implicit operator Small(Big b) => new Small { X = b.X }; }
+struct Big { public int X, Y; public static implicit operator Big(Small s) => new Big { X = s.X }; }
+static class P
+{
+    static Big Kept { get; set; }
+    static Big Id(Big b) => b;
+    static Big Pick(bool f, Small s, Big b) => f ? s : b;
+    static Big Arm(int i, Small s, Big b) => i switch { 0 => s, 1 => b, _ => s };
+    static string Name<T>(T value) => typeof(T).Name;
+    static void Main()
+    {
+        bool yes = DateTime.Now.Year > 0;
+        var s = new Small { X = 1 };
+        var b = new Big { X = 1, Y = 2 };
+        Kept = yes ? b : s;
+        Big[] array = { yes ? b : s };
+        Func<Big> lambda = () => yes ? b : s;
+        Big? nullable = yes ? b : s;
+        var list = new List<Big> { yes ? b : s };
+        var (first, _) = ((Big)(yes ? b : s), 0);
+        Console.WriteLine($"{Pick(false, s, b).Y} {Kept.Y} {Id(yes ? b : s).Y} {array[0].Y} {lambda().Y} {nullable.Value.Y} {list[0].Y} {first.Y}");
+        Console.WriteLine($"{Pick(true, s, b).Y} {Arm(0, s, b).Y} {Arm(1, s, b).Y} {Arm(2, s, b).Y}");
+        // The outer one has the type of its only branch with a type.
+        Big nested = yes ? (yes ? b : s) : s;
+        Console.WriteLine(nested.Y);
+        byte one = 1; short two = 2; int? maybe = 3;
+        Console.WriteLine($"{Name(yes ? one : 1)} {Name(yes ? 1 : one)} {Name(yes ? two : 1)} {Name(yes ? one : two)} {Name(yes ? DayOfWeek.Friday : 0)}");
+        Console.WriteLine($"{Name(two switch { 2 => one, _ => 1 })} {Name(yes ? maybe : yes ? null : 2)}");
+        // A tuple of values without types has none itself.
+        (List<int> Items, string Text) pair = (new List<int> { 1 }, "typed");
+        var (items, text) = yes ? pair : ([], null);
+        var (others, _) = one switch { 0 => ([], null), 1 => ([1, 2], null), _ => pair };
+        (List<int>, string) both = yes ? ([], "both") : ([1], "");
+        Console.WriteLine($"{items.Count} {text} {others.Count} {both.Item1.Count} {both.Item2}");
+    }
+}
+"#,
+        "2 2 2 2 2 2 2 2\n\
+         0 0 2 0\n\
+         0\n\
+         Int32 Int32 Int32 Int16 DayOfWeek\n\
+         Int32 Nullable`1\n\
+         1 typed 2 0 both\n",
+    );
+}
+
+/// `[field: ...]` on a field-like event goes on its field and `[method: ...]` on
+/// both its accessors. The output is `csc`'s.
+#[test]
+fn attributes_of_a_field_like_event_go_where_they_say() {
+    check(
+        "EventFieldAttributes",
+        r#"
+using System;
+using System.Linq;
+using System.Reflection;
+using System.Threading;
+[AttributeUsage(AttributeTargets.All)]
+class Tag : Attribute { public Tag(string text) { Text = text; } public string Text { get; } }
+class P
+{
+    [field: NonSerialized] public int Automatic { get; set; }
+    [field: NonSerialized, Tag("field")] [Tag("event")] [method: Tag("accessor")] public event Action E, F;
+    [field: ThreadStatic] static event Action Threads;
+    [field: ThreadStatic] static int Count { get; set; }
+    [Tag("custom")] event Action Written { [Tag("add")] add { } remove { } }
+    static string Tags(MemberInfo member) => string.Join(",", member.GetCustomAttributes<Tag>().Select(tag => tag.Text));
+    static void Main()
+    {
+        const BindingFlags all = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.DeclaredOnly;
+        foreach (var field in typeof(P).GetFields(all)) Console.WriteLine($"{field.Name} {field.IsNotSerialized} {Tags(field)}");
+        foreach (var found in typeof(P).GetEvents(all))
+            Console.WriteLine($"{found.Name} {Tags(found)} {Tags(found.GetAddMethod(true))} {Tags(found.GetRemoveMethod(true))}");
+        Threads += () => { };
+        Count = 5;
+        var thread = new Thread(() => Console.WriteLine((Threads == null) + " " + Count));
+        thread.Start();
+        thread.Join();
+        var p = new P();
+        p.E += () => Console.WriteLine("raised");
+        p.F += p.E;
+        p.F();
+    }
+}
+"#,
+        "<Automatic>k__BackingField True \n\
+         E True field\n\
+         F True field\n\
+         E event accessor accessor\n\
+         F event accessor accessor\n\
+         Written custom add \n\
+         True 0\n\
+         raised\n",
+    );
+}
+
+/// The delegate of a static method group is kept only since C# 11. The output is
+/// `csc`'s.
+#[test]
+fn a_static_method_group_makes_its_delegate_anew_before_csharp_11() {
+    use rustlyn_syntax::LanguageVersion;
+    let source = r#"
+using System;
+static class P
+{
+    static void M() { }
+    static Action Get() => M;
+    static Func<T> Default<T>() => Make<T>;
+    static T Make<T>() => default;
+    static void Main() => Console.Write(ReferenceEquals(Get(), Get()) + " " + ReferenceEquals(Default<int>(), Default<int>()));
+}
+"#;
+    check_with_options(
+        "MethodGroupCache9",
+        LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions::default(),
+        source,
+        "False False",
+    );
+    check_with_options(
+        "MethodGroupCache10",
+        LanguageVersion::CSharp10,
+        rustlyn_semantics::CompilationOptions::default(),
+        source,
+        "False False",
+    );
+    check_with_options(
+        "MethodGroupCache11",
+        LanguageVersion::CSharp11,
+        rustlyn_semantics::CompilationOptions::default(),
+        source,
+        "True True",
+    );
+}
+
+/// A conditional or a `switch` whose branches convert to each other has no type,
+/// and is still an operand: the operator is picked by what each branch converts
+/// to, and so is an index, a condition and what a string is made of. The output is
+/// `csc`'s.
+#[test]
+fn an_operator_gives_branches_that_convert_to_each_other_a_type() {
+    check_with_options(
+        "OperandsWithoutAType",
+        rustlyn_syntax::LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions::default(),
+        r##"
+using System;
+using System.Collections.Generic;
+struct Two { public float X, Y; public static implicit operator Three(Two v) => new Three { X = v.X, Y = v.Y }; public static implicit operator Two(Three v) => new Two { X = v.X, Y = v.Y }; public static bool operator ==(Two a, Two b) { Console.Write("[two]"); return a.X == b.X; } public static bool operator !=(Two a, Two b) => !(a == b); public override bool Equals(object o) => false; public override int GetHashCode() => 0; public override string ToString() => $"({X},{Y})"; }
+struct Three { public float X, Y, Z; public static bool operator ==(Three a, Three b) { Console.Write("[three]"); return a.Z == b.Z; } public static bool operator !=(Three a, Three b) => !(a == b); public override bool Equals(object o) => false; public override int GetHashCode() => 0; public override string ToString() => $"({X},{Y},{Z})"; }
+struct Mask { public int Value; public static implicit operator int(Mask m) => m.Value; public static implicit operator Mask(int v) => new Mask { Value = v }; public override string ToString() => "Mask" + Value; }
+struct Yes { public static implicit operator Yes(No n) => new Yes(); public static implicit operator bool(Yes y) => true; }
+struct No { public static implicit operator No(Yes y) => new No(); public static implicit operator bool(No n) => false; }
+class Name { public static implicit operator Name(string s) => new Name(); public static implicit operator string(Name n) => "name"; public override string ToString() => "Name"; }
+class Left { public override string ToString() => "left"; }
+class Right { public override string ToString() => "right"; }
+static class P
+{
+    static Two two = new Two { X = 1, Y = 2 };
+    static Three three = new Three { X = 1, Y = 2, Z = 3 };
+    static Mask mask = 6;
+    static Name name = new Name();
+    static Yes yes;
+    static No no;
+    static void Say(object o) => Console.Write((o ?? "null") + ":" + o?.GetType().Name + " ");
+    static void Main()
+    {
+        foreach (bool f in new[] { true, false })
+        {
+            Say("at " + (f ? two : three));
+            Say("at " + (f switch { true => two, _ => three }));
+            Say(two == (f ? two : three));
+            Say(three == (f ? two : three));
+            Console.WriteLine();
+            Say(7 & (f ? ~0 : mask));
+            Say((f ? 0 : mask) != 0);
+            Say(mask == (f ? 0 : mask));
+            Say(1L + (f ? 0 : mask));
+            Say(1u + (f ? 0 : mask));
+            Say(1.5m - (f ? 2 : mask));
+            Say(1 << (f ? 2 : mask));
+            Say((f ? 2 : mask) * (f ? 1 : mask));
+            Say((int?)1 + (f ? 0 : mask));
+            Say(DayOfWeek.Monday + (f ? 0 : mask));
+            Say((f ? 0 : mask) == null);
+            Console.WriteLine();
+            Say((f ? "s" : name) + "!");
+            Say((f ? "s" : name) + 1);
+            Say((f ? "s" : name) == "s");
+            Say((f ? new Left() : new Right()) + "!");
+            Say("n" + (f ? null : 1));
+            Say(1 + (f ? null : 1));
+            Say(1 + (f ? 1 : !f ? mask : 3));
+            Console.WriteLine();
+            if (f ? yes : no) Console.Write("if ");
+            for (; f ? yes : no;) { Console.Write("for "); break; }
+            Say((f ? yes : no) ? "then" : "else");
+            Say((f ? yes : no) & true);
+            int[] values = { 10, 11, 12, 13, 14, 15, 16 };
+            Say(values[f ? 0 : mask]);
+            Say(new int[f ? 1 : mask].Length);
+            int n = 5; n += f ? 0 : mask; Say(n);
+            n <<= f ? 1 : mask; Say(n);
+            string text = "t"; text += f ? two : three; Say(text);
+            Console.WriteLine();
+            Two? none = null, some = two; Three? other = three;
+            Say(none ?? (f ? some : other));
+            Say(none ?? (f ? two : three));
+            Mask? nothing = null; nothing ??= f ? 1 : mask; Say(nothing);
+            Say((1, f ? 1 : mask) == (1, 6));
+            Say((1, 6) == (1, f ? 1 : mask));
+            Say($"{(f ? "s" : name)} {(f ? name : "s")} {(f ? 0 : mask):x}");
+            FormattableString kept = $"{(f ? "s" : name)}"; Say(kept.GetArgument(0));
+            Console.WriteLine();
+        }
+    }
+}
+"##,
+        "at (1,2):String at (1,2):String [two]True:Boolean [three]False:Boolean \n\
+         7:Int32 False:Boolean False:Boolean 1:Int64 1:Int64 -0.5:Decimal 4:Int32 2:Int32 1:Int32 Monday:DayOfWeek False:Boolean \n\
+         s!:String s1:String True:Boolean left!:String n:String null: 2:Int32 \n\
+         if for then:String True:Boolean 10:Int32 1:Int32 5:Int32 10:Int32 t(1,2):String \n\
+         (1,2):Two (1,2):Two Mask1:Mask False:Boolean False:Boolean s name 0:String s:String \n\
+         at (1,2,3):String at (1,2,3):String [two]True:Boolean [three]True:Boolean \n\
+         6:Int32 True:Boolean True:Boolean 7:Int64 7:Int64 -4.5:Decimal 64:Int32 36:Int32 7:Int32 7:DayOfWeek False:Boolean \n\
+         name!:String name1:String False:Boolean right!:String n1:String 2:Int32 7:Int32 \n\
+         else:String False:Boolean 16:Int32 6:Int32 11:Int32 704:Int32 t(1,2,3):String \n\
+         (1,2):Two (1,2):Two Mask6:Mask True:Boolean True:Boolean name s Mask6:String Name:Name \n",
+    );
+}
+
+/// A group of static and instance methods is seen through the type around that has
+/// them, reads `this` only for an instance method, and has none where there is no
+/// `this` yet. The output is `csc`'s.
+#[test]
+fn a_mixed_method_group_is_seen_through_the_type_that_has_it() {
+    check_with_options(
+        "MixedGroupsWhereTheyAreWritten",
+        rustlyn_syntax::LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions::default(),
+        r##"
+using System;
+class Generic<T>
+{
+    public static void F(object a) => Console.Write(typeof(T).Name + " " + a + " ");
+    public void F(int a, int b) { }
+    public static void H(T a) => Console.Write(typeof(T).Name + " " + a + " ");
+    public void H(int a, int b) { }
+    public static U Id<U>(U u) { Console.Write(typeof(T).Name + typeof(U).Name + " "); return u; }
+    public U Id<U>(U u, int a) => u;
+}
+class Derived : Generic<string>
+{
+    public class Nested
+    {
+        static Action<object> held = F;
+        public class Deeper { public Action<string> R() => H; }
+        public void Run() { Action<object> f = F; f("x"); held("y"); new Deeper().R()("z"); Func<int, int> id = Id; id(1); Func<int, int> written = Id<int>; written(2); }
+    }
+}
+class Color { public void Set(int n) => Console.Write("instance " + n + " "); public static void Set(object o) => Console.Write("static " + o + " "); }
+class Painter
+{
+    Color Color = new Color();
+    static void Paint() { Action<string> set = Color.Set; set("a"); }
+    public void Run() { Paint(); Action<int> set = Color.Set; set(1); Action<string> other = Color.Set; other("b"); }
+}
+class Base
+{
+    protected void M(string s) => Console.Write("instance " + s + " ");
+    protected static void M(object o) => Console.Write("static " + o + " ");
+}
+class Early : Base
+{
+    Action<string> kept = M;
+    public Early() : this(M) { }
+    Early(Action<string> given) { given("given"); kept("kept"); Action<string> now = M; now("now"); }
+}
+class Closing
+{
+    int value = 5;
+    void M(string s) => Console.Write(s + value + " ");
+    static void M(object o, int n) { }
+    public void Run()
+    {
+        int count = 1;
+        Func<Action<string>> both = () => { count++; return M; };
+        both()("i");
+        Func<Action<string>> one = () => M;
+        one()("j");
+        Console.Write(count);
+    }
+}
+static class P { static void Main() { new Derived.Nested().Run(); Console.WriteLine(); new Painter().Run(); Console.WriteLine(); new Early(); Console.WriteLine(); new Closing().Run(); Console.WriteLine(); } }
+"##,
+        "String x String y String z StringInt32 StringInt32 \n\
+         static a instance 1 static b \n\
+         static given static kept instance now \n\
+         i5 j5 2\n",
+    );
+}
+
+/// Overload resolution asks each arm of a `switch` whether it converts, a `case`
+/// label's guard is any expression, and what is a `List<object>` in one branch and
+/// a `List<dynamic>` in another is the latter. The output is `csc`'s.
+#[test]
+fn the_arms_of_a_switch_convert_each_on_its_own() {
+    check_with_options(
+        "ArmsOnTheirOwn",
+        rustlyn_syntax::LanguageVersion::Preview,
+        rustlyn_semantics::CompilationOptions::default(),
+        r##"
+using System;
+using System.Collections.Generic;
+static class P
+{
+    static void F(byte b) => Console.Write("byte ");
+    static void F(object o) => Console.Write("object ");
+    static void S(short s) => Console.Write("short ");
+    static void S(long l) => Console.Write("long ");
+    static string Kind(List<dynamic> list) { try { list[0].Missing(); } catch (Exception e) { return e.GetType().Name; } return ""; }
+    static void Main()
+    {
+        byte b = 1; short s = 1; bool f = b == 1;
+        F(f switch { true => b, _ => 1 });
+        F(f ? b : 1);
+        S(f switch { true => s, _ => 2 });
+        S(f ? s : 2);
+        byte c = f switch { true => b, _ => 1 };
+        Console.WriteLine(c);
+        int i = 1; bool seen = false;
+        switch (i) { case int n when seen = true: Console.Write(n + " " + seen); break; }
+        switch (i) { case 1 when f ? seen : f: Console.WriteLine(" conditional"); break; }
+        var first = f ? new List<object> { 1 } : new List<dynamic> { 2 };
+        var second = f switch { true => new List<dynamic> { 1 }, _ => new List<object> { 2 } };
+        var third = new[] { new List<object> { 1 }, new List<dynamic> { 2 } };
+        try { first[0].Missing(); } catch (Exception e) { Console.Write(e.GetType().Name + " "); }
+        try { second[0].Missing(); } catch (Exception e) { Console.Write(e.GetType().Name + " "); }
+        try { third[0][0].Missing(); } catch (Exception e) { Console.WriteLine(e.GetType().Name); }
+        var pair = (new List<int> { 1 }, "a");
+        var left = f ? ([], null) : pair;
+        var right = !f ? pair : ([], null);
+        var arms = f switch { true => ([], null), _ => pair };
+        Console.WriteLine(left.Item1.Count + " " + right.Item1.Count + " " + arms.Item1.Count);
+    }
+}
+"##,
+        "byte object short long 1\n\
+         1 True conditional\n\
+         RuntimeBinderException RuntimeBinderException RuntimeBinderException\n\
+         0 0 0\n",
+    );
+}
+
+/// An attribute goes on the row its target names: on the field behind a property
+/// that uses `field` and behind a record's positional one, on the property a
+/// record's parameter declares, and where `[FieldOffset]` says the field is. An
+/// abstract event has no field. The output is `csc`'s.
+#[test]
+fn attributes_go_on_the_field_behind_any_property() {
+    check_with_options(
+        "AttributesByTarget",
+        rustlyn_syntax::LanguageVersion::Preview,
+        rustlyn_semantics::CompilationOptions::default(),
+        r##"
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+[AttributeUsage(AttributeTargets.All, AllowMultiple = true)]
+class T : Attribute { public T(string s, [CallerMemberName] string n = null) { } }
+record R([field: T("f")] [property: T("p")] [param: T("a")] [T("n")] int A, [property: T("p2")] string B);
+class C
+{
+    [field: T("f")] [T("p")] public int Kw { get => field; set => field = value + 1; }
+    [field: NonSerialized] public int Kept { get => field; set => field = value; }
+    [field: T("f")] public int Auto { get; set; }
+    [field: T("f")] [method: T("m")] [T("e")] public event Action E;
+    [method: MethodImpl(MethodImplOptions.NoInlining)] public event Action Whole;
+}
+abstract class A { [method: T("m")] public abstract event Action E; public virtual event Action V; }
+interface I { static abstract event Action S; }
+[StructLayout(LayoutKind.Explicit)]
+struct Laid { [field: FieldOffset(0)] public int A { get; set; } [field: FieldOffset(4)] public int B { get; set; } [field: FieldOffset(8)] public event Action E; public void Raise() => E?.Invoke(); }
+class P
+{
+    static string Of(IEnumerable<CustomAttributeData> all) => string.Join(" ", all.Where(a => a.AttributeType == typeof(T)).Select(a => a.ConstructorArguments[0].Value + "/" + (a.ConstructorArguments[1].Value ?? "null")));
+    static void Main()
+    {
+        foreach (var t in new[] { typeof(R), typeof(C), typeof(A), typeof(I) })
+            foreach (var m in t.GetMembers((BindingFlags)62).OrderBy(m => m.MemberType + m.Name, StringComparer.Ordinal))
+            {
+                string on = Of(m.GetCustomAttributesData());
+                if (m is FieldInfo field) Console.WriteLine(t.Name + "." + m.Name + " " + on + (field.IsNotSerialized ? " not serialized" : ""));
+                else if (on != "") Console.WriteLine(t.Name + "." + m.Name + " " + on);
+                if (m is MethodInfo { MethodImplementationFlags: MethodImplAttributes.NoInlining }) Console.WriteLine(m.Name + " is not inlined");
+                if (m is ConstructorInfo made) foreach (var p in made.GetParameters()) if (Of(p.GetCustomAttributesData()) is { Length: > 0 } given) Console.WriteLine("  " + p.Name + " " + given);
+            }
+        var laid = new Laid { A = 1, B = 2 }; laid.E += () => Console.WriteLine(Marshal.OffsetOf<Pair>("B")); laid.Raise();
+        Console.WriteLine(laid.A + " " + laid.B);
+    }
+    struct Pair { public int A, B; }
+}
+"##,
+        "\x20 A a/.ctor n/.ctor\n\
+         R.<A>k__BackingField f/null\n\
+         R.<B>k__BackingField \n\
+         R.A p/A\n\
+         R.B p2/B\n\
+         C.E e/E\n\
+         C.<Auto>k__BackingField f/null\n\
+         C.<Kept>k__BackingField  not serialized\n\
+         C.<Kw>k__BackingField f/null\n\
+         C.E f/null\n\
+         C.Whole \n\
+         C.add_E m/E\n\
+         add_Whole is not inlined\n\
+         C.remove_E m/E\n\
+         remove_Whole is not inlined\n\
+         C.Kw p/Kw\n\
+         A.V \n\
+         A.add_E m/E\n\
+         A.remove_E m/E\n\
+         4\n\
+         1 2\n",
+    );
+}
+
+/// A method group makes a delegate only by a method that takes what the delegate
+/// hands over: `Update(Graph)` beside `Update()` is no `Action<Timer>`, and the
+/// overload that takes one is not the call's. The output is `csc`'s.
+#[test]
+fn a_group_reaches_a_delegate_by_a_method_that_takes_what_it_hands_over() {
+    check_with_options(
+        "DelegateOfTheOverloadThatFits",
+        rustlyn_syntax::LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions::default(),
+        r##"
+using System;
+struct Timer { }
+class Graph { }
+static class Scheduler
+{
+    public static void Execute(Action<Timer> update) => Console.Write("timer ");
+    public static void Execute(Action update) { Console.Write("plain "); update(); }
+}
+class View
+{
+    int updates;
+    void Update() => Console.WriteLine("updated " + ++updates);
+    void Update(Graph graph) { Update(); Scheduler.Execute(Update); }
+    static void Main() => new View().Update(null);
+}
+"##,
+        "updated 1\n\
+         plain updated 2\n",
+    );
+}

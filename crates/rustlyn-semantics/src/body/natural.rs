@@ -313,10 +313,26 @@ impl BodyBinder<'_> {
             };
         }
         let best = best?;
+        // Of two types that convert to each other, neither is the better.
         candidates
             .iter()
-            .all(|candidate| candidate.0 == best.0 || converts(candidate, &best.0))
-            .then(|| best.0.clone())
+            .all(|candidate| {
+                candidate.0 == best.0
+                    || (converts(candidate, &best.0)
+                        && (candidate.1
+                            || best.1
+                            || !converts(best, &candidate.0)
+                            || self.identical(&candidate.0, &best.0)))
+            })
+            .then(|| {
+                candidates.iter().fold(best.0.clone(), |ty, candidate| {
+                    if self.identical(&candidate.0, &ty) {
+                        self.with_dynamic(&ty, &candidate.0)
+                    } else {
+                        ty
+                    }
+                })
+            })
     }
 
     /// The delegate type a lambda has on its own (§10.7.3 of C# 10): its
@@ -820,6 +836,12 @@ impl BodyBinder<'_> {
                 kind: BoundExpressionKind::TypeExpression(_),
                 ..
             }) => Some(true),
+            // The `this` a name alone stands on was not written.
+            Some(BoundExpression {
+                kind: BoundExpressionKind::This,
+                span,
+                ..
+            }) if *span == group.span => None,
             Some(_) => Some(false),
             None if self.static_context() => Some(true),
             None => None,

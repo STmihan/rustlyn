@@ -206,12 +206,14 @@ assert_eq!(errors, ["Program.cs(1,30): error CS0029: Cannot implicitly convert t
 `ParseOptions::with_language_version` (`/langversion:`, default the newest released, C# 14; `15` and `preview` read the unions) and
 `CompilationOptions` (`/main:`, `/checked`, `/optimize`, `/unsafe`). The binder follows
 the named version wherever Roslyn checks `LanguageVersion`: before C# 10 lambdas and
-method groups have no natural type; before C# 12 a `ref` argument does not go to an
-`in` parameter; `[OverloadResolutionPriority]` is C# 13; `field` in an accessor is the
-property's backing field from C# 14 (a plain name before); and from C# 14 spans are
-part of the language: arrays, spans and strings convert implicitly to spans
-(covariantly via `CastUp`), that conversion beats any other, `ReadOnlySpan<T>` beats
-`Span<T>`, the span element is inferred from an array, and an extension method
+method groups have no natural type; before C# 9 a conditional is not typed by its target
+(CS8957); before C# 11 the delegate of a static method group is made each time; before
+C# 12 a `ref` argument does not go to an `in` parameter, and nothing else goes to a
+`ref readonly` one (CS8773 and its like); `[OverloadResolutionPriority]` is C# 13; `field` in
+an accessor is the property's backing field from C# 14 (a plain name before); and from
+C# 14 spans are part of the language: arrays, spans and strings convert implicitly to
+spans (covariantly via `CastUp`), that conversion beats any other, `ReadOnlySpan<T>`
+beats `Span<T>`, the span element is inferred from an array, and an extension method
 receiver takes that conversion. `file` types are visible only in their file and are
 named `<File>F<SHA-256 of path>__Name` in metadata.
 

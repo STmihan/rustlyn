@@ -2337,6 +2337,10 @@ impl<'c, 'a> Printer<'c, 'a> {
                 // A generic method group names its type arguments: nothing
                 // is there to infer them from.
                 let mut text = self.member(target.as_deref(), &method.declaring, &method.name);
+                // An extension method is no method of its own name alone.
+                if method.is_extension && matches!(target.as_deref(), Some(Expr::This)) {
+                    text = format!("this.{}", crate::names::identifier(&method.name));
+                }
                 if !method.type_args.is_empty() {
                     let names: Vec<String> = method
                         .type_args
@@ -2853,6 +2857,16 @@ impl<'c, 'a> Printer<'c, 'a> {
                         && matches!(self.type_of(inner), Some(TypeSig::Pointer(_)))
                     {
                         return format!("{keyword} *{}", self.expr(inner, 14));
+                    }
+                    // `Unsafe.As` over a `readonly` buffer is how a span over
+                    // it is made, and no `ref` goes to such a field.
+                    if let (Some((method, _)), Expr::Field { field, .. }) = (method, inner.as_ref())
+                        && method.name == "As"
+                        && self.ctx.resolver.is_readonly_field(field)
+                        && self.type_name(&method.declaring).ends_with("Unsafe")
+                    {
+                        let as_ref = self.member(None, &method.declaring, "AsRef");
+                        return format!("ref {as_ref}(in {})", self.expr(inner, 0));
                     }
                     format!("{keyword} {}", self.expr(inner, 0))
                 }

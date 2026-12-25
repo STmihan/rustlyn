@@ -4,15 +4,15 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-use rustlyn_syntax::{LanguageVersion, SyntaxKind, SyntaxNode};
+use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
 use super::Evidence;
 use super::inference::LambdaAnswer;
 use super::natural::invoke_parameters_ref_kinds;
-use super::overloads::mentions_any;
+use super::overloads::{mentions_a_type_parameter, mentions_any};
 use super::{
-    BodyBinder, Fit, LambdaFrame, LambdaProbe, Resolved, Seen, ThroughLambdas, arity_fits,
+    BodyBinder, Fit, LambdaFrame, LambdaProbe, Passing, Resolved, Seen, ThroughLambdas, arity_fits,
     generality,
 };
 use crate::binder::Diagnostics;
@@ -85,7 +85,9 @@ impl BodyBinder<'_> {
                 }) && !matches!(
                     on.kind,
                     BoundExpressionKind::TypeExpression(_) | BoundExpressionKind::Base
-                ) =>
+                )
+                    // A name alone never means an extension method.
+                    && !(matches!(on.kind, BoundExpressionKind::This) && on.span == span) =>
             {
                 Some((on.clone(), symbols.get(*first).name.clone()))
             }
@@ -146,20 +148,15 @@ impl BodyBinder<'_> {
                 }
                 // `F(in DateTime)` is no `Action<DateTime>`: the `ref` kinds have
                 // to be the delegate's too, but for a `ref` of the delegate's
-                // taken by an `in` or `ref readonly` (C# 12, with a warning).
-                let ref_to_in = self.language_version().at_least(LanguageVersion::CSharp12);
+                // taken by a `ref readonly`, or by an `in` (C# 12, with a
+                // warning).
                 if detail
                     .parameters
                     .iter()
                     .skip(skip)
                     .zip(&wanted_ref_kinds)
                     .any(|(parameter, wanted)| {
-                        symbols
-                            .get(*parameter)
-                            .as_parameter()
-                            .is_some_and(|detail| {
-                                !target_ref_kind_fits(detail.ref_kind, *wanted, ref_to_in)
-                            })
+                        !Passing::of(symbols, *parameter).answers(*wanted, self.language_version())
                     })
                 {
                     continue;
@@ -374,6 +371,15 @@ impl BodyBinder<'_> {
                     return self.convert_method_group(group, target);
                 }
             }
+            if let Some(method) = candidates.first() {
+                let name = symbols.get(*method).name.clone();
+                let shown = self.display(target);
+                self.report(
+                    rustlyn_diagnostics::ErrorCode::ErrMethDelegateMismatch,
+                    span,
+                    &[&name, &shown],
+                );
+            }
             return BoundExpression::error(span);
         };
         // What the method gives back has to be what the delegate does.
@@ -448,19 +454,73 @@ impl BodyBinder<'_> {
                 return BoundExpression::error(span);
             }
         }
-        // `base.F` names the base's method itself, not whatever overrides it.
-        let virtual_dispatch = receiver
-            .as_ref()
-            .is_some_and(|receiver| !matches!(receiver.kind, BoundExpressionKind::Base))
-            && self.is_virtual_call(method, None);
+        // An instance method needs an instance: `C.M`, an `M` in a static
+        // member and an outer type's `M` name none.
+        let written = self.syntax_at(span);
+        let has_an_instance = match written.as_ref().map(SyntaxNode::kind) {
+            Some(SyntaxKind::SimpleMemberAccessExpression) => receiver
+                .as_ref()
+                .is_some_and(|on| !matches!(on.kind, BoundExpressionKind::TypeExpression(_))),
+            Some(SyntaxKind::IdentifierName | SyntaxKind::GenericName) => {
+                !self.static_context()
+                    && !written.is_some_and(|name| self.precedes_this(&name))
+                    && symbols
+                        .get(method)
+                        .container
+                        .is_none_or(|container| self.is_an_instance_here(container))
+            }
+            _ => true,
+        };
+        if self.needs_this(method) {
+            if !has_an_instance {
+                self.report_object_required(method, span);
+                return BoundExpression::error(span);
+            }
+            // `Color.M` in a static member, where `Color` is the type as well
+            // as an instance member of that type, has no such member to read.
+            if let Some(on) = &receiver
+                && let BoundExpressionKind::Field {
+                    receiver: Some(this),
+                    field: read,
+                }
+                | BoundExpressionKind::Property {
+                    receiver: Some(this),
+                    property: read,
+                } = &on.kind
+                && matches!(this.kind, BoundExpressionKind::This)
+                && self.static_context()
+            {
+                self.report_object_required(*read, on.span);
+                return BoundExpression::error(span);
+            }
+        }
         // A method group written with nothing in front of it still needs the
         // receiver the delegate will be closed over: `Func<int, int> step =
         // Twice;` inside an instance method names an instance method, and a
         // delegate to one may not be made over a null.
         let receiver = match receiver {
-            Some(receiver) => Some(Box::new(self.receiver_through(*receiver, through))),
+            Some(receiver)
+                if self.is_static(method)
+                    && !from_extensions
+                    && !matches!(receiver.kind, BoundExpressionKind::TypeExpression(_)) =>
+            {
+                // The group stood on a value because another of its methods is
+                // an instance one; this one has no receiver but the type.
+                self.static_group_receiver(method, &receiver.ty, span)
+            }
+            Some(receiver) => {
+                if matches!(receiver.kind, BoundExpressionKind::This) {
+                    self.note_this_capture(span);
+                }
+                Some(Box::new(self.receiver_through(*receiver, through)))
+            }
             None => self.implicit_receiver(method, span),
         };
+        // `base.F` names the base's method itself, not whatever overrides it.
+        let virtual_dispatch = receiver
+            .as_ref()
+            .is_some_and(|receiver| !matches!(receiver.kind, BoundExpressionKind::Base))
+            && self.is_virtual_call(method, None);
         // The overload the delegate chose is what the group's name means
         // now, to an editor asking too: `del = Cubic.Out` for a three-
         // argument delegate is `Out(float, float, float)`, not the first
@@ -503,6 +563,33 @@ impl BodyBinder<'_> {
             target.clone(),
             span,
         )
+    }
+
+    /// What a static method of a group that stands on a value of type `on` is
+    /// reached through: the construction of a generic type that `on` is or
+    /// derives from, and nothing for any other.
+    fn static_group_receiver(
+        &self,
+        method: SymbolId,
+        on: &Type,
+        span: TextSpan,
+    ) -> Option<Box<BoundExpression>> {
+        let symbols = self.binder.compilation().symbols();
+        let container = symbols.get(method).container.filter(|container| {
+            symbols
+                .get(*container)
+                .as_named_type()
+                .is_some_and(|detail| !detail.type_parameters.is_empty())
+        })?;
+        let ty = self
+            .binder
+            .constructed_from(on, container)
+            .unwrap_or_else(|| self.binder.self_type(container));
+        Some(Box::new(BoundExpression::new(
+            BoundExpressionKind::TypeExpression(container),
+            ty,
+            span,
+        )))
     }
 
     /// `&M` given to a function pointer: the static method of the group
@@ -580,15 +667,12 @@ impl BodyBinder<'_> {
             if !explicit.is_empty() && own.len() != explicit.len() {
                 continue;
             }
-            let ref_to_in = self.language_version().at_least(LanguageVersion::CSharp12);
             if detail
                 .parameters
                 .iter()
                 .zip(&target.parameters)
                 .any(|(parameter, (kind, _))| {
-                    symbols.get(*parameter).as_parameter().is_none_or(|detail| {
-                        !target_ref_kind_fits(detail.ref_kind, *kind, ref_to_in)
-                    })
+                    !Passing::of(symbols, *parameter).answers(*kind, self.language_version())
                 })
             {
                 continue;
@@ -738,6 +822,7 @@ impl BodyBinder<'_> {
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
+            is_static: outer_scopes.is_some(),
             calls: Vec::new(),
             iterator: None,
             declares: symbol,
@@ -1725,10 +1810,8 @@ impl BodyBinder<'_> {
                     && wanted.as_ref().is_none_or(|wanted| {
                         detail.parameters.iter().skip(skip).zip(wanted).all(
                             |(parameter, wanted)| {
-                                symbols
-                                    .get(*parameter)
-                                    .as_parameter()
-                                    .is_none_or(|detail| detail.ref_kind == *wanted)
+                                Passing::of(symbols, *parameter)
+                                    .answers(*wanted, self.language_version())
                             },
                         )
                     })
@@ -1749,12 +1832,24 @@ impl BodyBinder<'_> {
                         .iter()
                         .zip(detail.parameters.iter().skip(skip))
                         .all(|(given, parameter)| {
-                            !matches!(given, Type::Dynamic) || {
-                                let mut sink = Diagnostics::new();
-                                let wanted = self.binder.type_of(*parameter, &mut sink);
-                                matches!(wanted, Type::Dynamic | Type::TypeParameter(_) | Type::Error)
-                                    || self.binder.object_type().as_ref() == Some(&wanted)
+                            let mut sink = Diagnostics::new();
+                            let wanted = self.binder.type_of(*parameter, &mut sink);
+                            if matches!(given, Type::Dynamic) {
+                                return matches!(
+                                    wanted,
+                                    Type::Dynamic | Type::TypeParameter(_) | Type::Error
+                                ) || self.binder.object_type().as_ref() == Some(&wanted);
                             }
+                            // One that what is handed over does not convert
+                            // to is no method for it: an `F(Graph)` beside an
+                            // `F()` makes no `Action<int>`. What a type
+                            // parameter stands for is not known here.
+                            let wanted = wanted.value();
+                            given.is_error()
+                                || wanted.is_error()
+                                || mentions_a_type_parameter(given)
+                                || mentions_a_type_parameter(wanted)
+                                || self.binder.converts_implicitly(given, wanted)
                         })
             })
         })
@@ -1887,6 +1982,8 @@ impl BodyBinder<'_> {
                 None => self.body.references.remove(&span),
             };
         }
+        self.held_branches
+            .retain(|_, held| held.lives_at((floor.0, floor.1, floor.3)));
         for frame in &mut self.lambdas {
             frame.captured.retain(|local| (local.0 as usize) < floor.1);
         }
@@ -2831,6 +2928,7 @@ impl BodyBinder<'_> {
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
+            is_static: outer_scopes.is_some(),
             calls: Vec::new(),
             iterator: None,
             declares: None,
@@ -3092,6 +3190,7 @@ impl BodyBinder<'_> {
             captured: Vec::new(),
             captured_parameters: Vec::new(),
             captures_this: false,
+            is_static: outer_scopes.is_some(),
             calls: Vec::new(),
             iterator: None,
             declares: None,
@@ -3437,11 +3536,4 @@ fn natural_type(value: &BoundExpression) -> Type {
         }
         _ => value.ty.clone(),
     }
-}
-
-/// Whether a method's parameter of one `ref` kind answers a delegate's or a
-/// function pointer's of another: the same kind, or from C# 12 on an `in`
-/// (or `ref readonly`) for a `ref`, which it only reads.
-fn target_ref_kind_fits(method: RefKind, target: RefKind, ref_to_in: bool) -> bool {
-    method == target || (ref_to_in && method == RefKind::In && target == RefKind::Ref)
 }

@@ -9,7 +9,7 @@ use rustlyn_text::TextSpan;
 
 use super::calls::is_untyped_out;
 use super::interpolation::HandlerCapture;
-use super::{BodyBinder, Seen, member_parameters};
+use super::{BodyBinder, Passing, Seen, member_parameters};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundExpression, BoundExpressionKind, ConstantValue, ConversionKind, DynamicOperation,
@@ -501,6 +501,8 @@ impl BodyBinder<'_> {
                             && matches!(index.kind, BoundExpressionKind::Default(_))
                         {
                             self.convert(index, &int)
+                        } else if super::own_type::waits_for_a_type(&index) {
+                            self.as_array_index(index)
                         } else {
                             index
                         }
@@ -712,6 +714,7 @@ impl BodyBinder<'_> {
                 if skip == 1 {
                     receiver = self.extension_receiver(receiver, indexer, &inferred);
                 }
+                self.check_ref_readonly_arguments(&parameters, &indices);
                 let indices = self.pack_params_indices(indexer, indices, &other, skip, span);
                 let indices: Vec<BoundExpression> = if parameters.len() >= indices.len() {
                     let given: Vec<Option<TextSpan>> =
@@ -957,12 +960,7 @@ impl BodyBinder<'_> {
                     // `[new()]` is whatever the parameter wants.
                     || matches!(index.kind, BoundExpressionKind::UnboundCreation(_))
             };
-            let ref_kind = |parameter: &SymbolId| {
-                symbols
-                    .get(*parameter)
-                    .as_parameter()
-                    .map_or(RefKind::None, |detail| detail.ref_kind)
-            };
+
             let written = |index: &BoundExpression| match &index.kind {
                 BoundExpressionKind::RefArgument { kind, .. } => *kind,
                 _ => RefKind::None,
@@ -976,12 +974,9 @@ impl BodyBinder<'_> {
                     if wanted == index.ty {
                         exact += 1;
                     }
-                    super::overloads::ref_fits(
-                        written(index),
-                        Some(ref_kind(parameter)),
-                        self.language_version()
-                            .at_least(rustlyn_syntax::LanguageVersion::CSharp12),
-                    ) && fits_one(index, &wanted)
+                    Passing::of(symbols, *parameter)
+                        .takes_argument(written(index), self.language_version())
+                        && fits_one(index, &wanted)
                 });
             // `this[params int[] values]` takes its indices one by one too,
             // and in that form ranks below any indexer taking them as they

@@ -1561,6 +1561,28 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// The attributes of the field a property or a field-like event keeps its
+    /// value in, which the member says as `[field: ...]`.
+    fn backing_field_attributes(&mut self, accessor_row: u32, name: &str, generics: &Generics) {
+        let heaps = self.resolver.assembly.heaps();
+        let Some(field_row) = self
+            .resolver
+            .method_owner(accessor_row)
+            .and_then(|type_row| {
+                self.resolver
+                    .fields_of(type_row)
+                    .into_iter()
+                    .find(|(_, field)| heaps.string(field.number(1)) == name)
+            })
+            .map(|(row, _)| row)
+        else {
+            return;
+        };
+        for text in self.attribute_texts(Token::new(table::FIELD, field_row), generics) {
+            self.line(&text.replacen('[', "[field: ", 1));
+        }
+    }
+
     /// Whether a parameter is `ref readonly` rather than `in` (C# 12).
     fn is_ref_readonly(&self, param: Token) -> bool {
         self.resolver.has_attribute(
@@ -2789,6 +2811,13 @@ impl<'a> Writer<'a> {
         };
         let flags = method.number(2);
         self.attributes(property.token, type_generics);
+        if let Some(backing) = property
+            .auto_backing
+            .as_ref()
+            .or(property.field_keyword.as_ref())
+        {
+            self.backing_field_attributes(accessor_row, backing, type_generics);
+        }
         // An indexer goes by `Item` unless it says otherwise.
         if !property.sig.parameters.is_empty()
             && property.name != "Item"
@@ -3145,11 +3174,32 @@ impl<'a> Writer<'a> {
             return;
         };
         let flags = method.number(2);
-        self.attributes(event.token, generics);
-        self.declare(&event.name, event.name.clone(), event.token, false);
-        let mut header = String::new();
         let type_row = self.resolver.method_owner(accessor_row).unwrap_or(0);
         let explicit = self.explicit_implementation(type_row, accessor_row, generics);
+        let generated = explicit.is_none()
+            && (self.resolver.has_attribute(
+                Token::new(table::METHOD_DEF, accessor_row),
+                "System.Runtime.CompilerServices.CompilerGeneratedAttribute",
+            ) || event
+                .add
+                .is_some_and(|row| self.is_field_like_add(row, &event.name)));
+        let has_bodies = [event.add, event.remove].into_iter().flatten().any(|row| {
+            let methods = self.resolver.assembly.table(table::METHOD_DEF);
+            methods.row(row).is_some_and(|method| method.number(0) != 0)
+        });
+        let field_like = generated || (kind == Kind::Interface && !has_bodies);
+        self.attributes(event.token, generics);
+        if field_like {
+            self.backing_field_attributes(accessor_row, &event.name, generics);
+            // Said once of both accessors, which nothing else tells apart.
+            // `[MethodImpl]` is left out: an older `csc` wrote one itself.
+            let accessor = Token::new(table::METHOD_DEF, accessor_row);
+            for text in self.attribute_texts(accessor, generics) {
+                self.line(&text.replacen('[', "[method: ", 1));
+            }
+        }
+        self.declare(&event.name, event.name.clone(), event.token, false);
+        let mut header = String::new();
         if kind != Kind::Interface && explicit.is_none() {
             header.push_str(member_visibility(flags & 0x7));
             header.push(' ');
@@ -3170,18 +3220,7 @@ impl<'a> Writer<'a> {
             None => escape_name(&event.name),
         };
         let _ = write!(header, "event {} {shown}", self.tn(&event.ty, generics));
-        let generated = explicit.is_none()
-            && (self.resolver.has_attribute(
-                Token::new(table::METHOD_DEF, accessor_row),
-                "System.Runtime.CompilerServices.CompilerGeneratedAttribute",
-            ) || event
-                .add
-                .is_some_and(|row| self.is_field_like_add(row, &event.name)));
-        let has_bodies = [event.add, event.remove].into_iter().flatten().any(|row| {
-            let methods = self.resolver.assembly.table(table::METHOD_DEF);
-            methods.row(row).is_some_and(|method| method.number(0) != 0)
-        });
-        if generated || (kind == Kind::Interface && !has_bodies) {
+        if field_like {
             if let Some(initializer) = initializers.get(&event.name) {
                 let _ = write!(header, " = {initializer}");
             }
@@ -3196,6 +3235,9 @@ impl<'a> Writer<'a> {
             let Some(row) = row else {
                 continue;
             };
+            for text in self.method_attributes(row, generics) {
+                self.line(&text);
+            }
             let body = decompile_body(self.resolver, row, &self.options);
             match body {
                 None => self.line(&format!("{label};")),

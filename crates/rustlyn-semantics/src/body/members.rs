@@ -48,10 +48,38 @@ impl<'a> BodyBinder<'a> {
         // An attribute is bound in the member it is on, as Roslyn's
         // attribute binder is: a parameter's in its method, and a field's in
         // its type — so `[CallerMemberName]` there is the method's name, and
-        // nothing at all on a field.
+        // nothing at all on a field, that of a property or an event included.
+        // What a record's parameter says of its property or that one's field
+        // is bound as if it were written there.
+        let target = attribute
+            .parent()
+            .and_then(|list| list.child_of_kind(SyntaxKind::AttributeTargetSpecifier))
+            .and_then(|target| target.first_token())
+            .map(|word| word.text().to_string());
+        let (on_field, on_property) = (
+            target.as_deref() == Some("field"),
+            target.as_deref() == Some("property"),
+        );
         let member = binder.declared_symbol_at(tree, declaration).map(|symbol| {
             let symbols = binder.compilation().symbols();
+            let record = || {
+                let constructor = symbols.get(symbol).container?;
+                symbols.get(constructor).container
+            };
             match symbols.get(symbol).kind {
+                SymbolKind::Property | SymbolKind::Event if on_field => {
+                    symbols.get(symbol).container.unwrap_or(symbol)
+                }
+                SymbolKind::Parameter if on_field => record().unwrap_or(symbol),
+                SymbolKind::Parameter if on_property => record()
+                    .and_then(|record| {
+                        symbols
+                            .lookup(record, &symbols.get(symbol).name)
+                            .iter()
+                            .copied()
+                            .find(|member| symbols.get(*member).kind == SymbolKind::Property)
+                    })
+                    .unwrap_or(symbol),
                 SymbolKind::Parameter | SymbolKind::Field => {
                     symbols.get(symbol).container.unwrap_or(symbol)
                 }

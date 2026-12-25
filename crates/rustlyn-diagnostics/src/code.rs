@@ -141,12 +141,20 @@ error_codes! {
     ErrConstOutOfRangeChecked = 221, Error, "Constant value '{0}' cannot be converted to a '{1}' (use 'unchecked' syntax to override)";
     ErrEnumeratorOverflow = 543, Error, "'{0}': the enumerator value is too large to fit in its type";
     ErrConstOutOfRange = 31, Error, "Constant value '{0}' cannot be converted to a '{1}'";
+    ErrMethDelegateMismatch = 123, Error, "No overload for '{0}' matches delegate '{1}'";
+    ErrStaticLocalFunctionCannotCaptureThis = 8422, Error, "A static local function cannot contain a reference to 'this' or 'base'.";
+    ErrStaticAnonymousFunctionCannotCaptureThis = 8821, Error, "A static anonymous function cannot contain a reference to 'this' or 'base'.";
+    ErrStaticLocalFunctionCannotCaptureVariable = 8421, Error, "A static local function cannot contain a reference to '{0}'.";
+    ErrStaticAnonymousFunctionCannotCaptureVariable = 8820, Error, "A static anonymous function cannot contain a reference to '{0}'.";
+    ErrFieldInitRefNonstatic = 236, Error, "A field initializer cannot reference the non-static field, method, or property '{0}'";
     ErrObjectRequired = 120, Error, "An object reference is required for the non-static field, method, or property '{0}'";
     ErrObjectProhibited = 176, Error, "Member '{0}' cannot be accessed with an instance reference; qualify it with a type name instead";
     ErrNoNewAbstract = 144, Error, "Cannot create an instance of the abstract type or interface '{0}'";
     ErrValueTypeExtDelegate = 1113, Error, "Extension method '{0}' defined on value type '{1}' cannot be used to create delegates";
     ErrAssgReadonlyProp = 200, Error, "Property or indexer '{0}' cannot be assigned to -- it is read only";
     ErrAssgReadonly = 191, Error, "A readonly field cannot be assigned to (except in a constructor or init-only setter of the type in which the field is defined or a variable initializer)";
+    ErrRefReadonly = 192, Error, "A readonly field cannot be used as a ref or out value (except in a constructor)";
+    ErrRefReadonlyStatic = 199, Error, "A static readonly field cannot be used as a ref or out value (except in a static constructor)";
     ErrAssgReadonlyStatic = 198, Error, "A static readonly field cannot be assigned to (except in a static constructor or a variable initializer)";
     ErrAssgLvalueExpected = 131, Error, "The left-hand side of an assignment must be a variable, property or indexer";
     ErrImplicitlyTypedVariableAssignedBadValue = 815, Error, "Cannot assign {0} to an implicitly-typed variable";
@@ -164,12 +172,15 @@ error_codes! {
     ErrAbstractHasBody = 500, Error, "'{0}' cannot declare a body because it is marked abstract";
     ErrReturnExpected = 161, Error, "'{0}': not all code paths return a value";
     ErrValueCantBeNull = 37, Error, "Cannot convert null to '{0}' because it is a non-nullable value type";
+    ErrAmbigQM = 172, Error, "Type of conditional expression cannot be determined because '{0}' and '{1}' implicitly convert to one another";
+    ErrNoImplicitConvTargetTypedConditional = 8957, Error, "Conditional expression is not valid in language version {0} because a common type was not found between '{1}' and '{2}'. To use a target-typed conversion, upgrade to language version {3} or greater.";
     ErrInvalidQM = 173, Error, "Type of conditional expression cannot be determined because there is no implicit conversion between '{0}' and '{1}'";
     ErrTypeVarCantBeNull = 403, Error, "Cannot convert null to type parameter '{0}' because it could be a non-nullable value type. Consider using 'default({0})' instead.";
     ErrCantConvAnonMethReturns = 1662, Error, "Cannot convert {0} to intended delegate type because some of the return types in the block are not implicitly convertible to the delegate return type";
     ErrRetNoObjectRequiredLambda = 8030, Error, "Anonymous function converted to a void returning delegate cannot return a value";
     ErrTaskRetNoObjectRequiredLambda = 8031, Error, "Async lambda expression converted to a '{0}' returning delegate cannot return a value";
     ErrDeconstructRequiresExpression = 8131, Error, "Deconstruct assignment requires an expression with a type on the right-hand-side.";
+    ErrImplicitlyTypedArrayNoBestType = 826, Error, "No best type found for implicitly-typed array";
     ErrSwitchExpressionNoBestType = 8506, Error, "No best type was found for the switch expression.";
     ErrDuplicateAttribute = 579, Error, "Duplicate '{0}' attribute";
     ErrInvalidExperimentalDiagID = 9211, Error, "The diagnosticId argument to the 'Experimental' attribute must be a valid identifier";
@@ -238,6 +249,22 @@ error_codes! {
     WrnEqualityOpWithoutGetHashCode = 661, Warning, "'{0}' defines operator == or operator != but does not override Object.GetHashCode()";
     WrnObsoleteOverridingNonObsolete = 809, Warning, "Obsolete member '{0}' overrides non-obsolete member '{1}'";
     ErrDeprecatedSymbolStr = 619, Error, "'{0}' is obsolete: '{1}'";
+
+    // A feature newer than the version of the language, one code a version.
+    ErrFeatureNotAvailableInVersion1 = 8022, Error, "Feature '{0}' is not available in C# 1. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion2 = 8023, Error, "Feature '{0}' is not available in C# 2. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion3 = 8024, Error, "Feature '{0}' is not available in C# 3. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion4 = 8025, Error, "Feature '{0}' is not available in C# 4. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion5 = 8026, Error, "Feature '{0}' is not available in C# 5. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion6 = 8059, Error, "Feature '{0}' is not available in C# 6. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7 = 8107, Error, "Feature '{0}' is not available in C# 7.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7_1 = 8302, Error, "Feature '{0}' is not available in C# 7.1. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7_2 = 8320, Error, "Feature '{0}' is not available in C# 7.2. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion7_3 = 8370, Error, "Feature '{0}' is not available in C# 7.3. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion8 = 8400, Error, "Feature '{0}' is not available in C# 8.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion9 = 8773, Error, "Feature '{0}' is not available in C# 9.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion10 = 8936, Error, "Feature '{0}' is not available in C# 10.0. Please use language version {1} or greater.";
+    ErrFeatureNotAvailableInVersion11 = 9058, Error, "Feature '{0}' is not available in C# 11.0. Please use language version {1} or greater.";
 
     // Preprocessor.
     ErrPpDirectiveExpected = 1024, Error, "Preprocessor directive expected";

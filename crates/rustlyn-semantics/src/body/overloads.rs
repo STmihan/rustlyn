@@ -8,8 +8,9 @@ use rustlyn_text::TextSpan;
 
 use super::ElementKind;
 use super::inference::InferenceArgument;
+use super::own_type::waits_for_a_type;
 use super::{
-    AddressOfGroup, Betterness, BodyBinder, Bound, BranchFunction, Evidence, Interpolated,
+    AddressOfGroup, Betterness, BodyBinder, Bound, BranchFunction, Evidence, Interpolated, Passing,
     Resolved, Seen, Shape, TupleLiteralElement, arity_fits, generality,
 };
 use crate::binder::Diagnostics;
@@ -274,13 +275,14 @@ impl BodyBinder<'_> {
         }
         Some(
             arms.iter()
-                .map(|arm| TupleLiteralElement {
-                    ty: arm.value.ty.clone(),
-                    constant: self.binder.folded(&arm.value),
-                    nested: self.tuple_literal_elements(&arm.value),
-                    interpolated: arm.value.is_interpolated_string().then(|| Interpolated {
-                        lone: matches!(arm.value.kind, BoundExpressionKind::InterpolatedString(_)),
-                        constant: self.binder.folded(&arm.value).is_some(),
+                .map(super::patterns::unconverted)
+                .map(|value| TupleLiteralElement {
+                    ty: value.ty.clone(),
+                    constant: self.binder.folded(value),
+                    nested: self.tuple_literal_elements(value),
+                    interpolated: value.is_interpolated_string().then(|| Interpolated {
+                        lone: matches!(value.kind, BoundExpressionKind::InterpolatedString(_)),
+                        constant: self.binder.folded(value).is_some(),
                     }),
                 })
                 .collect(),
@@ -958,7 +960,7 @@ impl BodyBinder<'_> {
         let evidence = self.evidence(arguments);
         let flag = |flags: &[bool], index: usize| flags.get(index).copied().unwrap_or(false);
         let plain_arguments = arguments.iter().enumerate().all(|(index, argument)| {
-            closed(&argument.ty)
+            (closed(&argument.ty) || waits_for_a_type(argument))
                 && !argument.is_interpolated_string()
                 && evidence
                     .refs
@@ -1114,6 +1116,12 @@ impl BodyBinder<'_> {
                                     doubtful.set(true);
                                 }
                                 return true;
+                            }
+                            // Branches that convert each on its own say no
+                            // more than that they do.
+                            if waits_for_a_type(argument) {
+                                return evidence.branches[index].is_some()
+                                    && self.branches_reach(&evidence.branches, index, parameter);
                             }
                             self.binder.converts_implicitly(&argument.ty, parameter)
                                 || self.constant_fits(argument, parameter)
@@ -1585,13 +1593,8 @@ impl BodyBinder<'_> {
                 .collect(),
             ref_kinds: member_parameters
                 .iter()
-                .map(|id| {
-                    symbols
-                        .get(*id)
-                        .as_parameter()
-                        .map_or(RefKind::None, |parameter| parameter.ref_kind)
-                })
-                .chain(vararg.then_some(RefKind::None))
+                .map(|id| Passing::of(symbols, *id))
+                .chain(vararg.then_some(Passing::default()))
                 .collect(),
             type_arguments: type_parameters
                 .iter()
@@ -2227,7 +2230,7 @@ impl BodyBinder<'_> {
             })
             .collect();
         let symbols = self.binder.compilation().symbols();
-        let ref_to_in = self.language_version().at_least(LanguageVersion::CSharp12);
+        let version = self.language_version();
         // Every candidate the arguments fit, with how well: a form that takes
         // them as written beats one that has to make an array out of them,
         // whatever either scores on exact matches. That is why
@@ -2297,11 +2300,12 @@ impl BodyBinder<'_> {
                 // TemporaryArray<T>`: the receiver of an extension call goes
                 // by reference without a `ref` at the call.
                 let is_extension_receiver = index == 0 && *extension;
-                let declared = ref_kinds.get(index).copied();
-                if is_extension_receiver || ref_fits(*written, declared, ref_to_in) {
+                // An argument of the expanded form is an element's value.
+                let declared = ref_kinds.get(index).copied().unwrap_or_default();
+                if is_extension_receiver || declared.takes_argument(*written, version) {
                     continue;
                 }
-                if omits_refs && *written == RefKind::None && declared == Some(RefKind::Ref) {
+                if omits_refs && *written == RefKind::None && declared.kind == RefKind::Ref {
                     ref_omitted = true;
                     continue;
                 }
@@ -2310,7 +2314,7 @@ impl BodyBinder<'_> {
                 // struct's `ref` without one (C# 10), the handler made for
                 // it being the variable.
                 if *written == RefKind::None
-                    && declared == Some(RefKind::Ref)
+                    && declared.kind == RefKind::Ref
                     && interpolated.get(index).copied().flatten().is_some()
                     && parameters.get(index).is_some_and(|parameter| {
                         self.is_handler_type(parameter)
@@ -3081,6 +3085,45 @@ impl BodyBinder<'_> {
             || self.binder.same_but_for_dynamic(first, second)
             || ((contains_tuple(first) || contains_tuple(second))
                 && self.as_value_tuples(first) == self.as_value_tuples(second))
+    }
+
+    /// Two types that are one but for `dynamic`, with a `dynamic` wherever
+    /// either has one: what branches of the two give (§12.6.3.16).
+    pub(super) fn with_dynamic(&self, first: &Type, second: &Type) -> Type {
+        let all = |ours: &[Type], theirs: &[Type]| {
+            ours.iter()
+                .zip(theirs)
+                .map(|(one, other)| self.with_dynamic(one, other))
+                .collect()
+        };
+        match (first, second) {
+            (Type::Dynamic, _) | (_, Type::Dynamic) => Type::Dynamic,
+            (
+                Type::Named {
+                    symbol,
+                    type_arguments,
+                },
+                Type::Named {
+                    type_arguments: others,
+                    ..
+                },
+            ) if type_arguments.len() == others.len() => Type::Named {
+                symbol: *symbol,
+                type_arguments: all(type_arguments, others),
+            },
+            (Type::Array { element, rank }, Type::Array { element: other, .. }) => Type::Array {
+                element: Box::new(self.with_dynamic(element, other)),
+                rank: *rank,
+            },
+            (Type::Tuple(elements), Type::Tuple(others)) if elements.len() == others.len() => {
+                let mut merged = elements.clone();
+                for (element, other) in merged.iter_mut().zip(others) {
+                    element.ty = self.with_dynamic(&element.ty, &other.ty);
+                }
+                Type::Tuple(merged)
+            }
+            _ => first.clone(),
+        }
     }
 
     /// A type with every tuple in it spelled as the `ValueTuple` it is.
@@ -3963,25 +4006,8 @@ fn branches_are_collections(node: &SyntaxNode) -> bool {
     }
 }
 
-///
-/// An `in` parameter takes an argument written with `ref` only from C# 12
-/// on, where `ref readonly` parameters came with that relaxation (Roslyn's
-/// `IDS_FeatureRefReadonlyParameters`); before, such a call reaches an
-/// extension method taking `ref` instead.
-pub(super) fn ref_fits(written: RefKind, declared: Option<RefKind>, ref_to_in: bool) -> bool {
-    match declared {
-        Some(RefKind::In) => match written {
-            RefKind::Out => false,
-            RefKind::Ref => ref_to_in,
-            RefKind::None | RefKind::In => true,
-        },
-        Some(declared) => written == declared,
-        None => written == RefKind::None,
-    }
-}
-
 /// Whether a type names any type parameter at all, whoever declares it.
-fn mentions_a_type_parameter(ty: &Type) -> bool {
+pub(super) fn mentions_a_type_parameter(ty: &Type) -> bool {
     match ty {
         Type::TypeParameter(_) => true,
         Type::Named { type_arguments, .. } => type_arguments.iter().any(mentions_a_type_parameter),

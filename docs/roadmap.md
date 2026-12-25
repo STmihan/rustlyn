@@ -25,7 +25,7 @@ and FluentValidation wait either for source generators or for their generated co
 input. In addition, [`.github/workflows/corpus.yml`](../.github/workflows/corpus.yml)
 runs the pinned external corpus
 [`STmihan/csharp-compiler-corpus`](https://github.com/STmihan/csharp-compiler-corpus)
-(22 open-source libraries plus `Constructions`) against `csc` in CI.
+(25 open-source projects plus `Constructions` and `UnityConstructions`) against `csc` in CI.
 
 **Decompiler.** It reads everything Rustlyn and Roslyn write and folds lambdas, local
 functions, iterators and `async` back; on `System.Linq.Enumerable` it matches ILSpy

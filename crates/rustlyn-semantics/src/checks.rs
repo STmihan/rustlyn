@@ -2366,7 +2366,7 @@ pub(crate) fn has_error_part(expression: &BoundExpression) -> bool {
         )
 }
 
-fn contains_error(ty: &Type) -> bool {
+pub(crate) fn contains_error(ty: &Type) -> bool {
     match ty {
         Type::Error => true,
         Type::Named { type_arguments, .. } => type_arguments.iter().any(contains_error),

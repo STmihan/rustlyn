@@ -7,8 +7,6 @@ on:
   push:
     branches: [master]
   pull_request:
-  schedule:
-    - cron: "47 2 * * *"
   workflow_dispatch:
 
 permissions:
@@ -19,17 +17,11 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  corpus:
-    # Roslyn takes about as long as all the others and has a job to itself.
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [libraries, roslyn]
-    name: corpus (${{ matrix.part }})
+  # One build for every job below.
+  build:
+    name: build Rustlyn
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      FULL_CORPUS: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # The version and components are in rust-toolchain.toml.
@@ -40,34 +32,57 @@ jobs:
           cache-workspace-crates: true
           cache-on-failure: true
 
-      # PR and master runs target .NET 10, Roslyn included; nightly and
-      # manual runs cover every supported SDK (8, 9, 10, and 11).
-      - name: Set up .NET 10
-        if: env.FULL_CORPUS != 'true'
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: |
-            10.0.x
+      - name: Build Rustlyn release examples
+        run: cargo build --release -p rustlyn-semantics --example bind -p rustlyn-emit --example assemble --example build
 
-      - name: Set up .NET 8, 9, 10, and 11
-        if: env.FULL_CORPUS == 'true'
+      # In an archive, which keeps the files executable.
+      - name: Pack them
+        run: tar -czf rustlyn.tar.gz target/release/examples/{bind,assemble,build}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustlyn
+          path: rustlyn.tar.gz
+          retention-days: 1
+
+  corpus:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        net: [8, 9, 10, 11]
+        profile: [modern, unity]
+        part: [libraries]
+        include:
+          - { net: 10, profile: release, part: libraries }
+          # Roslyn takes about as long as all the others and has jobs to
+          # itself. The corpus leaves it out on .NET 8 and 9 and in `unity`.
+          - { net: 10, profile: modern, part: roslyn }
+          - { net: 11, profile: modern, part: roslyn }
+          - { net: 10, profile: release, part: roslyn }
+    name: ${{ matrix.part }} (.NET ${{ matrix.net }}, ${{ matrix.profile }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Set up .NET ${{ matrix.net }}
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: |
-            8.0.x
-            9.0.x
-            10.0.x
-            11.0.x
+          dotnet-version: ${{ matrix.net }}.0.x
 
       # Submodules are fetched sparsely by setup.py rather than checkout.
       - uses: actions/checkout@v4
         with:
           repository: STmihan/csharp-compiler-corpus
-          ref: 4f14b04f2d5ee0c0015a99bf83009400c80da335
+          ref: 0b5fdaa2dd40fc72cd9f2047376709991dbed53e
           path: corpus
 
-      - name: Build Rustlyn release examples
-        run: cargo build --release -p rustlyn-semantics --example bind -p rustlyn-emit --example assemble --example build
+      - uses: actions/download-artifact@v4
+        with:
+          name: rustlyn
+
+      # The adapter looks for them where cargo puts them.
+      - name: Unpack Rustlyn
+        run: mkdir rustlyn && tar -xzf rustlyn.tar.gz -C rustlyn
 
       - name: Fetch corpus libraries
         working-directory: corpus
@@ -81,17 +96,15 @@ jobs:
       - name: Run corpus
         working-directory: corpus
         run: |
-          net=10
-          if [ "$FULL_CORPUS" = "true" ]; then net=8,9,10,11; fi
           only=()
           if [ "${{ matrix.part }}" = "roslyn" ]; then only=(--only Roslyn); fi
-          python3 corpus.py run --net "$net" "${only[@]}" --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE"
+          python3 corpus.py run --net ${{ matrix.net }} --profile ${{ matrix.profile }} "${only[@]}" --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE/rustlyn"
 
       - name: Upload corpus logs on failure
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: corpus-logs-${{ matrix.part }}-${{ github.event_name }}
+          name: corpus-logs-${{ matrix.part }}-net${{ matrix.net }}-${{ matrix.profile }}
           if-no-files-found: ignore
           path: |
             corpus/reports/

@@ -6,8 +6,9 @@ use rustlyn_diagnostics::ErrorCode;
 use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
+use super::patterns::arm_values;
 use super::{BodyBinder, typeless};
-use crate::bound::{BoundExpression, BoundExpressionKind};
+use crate::bound::{BoundExpression, BoundExpressionKind, BoundSwitchArm, LocalId};
 use crate::symbol::SymbolId;
 use crate::types::Type;
 
@@ -19,9 +20,81 @@ pub(super) const fn waits_for_a_type(value: &BoundExpression) -> bool {
     )
 }
 
+/// A conditional or a `switch` that waits for a type, with what is in it
+/// bound.
+#[derive(Clone, Debug)]
+pub(super) struct Held {
+    pub(super) value: HeldValue,
+    /// How many lambdas, locals and local functions there were once it was
+    /// bound: it is gone with any of them.
+    floor: (usize, usize, usize),
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum HeldValue {
+    /// The condition and the two branches.
+    Conditional(Box<[BoundExpression; 3]>),
+    Switch {
+        governing: BoundExpression,
+        arms: Vec<BoundSwitchArm>,
+        /// The scope of each arm that has no type itself, which is read
+        /// again with the type it is given.
+        scopes: Vec<(usize, std::collections::HashMap<String, LocalId>)>,
+    },
+}
+
+impl Held {
+    /// Whether it outlives a return to `floor`.
+    pub(super) const fn lives_at(&self, floor: (usize, usize, usize)) -> bool {
+        self.floor.0 <= floor.0 && self.floor.1 <= floor.1 && self.floor.2 <= floor.2
+    }
+}
+
 impl BodyBinder<'_> {
+    /// Leaves the conditional or `switch` at `span` to wait for a type, with
+    /// what is in it as it was bound.
+    pub(super) fn wait_with(&mut self, span: TextSpan, types: Vec<Type>, value: HeldValue) {
+        self.branch_types.insert(span, types);
+        let floor = self.speculation_floor();
+        self.held_branches.insert(
+            span,
+            Held {
+                value,
+                floor: (floor.0, floor.1, floor.3),
+            },
+        );
+    }
+
+    /// The conditional or `switch` at `span` as the `target` it is given to,
+    /// from its branches as they were bound; `None` where they are not kept.
+    pub(super) fn held_as(&mut self, span: TextSpan, target: &Type) -> Option<BoundExpression> {
+        let held = self.held_branches.get(&span)?.value.clone();
+        let node = self.syntax_at(span)?;
+        Some(match held {
+            HeldValue::Conditional(parts) => {
+                let [condition, consequence, alternative] = *parts;
+                let mut branches = node.children().skip(1);
+                let (first, second) = (branches.next()?, branches.next()?);
+                self.conditional_as(
+                    span,
+                    condition,
+                    [(&first, consequence), (&second, alternative)],
+                    target,
+                )
+            }
+            HeldValue::Switch {
+                governing,
+                mut arms,
+                scopes,
+            } => {
+                self.type_waiting_arms(&mut arms, scopes, target);
+                self.switch_as(span, governing, arms, &arm_values(&node), target)
+            }
+        })
+    }
+
     /// Whether what `node` stands in reads it with the type it has on its
-    /// own, giving it none: a receiver, a condition, `var x = `.
+    /// own, giving it none: a receiver, an operand of `-`, `var x = `.
     pub(super) fn read_by_its_own_type(&self, node: &SyntaxNode) -> bool {
         let mut inner = node;
         let Some(mut parent) = inner.parent() else {
@@ -54,16 +127,12 @@ impl BodyBinder<'_> {
             | SyntaxKind::IsPatternExpression
             | SyntaxKind::AsExpression
             | SyntaxKind::CoalesceExpression
-            | SyntaxKind::ConditionalExpression
             | SyntaxKind::SwitchExpression => first,
             SyntaxKind::UnaryMinusExpression
             | SyntaxKind::UnaryPlusExpression
             | SyntaxKind::BitwiseNotExpression
             | SyntaxKind::LogicalNotExpression
             | SyntaxKind::AwaitExpression
-            | SyntaxKind::IfStatement
-            | SyntaxKind::WhileStatement
-            | SyntaxKind::DoStatement
             | SyntaxKind::ForEachStatement
             | SyntaxKind::ForEachVariableStatement
             | SyntaxKind::SwitchStatement
@@ -113,6 +182,18 @@ impl BodyBinder<'_> {
                 let first = self.bind_expression(first);
                 let second = self.bind_expression(second);
                 let shown = self.described(&first).zip(self.described(&second));
+                let has_a_type = |branch: &BoundExpression| {
+                    !typeless(branch) && !matches!(branch.ty, Type::Null)
+                };
+                let code = if has_a_type(&first)
+                    && has_a_type(&second)
+                    && self.branch_reaches(&first, &second.ty)
+                    && self.branch_reaches(&second, &first.ty)
+                {
+                    ErrorCode::ErrAmbigQM
+                } else {
+                    ErrorCode::ErrInvalidQM
+                };
                 let found = self.body.diagnostics.split_off(floor.2);
                 self.unwind_speculation(floor);
                 if found.iter().any(|(_, diagnostic)| diagnostic.is_error()) {
@@ -122,7 +203,7 @@ impl BodyBinder<'_> {
                         }
                     }
                 } else if let Some((first, second)) = shown {
-                    self.report(ErrorCode::ErrInvalidQM, at, &[&first, &second]);
+                    self.report(code, at, &[&first, &second]);
                 }
             }
             _ => return value,
@@ -169,8 +250,12 @@ impl BodyBinder<'_> {
             BoundExpressionKind::UnboundCollection(_) => {
                 self.collection_element(ty).is_some() || matches!(ty, Type::Array { .. })
             }
+            // One that waits for a type itself is of the type all its own
+            // branches reach, as far as their types say.
             BoundExpressionKind::UnboundConditional(_) | BoundExpressionKind::UnboundSwitch(_) => {
-                false
+                self.branch_types_of(value)
+                    .iter()
+                    .all(|branch| !branch.is_error() && self.binder.converts_implicitly(branch, ty))
             }
             _ => true,
         }

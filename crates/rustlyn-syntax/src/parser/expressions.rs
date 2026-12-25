@@ -139,13 +139,16 @@ impl Parser {
         left
     }
 
-    /// `when condition`, which guards a pattern.
+    /// `when condition`, which guards a pattern; the condition binds at
+    /// least as `precedence` does.
     ///
-    /// The condition stops short of lambdas, assignments and conditionals,
-    /// because `case X when flag => y` has to leave the `=>` for the arm.
-    pub(crate) fn parse_when_clause(&mut self) -> Option<GreenElement> {
+    /// That of a `switch` expression's arm stops short of lambdas,
+    /// assignments and conditionals (`Precedence::Coalescing`), because `X
+    /// when flag => y` has to leave the `=>` for the arm. A `case` label has
+    /// none, and takes any expression.
+    pub(crate) fn parse_when_clause(&mut self, precedence: Precedence) -> Option<GreenElement> {
         let keyword = self.eat_contextual(SyntaxKind::WhenKeyword)?;
-        let condition = self.parse_sub_expression(Precedence::Coalescing);
+        let condition = self.parse_sub_expression(precedence);
         Some(node(SyntaxKind::WhenClause, vec![keyword, condition]))
     }
 
@@ -1462,7 +1465,7 @@ impl Parser {
             // An arm's pattern stops short of `=>`, which is why it binds
             // looser than a lambda but tighter than a conditional.
             let mut arm = vec![self.parse_pattern_at(Precedence::Coalescing)];
-            if let Some(clause) = self.parse_when_clause() {
+            if let Some(clause) = self.parse_when_clause(Precedence::Coalescing) {
                 arm.push(clause);
             }
             arm.push(self.expect(SyntaxKind::EqualsGreaterThanToken));

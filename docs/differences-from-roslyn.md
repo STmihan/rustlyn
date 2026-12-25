@@ -164,18 +164,28 @@ implements the behaviour.
   concatenation calls its `ToString` and does not convert it (`"a" + n` on a `Tok?` is `aT1`
   where Roslyn gives `aC1`).
 * A delegate made by converting a static method group is kept in a field of the type's
-  `<>O` class, as Roslyn (C# 11) keeps it, with the same conditions: not for `new D(M)`,
-  a method closed over a receiver or a local function that is not `static`, and not in a
-  static constructor or the initializer of a static field. The class is planned from the
-  conversions the bodies of the type make, so a `static` local function that is generic
-  is made anew each time, and so is a method group converted in a class the compiler made
-  over a generic method when that class does not declare the type's parameters first.
+  `<>O` class, as Roslyn keeps it, with the same conditions: not below C# 11, not for
+  `new D(M)`, a method closed over a receiver or a local function that is not `static`,
+  and not in a static constructor or the initializer of a static field. The class is
+  planned from the conversions the bodies of the type make, so a `static` local function
+  that is generic is made anew each time, and so is a method group converted in a class
+  the compiler made over a generic method when that class does not declare the type's
+  parameters first.
 * The metadata Rustlyn writes differs from Roslyn's, in ways reflection could tell, in
   these: a `scoped` or `params` span parameter has no `[ScopedRef]`; a `[ComImport]`
   class's constructor has an IL body and not the runtime-implemented flags; a
   destructor has no `MethodImpl` row for `Finalize`; the state machines of `async`
   methods and iterators have other member names, accessibilities and `MethodImpl`
   rows; and `[module: UnverifiableCode]` is not written for `--unsafe`.
+* An iterator that was disposed does not go on: `MoveNext` after `Dispose` is false, in
+  every version of C#, as `csc` has it since the .NET 9 SDK. The `csc` of the .NET 8 SDK
+  and the one in Unity 2022.3, 6000.3 and 6000.6 let it go on where no `finally` is
+  pending: before the first `MoveNext`, and between two `yield`s that are in no `try` with
+  a `finally`. Real code does not seem to depend on it. Of about 63,000 C# files, the
+  corpus's libraries and two large production projects with their packages, 46 places move
+  and dispose one enumerator or stop a coroutine they hold, and the difference changes the
+  result of none. The search was by text, a file at a time, so it does not see an
+  enumerator that another method disposes.
 
 ## Interpreter
 

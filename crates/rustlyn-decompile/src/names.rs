@@ -2313,6 +2313,24 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether a field is `readonly`: only a constructor may take a `ref` to
+    /// it.
+    pub fn is_readonly_field(&self, field: &FieldRef) -> bool {
+        const INIT_ONLY: u32 = 0x0020;
+        if field.token.table() == table::FIELD {
+            return self
+                .assembly
+                .row(field.token)
+                .is_some_and(|row| row.number(0) & INIT_ONLY != 0);
+        }
+        self.definition_of_sig(&field.declaring)
+            .is_some_and(|(there, row)| {
+                there.fields_of(row).into_iter().any(|(_, row)| {
+                    there.string(row.number(1)) == field.name && row.number(0) & INIT_ONLY != 0
+                })
+            })
+    }
+
     /// The field behind a `Field` or `MemberRef` token.
     #[must_use]
     pub fn field_ref(&self, token: Token) -> Option<FieldRef> {

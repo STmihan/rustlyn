@@ -827,12 +827,12 @@ impl BodyBinder<'_> {
         // arm, whatever type the arms settled on between themselves; the
         // conversion binds the switch again with the target.
         if let BoundExpressionKind::Switch { arms, .. } = &value.kind
-            && arms.iter().all(|arm| {
-                arm.value.ty.is_error()
-                    || matches!(arm.value.ty, Type::Null)
-                    || self.binder.converts_implicitly(&arm.value.ty, to)
-                    || self.constant_fits(&arm.value, to)
-                    || (arm.value.is_interpolated_string() && self.is_handler_type(to))
+            && arms.iter().map(super::patterns::unconverted).all(|value| {
+                value.ty.is_error()
+                    || matches!(value.ty, Type::Null)
+                    || self.binder.converts_implicitly(&value.ty, to)
+                    || self.constant_fits(value, to)
+                    || (value.is_interpolated_string() && self.is_handler_type(to))
             })
         {
             return;

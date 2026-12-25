@@ -2,15 +2,17 @@
 //! interpolated strings, conditionals and `await`.
 
 use rustlyn_diagnostics::ErrorCode;
-use rustlyn_syntax::{SyntaxKind, SyntaxNode, TokenValue};
+use rustlyn_syntax::{LanguageVersion, SyntaxKind, SyntaxNode, TokenValue};
 use rustlyn_text::TextSpan;
 
+use super::own_type::HeldValue;
 use super::{BodyBinder, binary_operator, compound_operator, identifier_text, typeless};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundAwaiting, BoundExpression, BoundExpressionKind, BoundPattern, BoundPatternKind,
     BoundSwitchArm, ConstantValue, DynamicUnary, IncrementOperator, UnaryOperator,
 };
+use crate::checks::contains_error;
 use crate::corlib::SpecialType;
 use crate::decimal::{Decimal, DecimalError};
 use crate::symbol::{Modifiers, RefKind, SymbolKind};
@@ -30,6 +32,7 @@ impl BodyBinder<'_> {
             self.bind_condition(condition_node.as_ref());
             return BoundExpression::error(span);
         };
+        self.held_branches.remove(&span);
         // Nothing has said what this is yet, and the branches cannot say it
         // themselves. Wait for whatever it is given to, the way a lambda
         // written on its own waits.
@@ -87,20 +90,13 @@ impl BodyBinder<'_> {
         }
         let condition = self.bind_condition(condition_node.as_ref());
         if let Some(target) = target {
-            // Each branch has to reach what the whole is given to.
             let consequence = self.bind_expression(&first);
-            self.check_assignable(&first, &consequence, target);
-            let consequence = self.convert(consequence, target);
             let alternative = self.bind_expression(&second);
-            self.check_assignable(&second, &alternative, target);
-            let alternative = self.convert(alternative, target);
-            return at(
-                BoundExpressionKind::Conditional {
-                    condition: Box::new(condition),
-                    consequence: Box::new(consequence),
-                    alternative: Box::new(alternative),
-                },
-                target.clone(),
+            return self.conditional_as(
+                span,
+                condition,
+                [(&first, consequence), (&second, alternative)],
+                target,
             );
         }
         let consequence = self.bind_expression(&first);
@@ -172,9 +168,7 @@ impl BodyBinder<'_> {
             || beside(self, &consequence, &alternative)
             || beside(self, &alternative, &consequence)
         {
-            self.branch_types
-                .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
-            return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+            return self.waiting_conditional(span, condition, consequence, alternative);
         }
         let ty = match (&consequence.ty, &alternative.ty) {
             // `dynamic` and any other type are `dynamic`, whichever comes
@@ -210,44 +204,21 @@ impl BodyBinder<'_> {
             {
                 alternative.ty.clone()
             }
-            _ if self
-                .binder
-                .converts_implicitly(&alternative.ty, &consequence.ty) =>
-            {
-                consequence.ty.clone()
-            }
-            // A constant reaches types nothing else does: the `0` in
-            // `Private | (isStatic ? Static : 0)` is a value of the enum on
-            // the other side, and the whole thing is that enum (§10.2.4).
-            _ if self.constant_fits(&alternative, &consequence.ty) => consequence.ty.clone(),
-            _ if self.constant_fits(&consequence, &alternative.ty) => alternative.ty.clone(),
-            _ if self
-                .binder
-                .converts_implicitly(&consequence.ty, &alternative.ty) =>
-            {
-                alternative.ty.clone()
-            }
-            _ if consequence.ty.is_error()
-                || alternative.ty.is_error()
-                || typeless(&consequence)
-                || typeless(&alternative) =>
-            {
-                alternative.ty.clone()
-            }
-            // Neither branch's type takes the other — `simple ? new
-            // Simple(...) : new Complex(...)` — so the conditional is typed
-            // by what it is given to (§12.18), and waits for that.
-            _ => {
-                self.branch_types
-                    .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
-                return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
-            }
+            _ if consequence.ty.is_error() || alternative.ty.is_error() => consequence.ty.clone(),
+            _ => match self.settled_by_branches(&consequence, &alternative) {
+                Some(ty) => ty,
+                // Neither branch's type takes the other — `simple ? new
+                // Simple(...) : new Complex(...)` — or each takes the other,
+                // so the conditional is typed by what it is given to
+                // (§12.18), and waits for that.
+                None => {
+                    return self.waiting_conditional(span, condition, consequence, alternative);
+                }
+            },
         };
         // `(1, null)` has no type either, and two of them no more.
         if holds_a_null(&ty) {
-            self.branch_types
-                .insert(span, vec![consequence.ty.clone(), alternative.ty.clone()]);
-            return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+            return self.waiting_conditional(span, condition, consequence, alternative);
         }
         // A method group has no type of its own and no syntax that says so:
         // `flag ? null : holder.Close` reads like two values. Where the
@@ -259,10 +230,7 @@ impl BodyBinder<'_> {
             // With no method group in it the whole waits as one of its
             // branches does: `a ? null : b ? null : 2` for an `int?`.
             if !holds_a_group(&consequence) && !holds_a_group(&alternative) {
-                let mut types = self.branch_types_of(&consequence);
-                types.extend(self.branch_types_of(&alternative));
-                self.branch_types.insert(span, types);
-                return at(BoundExpressionKind::UnboundConditional(span), Type::Error);
+                return self.waiting_conditional(span, condition, consequence, alternative);
             }
             return at(
                 BoundExpressionKind::Conditional {
@@ -283,6 +251,135 @@ impl BodyBinder<'_> {
             },
             ty,
         )
+    }
+
+    /// A conditional whose branches say no type between them, left to wait
+    /// for what it is given to.
+    fn waiting_conditional(
+        &mut self,
+        span: TextSpan,
+        condition: BoundExpression,
+        consequence: BoundExpression,
+        alternative: BoundExpression,
+    ) -> BoundExpression {
+        let mut types = self.branch_types_of(&consequence);
+        types.extend(self.branch_types_of(&alternative));
+        self.wait_with(
+            span,
+            types,
+            HeldValue::Conditional(Box::new([condition, consequence, alternative])),
+        );
+        BoundExpression::new(
+            BoundExpressionKind::UnboundConditional(span),
+            Type::Error,
+            span,
+        )
+    }
+
+    /// A conditional as the `target` it is given to, which each branch has to
+    /// reach.
+    pub(super) fn conditional_as(
+        &mut self,
+        span: TextSpan,
+        condition: BoundExpression,
+        branches: [(&SyntaxNode, BoundExpression); 2],
+        target: &Type,
+    ) -> BoundExpression {
+        let version = self.language_version();
+        // C# 9 is the first to ask the branches.
+        let shown = (!version.at_least(LanguageVersion::CSharp9)).then(|| {
+            self.described(&branches[0].1)
+                .zip(self.described(&branches[1].1))
+        });
+        let before = self.speculation_floor().2;
+        let [consequence, alternative] = branches.map(|(node, branch)| {
+            self.check_assignable(node, &branch, target);
+            Box::new(self.convert(branch, target))
+        });
+        if let Some(Some((first, second))) = shown
+            && !self.body.diagnostics[before..]
+                .iter()
+                .any(|(_, diagnostic)| diagnostic.is_error())
+        {
+            self.report(
+                ErrorCode::ErrNoImplicitConvTargetTypedConditional,
+                span,
+                &[
+                    &version.to_string(),
+                    &first,
+                    &second,
+                    &LanguageVersion::CSharp9.to_string(),
+                ],
+            );
+        }
+        BoundExpression::new(
+            BoundExpressionKind::Conditional {
+                condition: Box::new(condition),
+                consequence,
+                alternative,
+            },
+            target.clone(),
+            span,
+        )
+    }
+
+    /// The type two branches with types of their own give a conditional
+    /// (§12.18): that of the one the other converts to. Where each converts
+    /// to the other's, as a constant may, the types alone decide: `f ? b :
+    /// 1` on a `byte` is an `int`. `None` where that settles nothing either,
+    /// as for two structs with a conversion each to the other: picking one
+    /// would convert the other there and back.
+    fn settled_by_branches(
+        &self,
+        consequence: &BoundExpression,
+        alternative: &BoundExpression,
+    ) -> Option<Type> {
+        let (first, second) = (&consequence.ty, &alternative.ty);
+        match (contains_error(first), contains_error(second)) {
+            // `f ? pair : ([], null)`: a tuple of values without types has
+            // none itself, and takes the other's.
+            (false, true) => {
+                return self
+                    .branch_reaches(alternative, first)
+                    .then(|| first.clone());
+            }
+            (true, false) => {
+                return self
+                    .branch_reaches(consequence, second)
+                    .then(|| second.clone());
+            }
+            // Neither has a type, unless what is wrong was reported.
+            (true, true) => {
+                return (!holds_a_typeless(consequence) && !holds_a_typeless(alternative))
+                    .then(|| first.clone());
+            }
+            (false, false) => {}
+        }
+        match (
+            self.branch_reaches(alternative, first),
+            self.branch_reaches(consequence, second),
+        ) {
+            (true, false) => Some(first.clone()),
+            (false, true) => Some(second.clone()),
+            (true, true) if self.identical(first, second) => Some(self.with_dynamic(first, second)),
+            (true, true) => match (
+                self.binder.converts_implicitly(second, first),
+                self.binder.converts_implicitly(first, second),
+            ) {
+                (true, false) => Some(first.clone()),
+                (false, true) => Some(second.clone()),
+                _ => None,
+            },
+            (false, false) => None,
+        }
+    }
+
+    /// Whether a branch converts to the type of the other. A constant
+    /// reaches types nothing else does: the `0` in `Private | (isStatic ?
+    /// Static : 0)` is a value of the enum on the other side, and the whole
+    /// thing is that enum (§10.2.4).
+    pub(super) fn branch_reaches(&self, branch: &BoundExpression, ty: &Type) -> bool {
+        self.binder.converts_implicitly(&branch.ty, ty) || self.constant_fits(branch, ty)
     }
 
     /// Binds what should be a `bool`, reporting it if it is not.
@@ -309,6 +406,15 @@ impl BodyBinder<'_> {
             return self.dynamic_unary(DynamicUnary::IsTrue, bound, span);
         }
         let boolean = self.special(SpecialType::Boolean);
+        // `if (f ? a : b)` where only the branches say what they are: each
+        // has to be a `bool`.
+        if super::own_type::waits_for_a_type(&bound) {
+            return if self.reaches_by_branches(&bound, &boolean) {
+                self.convert(bound, &boolean)
+            } else {
+                self.with_a_type(bound)
+            };
+        }
         // `if (default)` is `if (false)`: a bare `default` is the `bool` the
         // condition takes.
         if bound.ty.is_error() && matches!(bound.kind, BoundExpressionKind::Default(_)) {
@@ -729,12 +835,12 @@ impl BodyBinder<'_> {
                 Type::Null,
             ),
             SyntaxKind::ThisExpression => {
-                self.note_this_capture();
+                self.note_this_capture(span);
                 at(BoundExpressionKind::This, self.this_type())
             }
             // `base.F()` in a lambda reads `this` as much as `this.F()` does.
             SyntaxKind::BaseExpression => {
-                self.note_this_capture();
+                self.note_this_capture(span);
                 at(
                     BoundExpressionKind::Base,
                     self.this_type()
@@ -2297,6 +2403,12 @@ fn lone_surrogate(text: &str) -> Option<u16> {
 /// has none: what `flag ? null : holder.Close` is left as.
 fn lacks_a_type(value: &BoundExpression) -> bool {
     typeless(value) || value.ty.is_error() && branches_of(value).any(lacks_a_type)
+}
+
+/// Whether a value is a tuple with an element that has no type of its own.
+fn holds_a_typeless(value: &BoundExpression) -> bool {
+    matches!(&value.kind, BoundExpressionKind::TupleCreation(elements)
+        if elements.iter().any(|element| typeless(element) || holds_a_typeless(element)))
 }
 
 /// Whether a value is a method group, or has one among its branches.

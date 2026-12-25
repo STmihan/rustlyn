@@ -3666,3 +3666,338 @@ class D { object o = Kind.A; }",
         .collect();
     assert_eq!(ids, ["7: P", "9: P", "12: T"]);
 }
+
+/// The codes and the texts they underline, of a file read as `version`.
+fn diagnose_as(version: LanguageVersion, source: &str) -> Vec<String> {
+    let options = ParseOptions::default().with_language_version(version);
+    let compilation = Compilation::create(vec![parse_with(
+        SourceText::new("Program.cs", source),
+        &options,
+    )]);
+    compilation
+        .semantic_diagnostics()
+        .into_iter()
+        .map(|entry| {
+            let span = entry.diagnostic.span();
+            format!(
+                "{} '{}': {}",
+                entry.diagnostic.code(),
+                &source[span.start() as usize..span.end() as usize],
+                entry.diagnostic.message()
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn only_a_ref_goes_to_a_ref_readonly_parameter_before_csharp_12() {
+    let source = "class C {
+        static int Read(ref readonly int x) => x;
+        int this[ref readonly int x] => x;
+        void M(int i) { Read(ref i); Read(in i); Read(i); int j = this[ref i] + this[i]; }
+    }";
+    let missing = |code: &str, version: &str| {
+        vec![
+            format!(
+                "{code} 'i': Feature 'ref readonly parameters' is not available in C# {version}. Please use language version 12.0 or greater."
+            );
+            3
+        ]
+    };
+    assert_eq!(
+        diagnose_as(LanguageVersion::CSharp9, source),
+        missing("CS8773", "9.0")
+    );
+    assert_eq!(
+        diagnose_as(LanguageVersion::CSharp11, source),
+        missing("CS9058", "11.0")
+    );
+    assert!(diagnose_as(LanguageVersion::CSharp12, source).is_empty());
+}
+
+#[test]
+fn a_guard_that_does_not_convert_to_bool_is_an_error() {
+    assert_eq!(
+        diagnose(&in_method(
+            "object o = 1; switch (o) { case int n when n: break; } var r = o switch { string s when s => 1, _ => 2 };"
+        )),
+        [
+            "CS0029 'n': Cannot implicitly convert type 'int' to 'bool'",
+            "CS0029 's': Cannot implicitly convert type 'string' to 'bool'",
+        ]
+    );
+}
+
+#[test]
+fn a_delegate_of_an_instance_method_needs_an_instance() {
+    let source = "using System;
+class C {
+    void J(int i) { }
+    void K(int i) { }
+    static void K(string s) { }
+    static void S() { Action<int> a = J; }
+    static void T() { Action<int> a = C.J; Action<string> b = K; Action<string> c = C.K; }
+    void U(C other) { Action<int> a = J, b = K, c = other.K; Action<string> d = K; }
+}";
+    let needed = |group: &str| {
+        format!(
+            "CS0120 '{group}': An object reference is required for the non-static field, method, or property 'C.J(int)'"
+        )
+    };
+    assert_eq!(diagnose(source), [needed("J"), needed("C.J")]);
+}
+
+#[test]
+fn a_conditional_whose_branches_convert_to_each_other_has_no_type_of_its_own() {
+    let source = "struct A { public static implicit operator A(B b) => default; }
+struct B { public static implicit operator B(A a) => default; }
+class C { void M(bool f, A a, B b) { var v = f ? a : b; B x = f ? a : b; int? n = f ? null : 1; } }";
+    let ambiguous = "CS0172 'f ? a : b': Type of conditional expression cannot be determined because 'A' and 'B' implicitly convert to one another";
+    let newer = |branches: &str, first: &str, second: &str| {
+        format!(
+            "CS8957 '{branches}': Conditional expression is not valid in language version 8.0 because a common type was not found between '{first}' and '{second}'. To use a target-typed conversion, upgrade to language version 9.0 or greater."
+        )
+    };
+    assert_eq!(diagnose_as(LanguageVersion::CSharp9, source), [ambiguous]);
+    assert_eq!(
+        diagnose_as(LanguageVersion::CSharp8, source),
+        [
+            ambiguous.to_string(),
+            newer("f ? a : b", "A", "B"),
+            newer("f ? null : 1", "<null>", "int"),
+        ]
+    );
+}
+
+#[test]
+fn a_switch_whose_arms_convert_to_each_other_has_no_type_of_its_own() {
+    let source = "struct A { public static implicit operator A(B b) => default; }
+struct B { public static implicit operator B(A a) => default; }
+class C { void M(int i, A a, B b) { var v = i switch { 0 => a, _ => b }; B x = i switch { 0 => a, _ => b }; } }";
+    assert_eq!(
+        diagnose(source),
+        ["CS8506 'switch': No best type was found for the switch expression."]
+    );
+}
+
+/// Only the code and the text it underlines.
+fn codes_as(version: LanguageVersion, source: &str) -> Vec<String> {
+    diagnose_as(version, source)
+        .into_iter()
+        .filter_map(|found| found.split_once("': ").map(|(what, _)| format!("{what}'")))
+        .collect()
+}
+
+/// The errors, less the warnings, sorted: `csc` gives them in another order.
+fn assert_errors(version: LanguageVersion, source: &str, expected: &[&str]) {
+    let mut found = codes_as(version, source);
+    found.retain(|one| !WARNINGS.iter().any(|code| one.starts_with(code)));
+    found.sort();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+}
+
+/// What these sources are warned about besides.
+const WARNINGS: [&str; 5] = ["CS0067", "CS0169", "CS0219", "CS0414", "CS0649"];
+
+#[test]
+fn this_is_read_only_where_there_is_one() {
+    let source = r#"
+using System;
+class A
+{
+    static readonly int Fixed = 3;
+    readonly int own = 4;
+    int value = 1;
+    event Action E;
+    A() { By(ref own); }
+    A(int n) : this(() => value) { }
+    A(Func<int> f) { }
+    static A() { By(ref Fixed); }
+    int next = value, last = Next();
+    Func<int> later = () => value;
+    string name = nameof(value);
+    Action<int> group = Take;
+    int Next() => 1;
+    void Take(int n) { }
+    static void By(ref int n) { }
+    static void Out(out int n) => n = 1;
+    static void In(in int n) { }
+    Kind Kind => Kind.One;
+    void M(int parameter, int local)
+    {
+        By(ref Fixed); By(ref own); Out(out Fixed); In(in Fixed); In(own); By(ref value);
+        Func<int> a = static () => value;
+        Func<int> b = static () => this.value;
+        Func<int> c = static () => parameter;
+        Func<string> d = static () => nameof(value) + nameof(parameter);
+        Func<Func<int>> e = static () => () => Next();
+        static int G() => value;
+        static int H() => base.GetHashCode();
+        static Kind K() => Kind.One;
+        static bool P(A a) => a is { Kind: Kind.One } && a.Kind switch { Kind.One => true, _ => false };
+        void Outer(Kind Kind) { static Kind L() => Kind.One; }
+        Func<Kind> h = static () => Kind.One;
+        Action own = static () => { Action run = Own; run(); Own(); void Own() { } };
+        static int I() => parameter;
+        static int J(int own) { Func<int> k = () => own; return k(); }
+        var none = new[] { null, null };
+        var mixed = new[] { 1, null };
+        Action<string> wrong = Take;
+        Func<Action<int>> captured = static () => Take;
+    }
+}
+enum Kind { One }
+class Color { public void F(int n) { } public static void F(object o) { } }
+class B { Color Color = new Color(); static void M() { Action<int> f = Color.F; } }
+static class X { public static void Ext(this C c, string s) { } }
+class C { static void Ext(long a, int b) { } void Ext(int a) { } void M() { Action<string> f = Ext; Action<string> g = this.Ext; } }
+"#;
+    assert_errors(
+        LanguageVersion::CSharp9,
+        source,
+        &[
+            "CS0120 'value'",
+            "CS0120 'Color'",
+            "CS0236 'value'",
+            "CS0236 'Next'",
+            "CS0236 'value'",
+            "CS0236 'Take'",
+            "CS0199 'Fixed'",
+            "CS0192 'own'",
+            "CS0199 'Fixed'",
+            "CS8821 'value'",
+            "CS8821 'this'",
+            "CS8820 'parameter'",
+            "CS8821 'Next'",
+            "CS8422 'value'",
+            "CS8422 'base'",
+            "CS8421 'parameter'",
+            "CS8821 'Take'",
+            "CS0826 'new[] { null, null }'",
+            "CS0037 'null'",
+            "CS0123 'Take'",
+            "CS0123 'Ext'",
+        ],
+    );
+}
+
+#[test]
+fn branches_that_convert_to_each_other_are_no_operand_of_what_takes_neither() {
+    let source = r#"
+struct A { public static implicit operator A(B b) => default; }
+struct B { public static implicit operator B(A a) => default; }
+struct M { public static implicit operator int(M m) => 1; public static implicit operator M(int n) => default; }
+class C
+{
+    static void F(long n) { }
+    static void F(int? n) { }
+    void N(bool f, A a, B b, M m, bool[] all)
+    {
+        var sum = (f ? a : b) + 1;
+        var both = f && (f ? a : b);
+        var not = !(f ? 1 : m);
+        var item = all[f ? a : b];
+        if (f ? a : b) { }
+        var array = new[] { a, b };
+        var one = new[] { f ? a : b };
+        F(f ? 1 : m);
+        C none = null; var c = none ?? (f ? a : b);
+        dynamic late = 1; var bound = late - (f ? 1 : m);
+        var fine = "" + (f ? a : b) + (f ? 1 : m);
+    }
+}
+"#;
+    assert_errors(
+        LanguageVersion::CSharp9,
+        source,
+        &[
+            "CS0019 '(f ? a : b) + 1'",
+            "CS0172 'f ? a : b'",
+            "CS0172 'f ? a : b'",
+            "CS0172 'f ? 1 : m'",
+            "CS0029 'a'",
+            "CS0029 'b'",
+            "CS0172 'f ? a : b'",
+            "CS0826 'new[] { a, b }'",
+            "CS0826 'new[] { f ? a : b }'",
+            "CS0121 'F'",
+            "CS0019 'none ?? (f ? a : b)'",
+            "CS0019 'late - (f ? 1 : m)'",
+            "CS0172 'f ? 1 : m'",
+        ],
+    );
+}
+
+/// A default that a name skipped over is written nowhere, and wrong nowhere.
+#[test]
+fn a_skipped_default_is_no_argument_of_a_ref_readonly_parameter() {
+    let source = r#"
+class S
+{
+    public static void Def(ref readonly int x = 7, int y = 1) { }
+    public static void Mid(int a = 1, ref readonly int x = 2, int b = 3) { }
+    void M(int i) { Def(y: 3); Mid(b: 5); Mid(b: 5, a: 7); Def(ref i, y: 2); Def(y: 2, x: i); Def(default); }
+}
+class L : System.Collections.IEnumerable
+{
+    public void Add(ref readonly int x) { }
+    public System.Collections.IEnumerator GetEnumerator() => null;
+    static L Make(int i) => new L { i, 6 };
+}
+"#;
+    assert_errors(
+        LanguageVersion::CSharp9,
+        source,
+        &["CS8773 'i'", "CS8773 'default'", "CS8773 'i'", "CS8773 '6'"],
+    );
+    assert_errors(LanguageVersion::CSharp12, source, &[]);
+}
+
+/// Each branch is bound once however deep it is: bound anew for every type
+/// asked about, forty of these took half a minute, and eighty would not end.
+#[test]
+fn a_long_chain_of_branches_that_convert_to_each_other_is_bound_in_time() {
+    let chain = |arm: fn(usize) -> String, last: &str| (0..80).map(arm).collect::<String>() + last;
+    let conditional = chain(
+        |at| format!("n == {at} ? {} : ", if at % 2 == 0 { "a" } else { "b" }),
+        "a",
+    );
+    let switches = chain(
+        |at| {
+            format!(
+                "n switch {{ {at} => {}, _ => ",
+                if at % 2 == 0 { "a" } else { "b" }
+            )
+        },
+        "a",
+    ) + &" }".repeat(80);
+    let source = format!(
+        "struct A {{ public static implicit operator A(B b) => default; }}
+struct B {{ public static implicit operator B(A a) => default; }}
+class C {{ void M(int n, A a, B b) {{ A x = {conditional}; A y = {switches}; string s = \"\" + ({conditional}); }} }}"
+    );
+    assert_errors(LanguageVersion::CSharp9, &source, &[]);
+}
+
+#[test]
+fn a_mixed_group_names_no_method_of_a_type_around_and_has_no_type() {
+    let source = r#"
+using System;
+class O
+{
+    static void F(object a) { }
+    void F(int a) { }
+    static void G(string a) { }
+    void G(string a, int b) { }
+    class N { Action<int> Q() => F; Action<object> R() => F; }
+    void M() { var natural = G; var instance = this.F; }
+}
+"#;
+    assert_errors(
+        LanguageVersion::CSharp14,
+        source,
+        &["CS0120 'F'", "CS8917 'G'"],
+    );
+}
