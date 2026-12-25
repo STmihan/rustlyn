@@ -177,6 +177,15 @@ implements the behaviour.
   destructor has no `MethodImpl` row for `Finalize`; the state machines of `async`
   methods and iterators have other member names, accessibilities and `MethodImpl`
   rows; and `[module: UnverifiableCode]` is not written for `--unsafe`.
+* An iterator that was disposed does not go on: `MoveNext` after `Dispose` is false, in
+  every version of C#, as `csc` has it since the .NET 9 SDK. The `csc` of the .NET 8 SDK
+  and the one in Unity 2022.3, 6000.3 and 6000.6 let it go on where no `finally` is
+  pending: before the first `MoveNext`, and between two `yield`s that are in no `try` with
+  a `finally`. Real code does not seem to depend on it. Of about 63,000 C# files, the
+  corpus's libraries and two large production projects with their packages, 46 places move
+  and dispose one enumerator or stop a coroutine they hold, and the difference changes the
+  result of none. The search was by text, a file at a time, so it does not see an
+  enumerator that another method disposes.
 
 ## Interpreter
 
