@@ -1,0 +1,94 @@
+name: Corpus
+
+# Compiles a pinned corpus of real-world open-source C# libraries with both
+# csc and Rustlyn, verifies the emitted assemblies under the .NET runtime,
+# and compares program output. Runs in parallel with ci.yml.
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  corpus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      FULL_CORPUS: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    steps:
+      - uses: actions/checkout@v4
+      # The version and components are in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-rust
+          cache-workspace-crates: true
+          cache-on-failure: true
+
+      # PR and master runs target .NET 10; nightly and manual runs cover
+      # every supported SDK (8, 9, 10, and 11).
+      - name: Set up .NET 10
+        if: env.FULL_CORPUS != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            10.0.x
+
+      - name: Set up .NET 8, 9, 10, and 11
+        if: env.FULL_CORPUS == 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
+
+      # Submodules are fetched sparsely by setup.py rather than checkout.
+      - uses: actions/checkout@v4
+        with:
+          repository: STmihan/csharp-compiler-corpus
+          ref: 167ef56bfd7119b5907ff29de20d004da04a2b13
+          path: corpus
+
+      - name: Build Rustlyn release examples
+        run: cargo build --release -p rustlyn-semantics --example bind -p rustlyn-emit --example assemble --example build
+
+      - name: Fetch corpus libraries
+        working-directory: corpus
+        run: |
+          if [ "$FULL_CORPUS" = "true" ]; then
+            python3 setup.py
+          else
+            python3 setup.py --skip-large
+          fi
+
+      - name: Run corpus
+        working-directory: corpus
+        run: |
+          if [ "$FULL_CORPUS" = "true" ]; then
+            python3 corpus.py run --net 8,9,10,11 --all --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE"
+          else
+            python3 corpus.py run --net 10 --jobs 2 -- python3 adapters/rustlyn.py "$GITHUB_WORKSPACE"
+          fi
+
+      - name: Upload corpus logs on failure
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-logs-${{ github.event_name }}
+          if-no-files-found: ignore
+          path: |
+            corpus/reports/
+            corpus/out/**/*.log
+            corpus/out/**/verify.txt
+            corpus/out/**/output.txt

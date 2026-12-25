@@ -29,7 +29,9 @@ that each answers before the next one starts working.
    lines on four cores: 512 ms cold, 100 ms from the next launch, 84 ms after saving
    one file, 60 ns per name resolution.
 5. **Decompile.** An assembly's surface from its tables immediately; one method's IL,
-   with resolved names, when asked.
+   with resolved names, when asked. Decompiled assemblies also support Find Usages,
+   Implementations, Hover, and semantic tokens (with decompiled syntax trees cached by
+   weak assembly reference).
 6. **Understand.** The whole project compiled against its real references, and the
    editor's questions about it: where the thing under the cursor is declared (the
    overload a call picked, the member `var` got from its value, a row in an assembly
@@ -51,7 +53,8 @@ MSBuild, hence their minute before the first answer. `project.rs` reads what MSB
 would read itself: `.sln`/`.slnx`, `.csproj` in both formats (references from
 `HintPath`, `DefineConstants`, target framework, old-style `<Compile>`, shared
 `.projitems`), `obj/project.assets.json` with transitive NuGet packages,
-`packs/Microsoft.NETCore.App.Ref` of the installed .NET, and the symbols and
+`packs/Microsoft.NETCore.App.Ref` of the installed .NET (including `%ProgramFiles%\dotnet`
+on Windows when `DOTNET_ROOT` is unset), and the symbols and
 `global using`s the SDK would add for `ImplicitUsings` and `<Using>` (with `Alias`,
 `Static` and `Remove`), including from `Directory.Build.props` and
 `Directory.Build.targets` above an SDK project and what they import through
@@ -66,16 +69,23 @@ it costs an unresolved name, not a broken project.
 
 A Unity project is compiled the way Unity last built it, not the way its `.csproj` files
 say (they lag behind the branch). Assemblies and their files come from
-`.asmdef`/`.asmref`, the predefined `Assembly-CSharp*`, and `Editor` and `Plugins`
-folders; folders ending in `~` are skipped. Each assembly's symbols and references come
-from its `.rsp` in `Library/Bee` (including engine DLLs and plugins that are in no
-project); the language is C# 9. Package scripts from `Library/PackageCache` are compiled
-for the assemblies Unity built; test assemblies without an `.rsp` are not.
+`.asmdef`/`.asmref` (including local packages outside `Packages/` referenced via `file:`
+in `Packages/manifest.json`), the predefined `Assembly-CSharp*`, and `Editor` and
+`Plugins` folders; folders ending in `~` are skipped. A single parallel scan
+(`UnityScan`) walks `Assets/`, `Packages/`, and `Library/PackageCache/`, `.rsp`/`.csproj`
+files are parsed in parallel, and generated-file discovery hashes are persisted in
+`generated-files.bin` (keyed by per-file length and mtime) so project discovery stays
+sub-second even on Windows NTFS. Each assembly's symbols and references come from its
+`.rsp` in `Library/Bee` (including engine DLLs and plugins that are in no project); the
+language is C# 9. Package scripts from `Library/PackageCache` are compiled for the
+assemblies Unity built; test assemblies without an `.rsp` are not.
 
 It is all one compilation, but each assembly sees only what it references: other
 projects; `internal` members of references only through `[InternalsVisibleTo]` (the
-assembly name compared case-insensitively, as in .NET); of two DLLs with the same type,
-the one in its `.rsp` (Burst carries its own copy of Cecil next to the shared one). A
+assembly name compared case-insensitively, as in .NET, without triggering false `CS0433`
+ambiguities in assemblies that cannot see the internal type); of two DLLs with the same
+type, the one in its `.rsp` (Burst carries its own copy of Cecil next to the shared
+one). A
 type with the same name in two projects is not a duplicate. Unity's built copy of an
 assembly (`Library/ScriptAssemblies/*.dll`) that is compiled here from source is not
 treated as a reference. Warnings follow `-warn:`/`-nowarn:` from the `.rsp` or the
@@ -100,18 +110,26 @@ it, and something declared only there cannot be renamed, as in Roslyn. Freshness
 Unity's: new generated code appears after Unity recompiles scripts.
 
 Not every Unity leaves that output (2022.3 writes neither), and Unity deletes `Temp/`
-when it quits. For an assembly with no generated code on disk a compile runs
-**generators of its own** ([`rustlyn_ide::generators`](../crates/rustlyn-ide/src/generators.rs)):
-a `SourceGenerator` reads the parsed files of the compilation and returns source for an
-assembly, compiled with the rest under `obj/rustlyn-generated/<assembly>/<generator>/`
-(paths nothing writes; `rln_is_generated` is true for them). A session starts with
-`Generators::builtin()`, an emulation of Morpeh's generator: `[EcsComponent]` structs get
-their component interface and `GetStash`, `[IncludeStash]` types their stash fields,
-`[MonoProvider]` classes their provider members. A host replaces the list with
-`Session::set_generators`: `Folder` reads generated code a build wrote before
-(`<dir>/<assembly>/**.cs`, the layout of `Temp/GeneratedCode` and of `csc
--generatedfilesout:` run per assembly) and stands for every generator of the assemblies
-it has; generators for the host's own project come after it.
+when it quits. There are two ways to cover those assemblies:
+
+* **Out-of-process Roslyn source generators (`tools/genhost`):** `rustlyn-lsp` drives
+  the .NET 8 [`rustlyn-genhost`](../tools/genhost/README.md) sidecar, which executes the
+  project's real Roslyn `ISourceGenerator`/`IIncrementalGenerator` DLLs from Unity
+  `.rsp` files or SDK `.csproj`/`obj/project.assets.json` and feeds the generated `.cs`
+  output into `Session` via `Folder` (see [lsp.md](lsp.md)).
+* **Built-in / host generators ([`rustlyn_ide::generators`](../crates/rustlyn-ide/src/generators.rs)):**
+  for an assembly with no generated code on disk (or when `rustlyn-genhost` is not
+  configured), a `SourceGenerator` reads the parsed files of the compilation and returns
+  source for an assembly, compiled with the rest under
+  `obj/rustlyn-generated/<assembly>/<generator>/` (paths nothing writes;
+  `rln_is_generated` is true for them). A session starts with `Generators::builtin()`,
+  an emulation of Morpeh's generator: `[EcsComponent]` structs get their component
+  interface and `GetStash`, `[IncludeStash]` types their stash fields, `[MonoProvider]`
+  classes their provider members. A host replaces the list with `Session::set_generators`:
+  `Folder` reads generated code a build wrote before (`<dir>/<assembly>/**.cs`, the
+  layout of `Temp/GeneratedCode` and of `csc -generatedfilesout:` run per assembly) and
+  stands for every generator of the assemblies it has; generators for the host's own
+  project come after it.
 
 ```rust
 session.set_generators(
@@ -124,13 +142,22 @@ session.set_generators(
 
 ## The compilation
 
-**One compilation per project**, declarations without bodies, built in the background
-and replaced whole; trees of unchanged files carry over as they are. Bodies are bound on
-demand, one at a time, and kept in a cache: a question about the method under the cursor
-binds it once. For this `Compilation` is shared between threads (its caches are behind
-locks, not in `RefCell`), and find references runs on all cores: first by spelling
-(cheap, and discards almost everything), then binding only the bodies where the word
-was found.
+**One compilation per project**, declarations without bodies, built in the background.
+Edits inside method bodies reuse the compilation incrementally via
+`Compilation::with_trees_replaced` (even on lazy or snapshot-reloaded compilations,
+without parsing untouched files); declaration changes rebuild with unchanged trees
+reused. On large projects (> 64 files without in-process source generators), cold
+parsing streams through a bounded 128-tree window and releases parsed syntax trees into
+an on-demand lazy cache (a sharded LRU of 16 × 32 = 512 trees in `Trees`) to keep peak
+RAM bounded. Bodies are bound on demand, one at a time, and kept in a bounded cache
+(`KEPT_BODIES = 1024`), while bulk scans use a non-caching `scan_view` and ephemeral
+trees so background searches never evict hot interactive state. `Compilation` is shared
+between threads (its caches are behind locks, not in `RefCell`), and find references
+streams results on all cores with assembly-graph pruning and 3-wave affinity ordering
+(high-affinity files, regular files, generated files): first by spelling (cheap, and
+discards almost everything), then binding only the bodies where the word was found.
+Read-only outlines (`Session::outline_text`) can also be computed without mutating open
+documents.
 
 **An edited file** is queried with its current text, while the compilation is from the
 last save. `Speculation` maps one onto the other: between edits the text is the same,
@@ -175,16 +202,20 @@ not in the sources. To run it yourself:
 find src -name '*.cs' | cargo run --release -p rustlyn-ide --example semantic -- <project root>
 ```
 
-**The compilation survives the process.** `rln_save_compilation` writes it to disk: the
-symbol table, indexes, file texts, and what it was built against (the project, assembly
-stamps, the Rustlyn build itself). `rln_load_compilation` reads it back without parsing
-trees: declarations are already in the symbol table, and a file's tree is needed only
-when asked about, at which point it is parsed from the same text under the same symbols,
-hence with the same offsets. The first `rln_compile` after loading checks the project,
-texts and assemblies and, if nothing changed, returns `unchanged` and keeps what was
-loaded. On Roslyn: a 57 MB snapshot, 0.7 s to write, 0.8 s to read instead of 4 s to
-compile, 8 ms to check. A snapshot from a different Rustlyn build is not read: the symbol
-table format is not stable between builds.
+**The compilation survives the process.** `rln_save_compilation` streams it to disk
+through a 1 MiB buffer: the symbol table, indexes, file texts, `source_stamps`, source
+`[Obsolete]` / `[OverloadResolutionPriority]` / derivation maps, extension-block
+metadata references, and what it was built against (the project, assembly stamps, the
+Rustlyn build itself). `rln_load_compilation` streams it back without parsing trees:
+declarations and derivation/obsolete/priority tables are already populated, and a file's
+tree is parsed on demand into the bounded LRU cache under the same symbols, hence with
+the same offsets. The first `rln_compile` after loading validates files in batched
+per-directory metadata checks (`batch_stamps`) and, if nothing changed, returns
+`unchanged` and keeps what was loaded; subsequent body edits can update the reloaded
+compilation incrementally via `with_trees_replaced`. On Roslyn: a 57 MB snapshot, 0.7 s
+to write, 0.8 s to read instead of 4 s to compile, 8 ms to check. A snapshot from a
+different Rustlyn build is not read: the symbol table format is not stable between
+builds.
 
 ## What the editor shows next to the code
 
@@ -305,7 +336,7 @@ syntactic ones work before compilation.
 | Formatting, smart indent | `rln_format_document`, `rln_format_range`, `rln_format_on_type` (`;`, `}`, `{`, newline), `rln_indentation_for_new_line` |
 | Block structure, brace matching, extend selection | `rln_block_structure`, `rln_brace_match`, `rln_selection_ranges` |
 | `///` templates, comment/uncomment | `rln_doc_comment_on_typed`, `rln_doc_comment_on_enter`, `rln_insert_doc_comment`, `rln_toggle_line_comment`, `rln_toggle_block_comment` |
-| Metadata as Source | `rln_assembly_text`, `rln_method_body` |
+| Metadata as Source | `rln_assembly_text`, `rln_method_body` (plus Find Usages, Implementations, Hover, and semantic tokens over decompiled assemblies, and `rustlyn-decompiled://` in `rustlyn-lsp`) |
 
 Where behaviour differs from Roslyn in details, the documentation of the module that
 implements it says so.
@@ -361,10 +392,11 @@ written by hand, because it is read more often than it is edited; it is checked 
 includes the header, links against the real library and calls through it. A test written
 in Rust would only check the library against itself.
 
-The host application this was built for is a native macOS code editor that uses
-Rustlyn for highlighting, outline, the index, assemblies and, through `rln_compile`,
+The C ABI was originally built for a native macOS code editor that uses Rustlyn for
+highlighting, outline, the index, assemblies and, through `rln_compile`,
 `rln_definition_in`, `rln_references` and `rln_completions`, everything it used to ask
-Roslyn's language server for.
+Roslyn's language server for. For editors speaking the Language Server Protocol on
+Windows, Linux, or macOS, see [`rustlyn-lsp`](lsp.md).
 
 ## Hot reload
 

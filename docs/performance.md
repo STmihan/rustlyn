@@ -95,6 +95,30 @@ references, but it does not store trees, and binding needs all of them, so parsi
 (2.7 s of CPU time) would have to happen anyway. The gain would be at most 0.3 s on an
 unchanged corpus and zero on a changed one.
 
+## Large-project IDE & Windows optimizations
+
+For editor sessions and whole-project analyses on large Unity codebases (37k–50k files,
+hundreds of referenced DLLs), several dedicated optimizations keep startup and memory
+bounded:
+
+* **Parallel Windows/Unity discovery (`rustlyn-ide`):** `UnityScan` merges repeated
+  `Assets/`, `Packages/`, and `Library/PackageCache/` walks into one parallel pass using
+  `DirEntry::file_type()`, parses `.rsp`/`.csproj` in parallel, caches generated-file
+  hashes in `generated-files.bin`, and validates unchanged files via batched directory
+  stamps (`batch_stamps`). Measured on a 36,974-source + 12,709-generated-file Unity
+  project on Windows x64 (`--profile fast`): project discovery dropped from 83–109 s to
+  **0.62 s**, cold `Session::compile` from >115 s to **8.7 s**, and warm validation
+  after `load_compilation` to **~0.8 s**.
+* **Streaming parse, lazy CSTs & streaming snapshots (`rustlyn-semantics`, `rustlyn-ide`):**
+  cold compilation on >64-file projects streams parsing through a 128-tree window and
+  drops trees into a sharded LRU (`16 × 32 = 512` trees in `Trees`); snapshots stream
+  through a 1 MiB buffer and persist `source_stamps`, `obsolete`, `priorities`, and
+  `source_derivation` tables; `blast::walk::sources` runs in parallel. Measured on a
+  ~50k-file Unity project (344 DLLs, 276 MB snapshot, Windows x64): `blast::walk::sources`
+  **1.91 s → 0.24 s** (8×), `derive indexes` **2.20 s → 0.28 s** (7.9×),
+  `save_compilation` **2.60 s → 1.40 s**, cold session peak RAM **5.06 GB → 3.58 GB**
+  (−29%), warm `load_compilation` peak RAM **1.34 GB → 1.07 GB** (−21%).
+
 ## Editor numbers
 
 Latency figures for the editor layers (colouring, project index, go to definition, find

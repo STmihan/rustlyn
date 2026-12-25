@@ -4,9 +4,10 @@
 
 ```sh
 cargo build --release
-cargo test --no-fail-fast
+cargo test --all-features --no-fail-fast
 crates/rustlyn-ffi/tests/run.sh   # the C header against the real library
-cargo clippy --all-targets
+dotnet build tools/genhost -c Release
+cargo clippy --all-targets --all-features
 cargo fmt --all
 ```
 
@@ -17,7 +18,10 @@ separate commit, together with whatever the new clippy finds.
 For iterating on the compiler there is a `fast` profile (see the workspace
 [`Cargo.toml`](../Cargo.toml)): optimized enough to run the benchmarks, built several
 times faster than `release`. `cargo build --profile fast -p rustlyn-emit --example build`
-puts the compiler at `target/fast/examples/build`.
+puts the compiler at `target/fast/examples/build`. For faster local `cargo test` runs,
+setting `CARGO_PROFILE_TEST_OPT_LEVEL=1` (as CI does) cuts runtime-bound suites such as
+`against_references`, `rustlyn-ide`, and `rustlyn-analyzer` by 3–5× while keeping
+`debug_assert!` and overflow checks enabled.
 
 ## Tests that need .NET
 
@@ -35,7 +39,29 @@ with `RUSTLYN_ROUNDTRIP=all` they are tried too, and fixed ones report
 `ROUNDTRIP-FIXED` so they can be removed from the list.
 
 `RUSTLYN_FRAMEWORK` names a shared framework directory for the tests (and the
-decompiler) that read real assemblies.
+decompiler) that read real assemblies. On Windows, framework discovery also checks
+`%ProgramFiles%\dotnet` when `DOTNET_ROOT` is unset.
+
+The `rustlyn-lsp` end-to-end generator tests (`crates/rustlyn-lsp/tests/genhost_e2e.rs`)
+also require a .NET 8+ SDK: they automatically build `tools/genhost` and a sample Roslyn
+incremental generator via `dotnet build`.
+
+## CI workflows
+
+* [`.github/workflows/ci.yml`](../.github/workflows/ci.yml): runs `check` (`cargo fmt`,
+  `cargo clippy --all-targets --all-features` with `-D warnings`, and
+  `cargo test --all-features --no-fail-fast`), `ffi` (`crates/rustlyn-ffi/tests/run.sh`),
+  and `roundtrip` (`RUSTLYN_ROUNDTRIP=1` over `against_references`) in parallel, with
+  `Swatinem/rust-cache` workspace caching, NuGet caching for `tools/genhost` /
+  `rustlyn-lsp`, and `CARGO_PROFILE_TEST_OPT_LEVEL=1`.
+* [`.github/workflows/corpus.yml`](../.github/workflows/corpus.yml): compiles and
+  verifies the pinned external corpus
+  [`STmihan/csharp-compiler-corpus`](https://github.com/STmihan/csharp-compiler-corpus)
+  (22 open-source C# libraries plus `Constructions`) against `csc` in parallel with
+  `ci.yml` — non-large libraries on .NET 10 for PRs and pushes to `master`, and the full
+  corpus (including Roslyn) across .NET 8, 9, 10, and 11 nightly and on manual dispatch.
+* [`.github/workflows/fuzz.yml`](../.github/workflows/fuzz.yml): nightly editor-layer
+  fuzzing.
 
 ## Fuzzing
 
@@ -58,34 +84,45 @@ cargo run --release -p rustlyn-ide --example fuzz -- --replay <out>/findings/<id
 | `RUSTLYN_REQUIRE_DOTNET=1` | fail instead of skipping when no host is found |
 | `RUSTLYN_ROUNDTRIP=1` / `all` | round-trip emitted programs through the decompiler |
 | `RUSTLYN_FRAMEWORK` | shared framework directory for the decompiler and reference tests |
+| `RUSTLYN_GENHOST` | path to the `rustlyn-genhost` executable or DLL for `rustlyn-lsp` |
+| `RUSTLYN_ILASM` | path to `ilasm` for IL-reference tests |
+| `RUSTLYN_DECOMPILE_DEBUG=1` | print intermediate IR stages during decompilation |
+| `RUSTLYN_DECOMPILE_TRACE=1` | trace decompiled methods and nesting depth |
+| `RUSTLYN_BLAST_DEBUG=1` | print panic backtraces in `rustlyn-blast` |
+| `RUSTLYN_REACH_DEBUG=1` | print panic backtraces in `rustlyn-reach` |
+| `RUSTLYN_FAIL_CACHE` | override cache directory for `rustlyn-fail` |
 
-## Harnesses in `tools/`
+## Harnesses and sidecars in `tools/`
 
-Each measures the compiler against something it did not write. They expect inputs
-(Roslyn checkout, .NET SDKs, library sources) under a configurable root; see each
-README.
+Most harnesses measure the compiler against something it did not write (expecting inputs
+such as a Roslyn checkout, .NET SDKs, or library sources under a configurable root);
+`tools/genhost` is the runtime sidecar used by `rustlyn-lsp`. See each README.
 
-| Directory | What it measures |
+| Directory | What it does |
 |---|---|
 | [`tools/bench`](../tools/bench/README.md) | batch compile time, CPU and memory against `csc`, on Roslyn's own sources ([results](performance.md)) |
 | [`tools/cav`](../tools/cav/README.md) | Roslyn's `CompileAndVerify` tests as programs with expected output, built by Rustlyn and run on .NET |
 | [`tools/diag`](../tools/diag/README.md) | Roslyn's `VerifyDiagnostics` tests: does Rustlyn reject wrong programs with the right errors |
+| [`tools/genhost`](../tools/genhost/README.md) | out-of-process .NET 8 Roslyn source generator host driven by `rustlyn-lsp` over NDJSON |
 | [`tools/oss`](../tools/oss/README.md) | open-source libraries compiled from source, then used from small programs |
 | [`tools/selfhost`](../tools/selfhost) | the driver that makes the Roslyn built by Rustlyn compile Roslyn again |
-| [`tools/unity`](../tools/unity) | hot reload into a running Unity editor, and its fuzzing |
+| [`tools/unity`](../tools/unity/README.md) | hot reload into a running Unity editor, and its fuzzing |
 
-## Examples
+## Examples and binaries
 
-Most entry points are examples rather than binaries. The main ones:
+Most compiler entry points are examples; `rustlyn-lsp`, `rustlyn-decompile`, and
+`rustlyn-analyzer` ship binaries. The main ones:
 
-| Crate | Examples |
+| Crate | Binaries & examples |
 |---|---|
 | `rustlyn-syntax` | `dump` (parse tree), `fidelity` (round-trip a corpus), `diverge`, `shapes` |
 | `rustlyn-semantics` | `symbols`, `typecheck`, `typeof`, `bound`, `bind` (corpus sweep), `untyped`, `diagnose`, `load`, `resx`, `constraints`, `redeclare` |
 | `rustlyn-interpret` | `run` |
 | `rustlyn-emit` | `build` (the compiler driver), `assemble` (one assembly from a corpus), `coverage`, `incremental`, `serve`, `mutate` |
 | `rustlyn-metadata` | `dump`, `disasm`, `inspect`, `sweep`, `verify` |
-| `rustlyn-ide` | `semantic`, `save`, `fuzz`, `hot`, `stubs`, plus analysis examples |
-| `rustlyn-decompile` | the `decompile` binary (`cargo run -p rustlyn-decompile -- <assembly.dll>`) |
+| `rustlyn-ide` | `semantic`, `save`, `fuzz`, `hot`, `stubs`, `errors`, `failability`, `morpeh`, `threads` |
+| `rustlyn-decompile` | `decompile` binary (`cargo run -p rustlyn-decompile -- <assembly.dll>`) |
+| `rustlyn-lsp` | `rustlyn-lsp` binary (`cargo run --release -p rustlyn-lsp -- --stdio`) |
+| `rustlyn-analyzer` | `rustlyn-blast`, `rustlyn-reach`, `rustlyn-graph`, `rustlyn-fail` binaries |
 
 Each example's source starts with a comment explaining its arguments.

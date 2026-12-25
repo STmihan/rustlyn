@@ -137,8 +137,8 @@ impl Pass<'_, '_, '_> {
         std::ptr::eq(there.assembly, self.resolver.assembly).then_some(row)
     }
 
-    /// The `TypeDef` row of `<>O`, the class C# 11 caches method-group
-    /// delegates in.
+    /// The `TypeDef` row of `<>O` (or a generic method's `<M>O__…`), the
+    /// class C# 11 caches method-group delegates in.
     fn cache_class_row(&self, ty: &TypeSig) -> Option<u32> {
         let token = match ty {
             TypeSig::Class(token) => *token,
@@ -148,12 +148,12 @@ impl Pass<'_, '_, '_> {
             },
             _ => return None,
         };
-        (token.table() == table::TYPE_DEF
-            && self
-                .resolver
-                .type_def_simple_name(token.row())
-                .starts_with("<>O"))
-        .then_some(token.row())
+        if token.table() != table::TYPE_DEF {
+            return None;
+        }
+        let name = self.resolver.type_def_simple_name(token.row());
+        (name.starts_with("<>O") || (name.starts_with('<') && name.contains(">O__")))
+            .then_some(token.row())
     }
 
     /// The `TypeDef` row of a display class a type names, if it is one.

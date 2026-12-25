@@ -626,6 +626,7 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
 /// may not have what the value's has; the value's type is said.
 fn assigned_receiver(typer: &Typer<'_, '_>, receiver: &mut Box<Expr>) {
     if let Expr::Assign(target, value) = receiver.as_ref()
+        && !matches!(value.as_ref(), Expr::Null)
         && let (Some(variable), Some(assigned)) = (typer.type_of(target), typer.type_of(value))
         // An `out` parameter's is what it refers to.
         && let variable = match variable {

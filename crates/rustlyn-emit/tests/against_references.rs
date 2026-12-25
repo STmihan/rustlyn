@@ -34,6 +34,11 @@ fn find_host() -> Option<PathBuf> {
         let path = PathBuf::from(path);
         return path.exists().then_some(path);
     }
+    let exe = if cfg!(windows) {
+        "dotnet.exe"
+    } else {
+        "dotnet"
+    };
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(root) = std::env::var("DOTNET_ROOT") {
         roots.push(PathBuf::from(root));
@@ -48,51 +53,61 @@ fn find_host() -> Option<PathBuf> {
     // `/opt/homebrew/bin/dotnet`), and the framework is beside the install.
     roots
         .into_iter()
-        .map(|directory| directory.join("dotnet"))
+        .map(|directory| directory.join(exe))
         .find(|candidate| candidate.is_file())
         .map(|candidate| std::fs::canonicalize(&candidate).unwrap_or(candidate))
 }
 
 /// The shared framework the program will be compiled and run against.
-fn framework() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("RUSTLYN_FRAMEWORK") {
-        let path = PathBuf::from(path);
-        return path.is_dir().then_some(path);
-    }
-    let root = host()?.parent()?.to_path_buf();
-    let mut versions: Vec<_> = std::fs::read_dir(root.join("shared/Microsoft.NETCore.App"))
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.is_dir())
-        .collect();
-    // By version, not by text: `10.0.12` is newer than `8.0.31`.
-    versions.sort_by_key(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .map(|name| {
-                name.split(['.', '-'])
-                    .map(|part| part.parse::<u32>().unwrap_or(0))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
-    });
-    versions.pop()
+fn framework() -> Option<&'static Path> {
+    static FRAMEWORK: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    FRAMEWORK
+        .get_or_init(|| {
+            if let Ok(path) = std::env::var("RUSTLYN_FRAMEWORK") {
+                let path = PathBuf::from(path);
+                return path.is_dir().then_some(path);
+            }
+            let root = host()?.parent()?.to_path_buf();
+            let mut versions: Vec<_> = std::fs::read_dir(root.join("shared/Microsoft.NETCore.App"))
+                .ok()?
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.is_dir())
+                .collect();
+            // By version, not by text: `10.0.12` is newer than `8.0.31`.
+            versions.sort_by_key(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| {
+                        name.split(['.', '-'])
+                            .map(|part| part.parse::<u32>().unwrap_or(0))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            });
+            versions.pop()
+        })
+        .as_deref()
 }
 
 /// Everything in the framework, which is what `-r` would have named.
-fn references() -> Option<Vec<Vec<u8>>> {
-    let mut paths: Vec<_> = std::fs::read_dir(framework()?)
-        .ok()?
-        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-        .filter(|path| path.extension().is_some_and(|extension| extension == "dll"))
-        .collect();
-    paths.sort();
-    Some(
-        paths
-            .iter()
-            .filter_map(|path| std::fs::read(path).ok())
-            .collect(),
-    )
+/// Read once per test binary instead of re-reading every framework DLL on every test.
+fn references() -> Option<&'static [Vec<u8>]> {
+    static REFS: std::sync::OnceLock<Option<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    REFS.get_or_init(|| {
+        let mut paths: Vec<_> = std::fs::read_dir(framework()?)
+            .ok()?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|extension| extension == "dll"))
+            .collect();
+        paths.sort();
+        Some(
+            paths
+                .iter()
+                .filter_map(|path| std::fs::read(path).ok())
+                .collect(),
+        )
+    })
+    .as_deref()
 }
 
 /// Runs a program to its end and returns what it printed, or fails the test
@@ -180,13 +195,13 @@ fn check_with_resources(
         println!("note: {name} was skipped; no .NET shared framework was found");
         return;
     };
-    let compilation = compiled(name, source, &bytes);
+    let compilation = compiled(name, source, bytes);
     let emitted = rustlyn_emit::emit_with_resources(&compilation, name, resources)
         .unwrap_or_else(|error| panic!("{name} could not be emitted: {error}"));
     let directory = scratch(name);
     run_emitted(name, &directory, &emitted, expected);
     if resources.is_empty() && std::env::var_os("RUSTLYN_ROUNDTRIP").is_some() {
-        roundtrip(name, &emitted.assembly, &bytes, expected);
+        roundtrip(name, &emitted.assembly, bytes, expected);
     }
 }
 
@@ -241,10 +256,11 @@ fn roundtrip_unlisted(name: &str, assembly: &[u8], bytes: &[Vec<u8>], expected: 
 /// that the program references and runs beside.
 #[track_caller]
 fn check_with_library(name: &str, library: &str, source: &str, expected: &str) {
-    let Some(mut bytes) = references() else {
+    let Some(bytes) = references() else {
         println!("note: {name} was skipped; no .NET shared framework was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let directory = scratch(name);
     let library_name = format!("{name}Library");
     let compilation = compiled(&library_name, library, &bytes);
@@ -10671,7 +10687,7 @@ namespace A.B { class D { static void Main() => System.Console.WriteLine("D"); }
 "#;
     for (main_type, expected) in [("C", "C\n"), ("Program", "Program\n"), ("A.B.D", "D\n")] {
         let name = format!("main_type_{}", main_type.replace('.', "_"));
-        let compilation = compiled(&name, source, &bytes);
+        let compilation = compiled(&name, source, bytes);
         let emitted = rustlyn_emit::emit_with_main_type(&compilation, &name, main_type)
             .unwrap_or_else(|error| panic!("{name} could not be emitted: {error}"));
         let directory = scratch(&name);
@@ -11423,10 +11439,11 @@ fn ilasm() -> Option<PathBuf> {
 /// by `ilasm`: what C# cannot write, such as a `modopt`.
 #[track_caller]
 fn check_with_il_library(name: &str, il: &str, source: &str, expected: &str) {
-    let (Some(mut bytes), Some(ilasm)) = (references(), ilasm()) else {
+    let (Some(bytes), Some(ilasm)) = (references(), ilasm()) else {
         println!("note: {name} was skipped; no .NET shared framework or no ilasm was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let directory = scratch(name);
     let library_name = format!("{name}Library");
     let il_path = directory.join(format!("{library_name}.il"));
@@ -11459,10 +11476,11 @@ fn check_with_aliased_libraries(
     source: &str,
     expected: &str,
 ) {
-    let Some(mut bytes) = references() else {
+    let Some(bytes) = references() else {
         println!("note: {name} was skipped; no .NET shared framework was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let directory = scratch(name);
     // Each library is compiled against the framework alone.
     let framework = bytes.len();
@@ -11591,7 +11609,7 @@ class C
     static void Main() { Console.Write(M(1, __arglist(2, "three"))); }
 }
 "#,
-        &bytes,
+        bytes,
     );
     rustlyn_emit::emit(&compilation, "varargs")
         .unwrap_or_else(|error| panic!("varargs could not be emitted: {error}"));
@@ -17723,10 +17741,11 @@ fn internals_are_seen_by_the_assembly_a_reference_names_its_friend() {
     // An editor's hot patch reaches the game's internal members because the
     // game names the patch in an `[InternalsVisibleTo]`; anyone else does not
     // see them at all.
-    let Some(mut bytes) = references() else {
+    let Some(bytes) = references() else {
         println!("note: the friend test was skipped; no .NET shared framework was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let library = r#"
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Friend")]
 internal class Hidden
@@ -17780,10 +17799,11 @@ fn a_type_two_references_both_declare_is_ambiguous() {
     // have since moved to: a name finds both, and which one it meant cannot
     // be told (CS0433). Taking either made the other's methods refuse it,
     // with a message naming the same type twice.
-    let Some(mut bytes) = references() else {
+    let Some(bytes) = references() else {
         println!("note: the ambiguity test was skipped; no .NET shared framework was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let game = r#"
 namespace Game { public enum TimeFormat { Long, Symbols } public static class Clock { public static int Show(TimeFormat format) => (int)format; } }
 "#;
@@ -18130,7 +18150,7 @@ class Program
     }
 }
 "#;
-    let compilation = compiled(name, source, &bytes);
+    let compilation = compiled(name, source, bytes);
     let (_, emitted, _) = rustlyn_emit::incremental_with(
         &compilation,
         name,
@@ -18183,7 +18203,7 @@ class Program
     }
 }
 "#;
-    let compilation = compiled(name, source, &bytes);
+    let compilation = compiled(name, source, bytes);
     let (_, emitted, _) = rustlyn_emit::incremental_with(
         &compilation,
         name,
@@ -18510,10 +18530,11 @@ fn an_obsolete_member_of_a_reference_is_warned_about() {
     // that is obsolete itself may use them; one with a `DiagnosticId` is
     // reported under that id by Roslyn, which is not done here. The marker
     // a `ref struct` carries against old compilers (`Span<T>`) is none.
-    let Some(mut bytes) = references() else {
+    let Some(bytes) = references() else {
         println!("note: the obsolete test was skipped; no .NET shared framework was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let library = r#"
 namespace Engine
 {
@@ -18938,7 +18959,7 @@ fn diagnosed_with_library(
     library: &str,
     source: &str,
 ) -> Option<Vec<rustlyn_diagnostics::Diagnostic>> {
-    let mut bytes = references()?;
+    let mut bytes = references()?.to_vec();
     let library_name = format!("{name}Library");
     let compilation = compiled(&library_name, library, &bytes);
     let emitted = rustlyn_emit::emit_library(&compilation, &library_name)
@@ -19217,10 +19238,11 @@ class Stranger { void N() { var a = new Base.PrivProt(); } }
 /// `protected internal` types as internal ones, from any class.
 #[test]
 fn a_friend_reaches_a_protected_internal_nested_type_of_a_reference() {
-    let Some(mut bytes) = references() else {
+    let Some(bytes) = references() else {
         println!("note: skipped; no .NET shared framework was found");
         return;
     };
+    let mut bytes = bytes.to_vec();
     let library = r#"
 [assembly: System.Runtime.CompilerServices.InternalsVisibleTo("Friend")]
 public class Base { protected internal class ProtInt { } protected class Prot { } }
@@ -26689,7 +26711,7 @@ fn the_lambdas_and_local_functions_of_one_method_are_emitted_in_time_proportiona
         (0..3)
             .map(|_| {
                 let started = std::time::Instant::now();
-                let compilation = compiled("Timing", source, &bytes);
+                let compilation = compiled("Timing", source, bytes);
                 rustlyn_emit::emit(&compilation, "Timing").expect("emitted");
                 started.elapsed()
             })
@@ -31256,7 +31278,7 @@ fn a_type_with_many_members_is_compiled_in_time_proportional_to_them() {
         (0..runs)
             .map(|_| {
                 let started = std::time::Instant::now();
-                let compilation = compiled("Timing", source, &bytes);
+                let compilation = compiled("Timing", source, bytes);
                 rustlyn_emit::emit(&compilation, "Timing").expect("emitted");
                 started.elapsed()
             })

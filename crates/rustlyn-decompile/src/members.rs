@@ -875,6 +875,15 @@ impl<'a> Writer<'a> {
                 if field_flags & 0x0020 != 0 {
                     text.push_str("readonly ");
                 }
+                if Blob::new(bytes).field_modifiers().is_ok_and(|mods| {
+                    mods.iter().any(|modifier| {
+                        modifier.required
+                            && self.resolver.raw_name(modifier.token).as_deref()
+                                == Some("System.Runtime.CompilerServices.IsVolatile")
+                    })
+                }) {
+                    text.push_str("volatile ");
+                }
             }
             if let Some((element, length)) = self.fixed_buffer(&ty, &generics) {
                 // `fixed float planes[24]`: what C# wrote before it became a
@@ -1022,6 +1031,10 @@ impl<'a> Writer<'a> {
             }
             // The struct a `fixed` buffer is stored as.
             if nested_name.starts_with('<') && nested_name.ends_with(">e__FixedBuffer") {
+                continue;
+            }
+            // C# 14 extension block grouping and marker metadata types.
+            if nested_name.starts_with("<G>$") || nested_name.starts_with("<M>$") {
                 continue;
             }
             if wrote_any {
@@ -1769,7 +1782,12 @@ impl<'a> Writer<'a> {
                 text.push_str(&self.tn_annotated(ty, generics, &mut annotations));
             }
             let _ = write!(text, " {}", escape_name(&names[index]));
-            if flags & 0x1000 != 0
+            if flags & 0x0010 != 0
+                && let Some(token) = param_token
+                && let Some(literal) = self.decimal_constant(token)
+            {
+                let _ = write!(text, " = {literal}");
+            } else if flags & 0x1000 != 0
                 && let Some(token) = param_token
             {
                 match self.resolver.constant_of(token) {

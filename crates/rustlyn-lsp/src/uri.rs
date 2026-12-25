@@ -740,22 +740,22 @@ mod tests {
 
     #[test]
     fn windows_drive_casing_and_percent_encoded_colon() {
-        let a = file_uri_to_path_impl("file:///c%3A/clm/clm-client/Assets/Foo.cs", true)
+        let a = file_uri_to_path_impl("file:///c%3A/proj/game-client/Assets/Foo.cs", true)
             .expect("parses");
-        let b =
-            file_uri_to_path_impl("file:///C:/clm/clm-client/Assets/Foo.cs", true).expect("parses");
-        assert_eq!(a, PathBuf::from(r"C:\clm\clm-client\Assets\Foo.cs"));
+        let b = file_uri_to_path_impl("file:///C:/proj/game-client/Assets/Foo.cs", true)
+            .expect("parses");
+        assert_eq!(a, PathBuf::from(r"C:\proj\game-client\Assets\Foo.cs"));
         assert_eq!(a, b);
 
-        let emitted = path_to_file_uri_string_impl(r"c:\clm\clm-client\Assets\Foo.cs", true);
-        assert_eq!(emitted, "file:///C:/clm/clm-client/Assets/Foo.cs");
+        let emitted = path_to_file_uri_string_impl(r"c:\proj\game-client\Assets\Foo.cs", true);
+        assert_eq!(emitted, "file:///C:/proj/game-client/Assets/Foo.cs");
     }
 
     #[test]
     fn strips_windows_verbatim_prefix() {
         assert_eq!(
-            normalize_path_str(r"\\?\c:\clm\clm-client\", true),
-            PathBuf::from(r"C:\clm\clm-client")
+            normalize_path_str(r"\\?\c:\proj\game-client\", true),
+            PathBuf::from(r"C:\proj\game-client")
         );
         assert_eq!(
             normalize_path_str(r"\\?\UNC\server\share\proj", true),
@@ -783,12 +783,12 @@ mod tests {
 
     #[test]
     fn windows_case_insensitive_relative_path() {
-        let root = PathBuf::from(r"C:\clm\clm-client");
-        let root_key = path_lookup_key_impl(r"C:\clm\clm-client", true);
+        let root = PathBuf::from(r"C:\proj\game-client");
+        let root_key = path_lookup_key_impl(r"C:\proj\game-client", true);
         let rel = relative_to_root_impl(
             &root,
             &root_key,
-            Path::new(r"c:\CLM\CLM-Client\Assets\Scripts\Player.cs"),
+            Path::new(r"c:\PROJ\Game-Client\Assets\Scripts\Player.cs"),
             true,
         )
         .expect("under root");
@@ -834,9 +834,9 @@ mod tests {
         );
 
         let root = if cfg!(windows) {
-            Path::new(r"C:\clm\clm-client")
+            Path::new(r"C:\proj\game-client")
         } else {
-            Path::new("/clm/clm-client")
+            Path::new("/proj/game-client")
         };
         let gen_path = root.join("obj/rustlyn-generated/Assembly-CSharp/Morpeh/Foo.g.cs");
         let gen_uri = vdocs.uri_for_generated(root, &gen_path, || None);

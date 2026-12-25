@@ -256,7 +256,7 @@ namespace App
 
     let mut client = LspClient::spawn(&ws.cache);
 
-    // 1. Initialize handshake with full OpenIDEA/LSP 3.18 capabilities.
+    // 1. Initialize handshake with full LSP 3.17/3.18 capabilities.
     let init = client.request(
         "initialize",
         json!({
@@ -311,7 +311,7 @@ namespace App
     client.notify("initialized", json!({}));
     client.wait_until_quiescent(Duration::from_secs(30));
 
-    // 2. OpenIDEA coveredRoots & coveredFiles commands.
+    // 2. Workspace scope commands (`coveredRoots` & `coveredFiles`).
     let covered_roots = client.request(
         "workspace/executeCommand",
         json!({ "command": "openidea.workspace.coveredRoots", "arguments": [] }),
@@ -1116,7 +1116,7 @@ fn crlf_disk_files_with_lf_client_buffers() {
 
     let root_uri = path_to_file_uri_string(&ws.root);
     let service_uri = path_to_file_uri_string(&service_path);
-    // Simulate CodeMirror / OpenIDEA sending LF-only text for a CRLF disk file.
+    // Simulate an editor client sending LF-only text for a CRLF disk file.
     let service_lf = service_crlf.replace("\r\n", "\n");
     assert!(!service_lf.contains("\r\n"));
 
