@@ -33137,3 +33137,42 @@ class P
          raised\n",
     );
 }
+
+/// The delegate of a static method group is kept only since C# 11. The output is
+/// `csc`'s.
+#[test]
+fn a_static_method_group_makes_its_delegate_anew_before_csharp_11() {
+    use rustlyn_syntax::LanguageVersion;
+    let source = r#"
+using System;
+static class P
+{
+    static void M() { }
+    static Action Get() => M;
+    static Func<T> Default<T>() => Make<T>;
+    static T Make<T>() => default;
+    static void Main() => Console.Write(ReferenceEquals(Get(), Get()) + " " + ReferenceEquals(Default<int>(), Default<int>()));
+}
+"#;
+    check_with_options(
+        "MethodGroupCache9",
+        LanguageVersion::CSharp9,
+        rustlyn_semantics::CompilationOptions::default(),
+        source,
+        "False False",
+    );
+    check_with_options(
+        "MethodGroupCache10",
+        LanguageVersion::CSharp10,
+        rustlyn_semantics::CompilationOptions::default(),
+        source,
+        "False False",
+    );
+    check_with_options(
+        "MethodGroupCache11",
+        LanguageVersion::CSharp11,
+        rustlyn_semantics::CompilationOptions::default(),
+        source,
+        "True True",
+    );
+}

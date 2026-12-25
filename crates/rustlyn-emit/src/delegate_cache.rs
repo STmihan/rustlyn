@@ -15,6 +15,9 @@
 //! * a type parameter of the method the code is in: a class of that method,
 //!   `<M>O__3_0`, which declares the type's parameters and then the method's.
 //!
+//! Before C# 11 nothing is kept, and a program compiled as C# 9 (Unity's) can
+//! see that too: each conversion is an object of its own.
+//!
 //! Not every conversion is cached. Only a method group that names a static
 //! method (or a `static` local function) and was *converted*: `new D(M)` makes
 //! a delegate anew, as does a method group closed over a receiver, which is an
@@ -32,7 +35,7 @@ use rustlyn_semantics::{
 };
 use std::collections::HashMap;
 
-use rustlyn_syntax::SyntaxKind;
+use rustlyn_syntax::{LanguageVersion, SyntaxKind};
 
 use crate::emitter::{EmitError, Emitter, FieldPlan, TypePlan, generic_param_flags};
 use crate::il::Token;
@@ -119,6 +122,13 @@ impl Emitter<'_> {
         next_type: &mut u32,
         next_field: &mut u32,
     ) -> Result<Vec<TypePlan>, EmitError> {
+        if !self
+            .compilation
+            .language_version()
+            .at_least(LanguageVersion::CSharp11)
+        {
+            return Ok(Vec::new());
+        }
         let symbols = self.compilation.symbols();
         let type_parameters = symbols
             .get(symbol)
