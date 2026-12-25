@@ -80,7 +80,10 @@ fn run() -> std::process::ExitCode {
     });
 
     let print = |entry: &CompilationDiagnostic| {
-        let source = compilation.trees()[entry.tree].source();
+        let source = compilation
+            .trees()
+            .source(entry.tree)
+            .expect("a tree of this compilation");
         let lines = mapped_lines(source.text());
         let span = entry.diagnostic.span();
         let position = source.line_position(span.start());

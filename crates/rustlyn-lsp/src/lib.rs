@@ -1,0 +1,182 @@
+//! `rustlyn-lsp`: Language Server Protocol (LSP 3.17/3.18) server for C#
+//! powered by [`rustlyn_ide::Session`].
+
+pub mod caps;
+pub mod cli;
+pub mod docs;
+pub mod genhost;
+pub mod handlers;
+pub mod log;
+pub mod position;
+pub mod scheduler;
+pub mod state;
+pub mod uri;
+pub mod workspace_scan;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use lsp_server::Connection;
+use rustlyn_ide::Session;
+use rustlyn_ide::generators::{Folder, Generators, morpeh::Morpeh};
+use serde_json::Value;
+
+use crate::caps::{ClientCaps, SemanticLegend, initialize_result_json};
+use crate::cli::{CliArgs, resolve_cache_dirs};
+use crate::genhost::discover_genhost_binary;
+use crate::state::ServerState;
+use crate::uri::{VirtualDocs, WorkspacePaths, file_uri_to_path};
+
+/// Runs the LSP server over `stdin`/`stdout`.
+///
+/// # Errors
+///
+/// Returns an error string if the LSP handshake or transport fails.
+pub fn run_stdio(args: CliArgs) -> Result<(), String> {
+    log::init(args.log_level);
+    let (connection, io_threads) = Connection::stdio();
+    run_with_connection(connection, args)?;
+    io_threads
+        .join()
+        .map_err(|e| format!("stdio transport error: {e}"))?;
+    Ok(())
+}
+
+/// Runs the LSP server over an arbitrary [`lsp_server::Connection`] (used by
+/// both `--stdio` and integration tests).
+///
+/// # Errors
+///
+/// Returns an error string if the `initialize` / `initialized` handshake fails.
+pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), String> {
+    let (init_id, raw_params) = connection
+        .initialize_start()
+        .map_err(|e| format!("initialize_start failed: {e}"))?;
+
+    let client_caps = ClientCaps::from_raw_initialize(&raw_params);
+    let legend = SemanticLegend::negotiate(
+        &client_caps.client_token_types,
+        &client_caps.client_token_modifiers,
+    );
+    let init_result = initialize_result_json(&client_caps, &legend);
+
+    connection
+        .initialize_finish(init_id, init_result)
+        .map_err(|e| format!("initialize_finish failed: {e}"))?;
+
+    let root = extract_workspace_root(&raw_params);
+    let paths = WorkspacePaths::new(&root);
+    let (workspace_cache, assembly_cache) =
+        resolve_cache_dirs(args.cache_dir.as_deref(), paths.root());
+
+    log_info!(
+        "starting rustlyn-lsp for workspace '{}' (cache: '{}')",
+        paths.root().display(),
+        workspace_cache.display()
+    );
+
+    let session = Arc::new(Session::new(
+        paths.root(),
+        Some(workspace_cache.clone()),
+        Vec::new(),
+    ));
+    let _ = session.share_assembly_cache(assembly_cache);
+
+    let is_unity_project = paths
+        .root()
+        .join("ProjectSettings")
+        .join("ProjectVersion.txt")
+        .is_file();
+
+    let genhost_setup = if let Some(gen_dir) = args.generated_dir {
+        log_info!(
+            "using external generated-code folder '{}'",
+            gen_dir.display()
+        );
+        session.set_generators(
+            Generators::none()
+                .with(Folder::new(gen_dir))
+                .with(Morpeh::default()),
+        );
+        None
+    } else if is_unity_project {
+        // For Unity workspaces, write real generator output to `<root>/Temp/GeneratedCode/<Assembly>`.
+        // `rustlyn-ide` natively reads `Temp/GeneratedCode` directly into `project.generated`.
+        // When `rustlyn-genhost` is available (or `Temp/GeneratedCode` already has generated `.cs`
+        // files), disable `Generators::builtin()` (`Morpeh`) so `Semantic::build` takes its fast
+        // streaming `ParseQueue` + `with_trees_replaced` path instead of materializing every
+        // `SyntaxTree` in memory on every incremental compile.
+        let gen_output_dir = paths.root().join("Temp").join("GeneratedCode");
+        let has_genhost = discover_genhost_binary(args.genhost.as_deref()).is_some();
+        if has_genhost || dir_has_cs_files(&gen_output_dir) {
+            session.set_generators(Generators::none());
+        }
+        Some((gen_output_dir, args.genhost))
+    } else {
+        let gen_cache_dir = workspace_cache.join("generated");
+        session.set_generators(
+            Generators::none()
+                .with(Folder::new(gen_cache_dir.clone()))
+                .with(Morpeh::default()),
+        );
+        Some((gen_cache_dir, args.genhost))
+    };
+
+    let virtual_docs = VirtualDocs::new(client_caps.text_document_content, &workspace_cache);
+    let state = Arc::new(ServerState::new(
+        session,
+        paths,
+        virtual_docs,
+        client_caps,
+        legend,
+    ));
+
+    scheduler::run_event_loop(connection, state, genhost_setup);
+    Ok(())
+}
+
+fn extract_workspace_root(raw_params: &Value) -> PathBuf {
+    if let Some(uri) = raw_params
+        .pointer("/workspaceFolders/0/uri")
+        .and_then(Value::as_str)
+        && let Some(path) = file_uri_to_path(uri)
+    {
+        return path;
+    }
+    if let Some(uri) = raw_params.get("rootUri").and_then(Value::as_str)
+        && let Some(path) = file_uri_to_path(uri)
+    {
+        return path;
+    }
+    if let Some(root_path) = raw_params
+        .get("rootPath")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(root_path);
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// Returns `true` if `dir` exists and contains at least one `.cs` file (up to 4 levels deep).
+fn dir_has_cs_files(dir: &std::path::Path) -> bool {
+    fn walk(path: &std::path::Path, depth: usize) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cs")) {
+                return true;
+            }
+            if p.is_dir() && walk(&p, depth + 1) {
+                return true;
+            }
+        }
+        false
+    }
+    dir.is_dir() && walk(dir, 0)
+}

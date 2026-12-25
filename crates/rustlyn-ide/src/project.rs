@@ -3169,6 +3169,45 @@ mod tests {
         script
     }
 
+    /// A package outside `Packages/`, which the manifest names by `file:`:
+    /// its assembly is one of the project's, and its scripts are that
+    /// assembly's.
+    #[test]
+    fn a_local_package_outside_the_packages_folder_is_an_assembly() {
+        let dir = TempDir::new("localpackage");
+        dir.write(
+            "ProjectSettings/ProjectVersion.txt",
+            "m_EditorVersion: 6000.0.0f1\n",
+        );
+        dir.write("Assets/Player.cs", "class Player { }\n");
+        dir.write(
+            "Packages/manifest.json",
+            r#"{ "dependencies": { "com.unity.ugui": "file:../CustomPackages/com.unity.ugui" } }"#,
+        );
+        dir.write(
+            "CustomPackages/com.unity.ugui/Runtime/UnityEngine.UI.asmdef",
+            r#"{ "name": "UnityEngine.UI" }"#,
+        );
+        let button = dir.write(
+            "CustomPackages/com.unity.ugui/Runtime/Button.cs",
+            "namespace UnityEngine.UI { public class Button { } }\n",
+        );
+        dir.write(
+            "Library/Bee/artifacts/1900b0aE.dag/UnityEngine.UI.rsp",
+            "-target:library\n",
+        );
+        let project = Project::discover(&dir.0, &[]);
+        let index = project
+            .assemblies
+            .iter()
+            .position(|name| name == "UnityEngine.UI");
+        assert!(index.is_some(), "{:?}", project.assemblies);
+        assert_eq!(
+            project.owners_of(&[button.as_path()]),
+            [u16::try_from(index.unwrap_or_default()).unwrap_or(u16::MAX)]
+        );
+    }
+
     #[test]
     fn what_unity_generators_wrote_is_compiled_once_and_known_as_generated() {
         let dir = TempDir::new("generated");
@@ -3944,45 +3983,6 @@ mod tests {
         assert_eq!(
             project.owners_of(&[a.as_path(), b.as_path(), c.as_path()]),
             vec![0, 2, u16::MAX]
-        );
-    }
-
-    /// A package outside `Packages/`, which the manifest names by `file:`:
-    /// its assembly is one of the project's, and its scripts are that
-    /// assembly's.
-    #[test]
-    fn a_local_package_outside_the_packages_folder_is_an_assembly() {
-        let dir = TempDir::new("localpackage");
-        dir.write(
-            "ProjectSettings/ProjectVersion.txt",
-            "m_EditorVersion: 6000.0.0f1\n",
-        );
-        dir.write("Assets/Player.cs", "class Player { }\n");
-        dir.write(
-            "Packages/manifest.json",
-            r#"{ "dependencies": { "com.unity.ugui": "file:../CustomPackages/com.unity.ugui" } }"#,
-        );
-        dir.write(
-            "CustomPackages/com.unity.ugui/Runtime/UnityEngine.UI.asmdef",
-            r#"{ "name": "UnityEngine.UI" }"#,
-        );
-        let button = dir.write(
-            "CustomPackages/com.unity.ugui/Runtime/Button.cs",
-            "namespace UnityEngine.UI { public class Button { } }\n",
-        );
-        dir.write(
-            "Library/Bee/artifacts/1900b0aE.dag/UnityEngine.UI.rsp",
-            "-target:library\n",
-        );
-        let project = Project::discover(&dir.0, &[]);
-        let index = project
-            .assemblies
-            .iter()
-            .position(|name| name == "UnityEngine.UI");
-        assert!(index.is_some(), "{:?}", project.assemblies);
-        assert_eq!(
-            project.owners_of(&[button.as_path()]),
-            [u16::try_from(index.unwrap_or_default()).unwrap_or(u16::MAX)]
         );
     }
 }

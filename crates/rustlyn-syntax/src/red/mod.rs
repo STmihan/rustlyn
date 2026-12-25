@@ -138,6 +138,12 @@ impl SyntaxTree {
     pub fn text(&self) -> String {
         self.root().full_text()
     }
+
+    /// Whether `self` and `other` share the exact same parsed green tree.
+    #[must_use]
+    pub fn same_green(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.green, &other.green)
+    }
 }
 
 /// An interior node, positioned in a file.

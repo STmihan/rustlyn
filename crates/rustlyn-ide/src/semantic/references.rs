@@ -17,8 +17,9 @@
 //! of one file and the reference counts over declarations, so it lives here
 //! and they use it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use rustlyn_semantics::{
     BoundSymbol, MethodKind, Modifiers, SemanticModel, SymbolId, SymbolKind, Type, TypeKind,
@@ -27,7 +28,10 @@ use rustlyn_syntax::{SyntaxKind, SyntaxNode, SyntaxToken};
 use rustlyn_text::TextSpan;
 
 use super::implicit::UseKind;
-use super::{Resolved, Semantic, View, attribute_stem, contains_word, names_declaration, parallel};
+use super::{
+    Resolved, Semantic, View, attribute_stem, contains_word, names_declaration, parallel,
+    parallel_for_each,
+};
 
 /// How a reference touches what it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -81,67 +85,16 @@ impl Semantic {
         offset: u32,
         text: Option<&str>,
     ) -> Option<(String, Vec<Reference>)> {
-        let tree = self.tree_index(path)?;
-        let mut view = self.view_of(path, text)?;
-        let token = view.name_token_at(offset)?;
-        let target = view.resolve_use(&token)?;
-        let word = token.value_text().to_string();
-
-        let (name, targets) = match &target {
-            Resolved::Symbol(symbol) => (
-                self.search_name(*symbol),
-                self.cascade(*symbol)
-                    .into_iter()
-                    .map(Resolved::Symbol)
-                    .collect::<Vec<_>>(),
-            ),
-            Resolved::Local { name, .. } => (name.clone(), vec![target.clone()]),
-        };
-        let creations = targets.iter().any(|target| self.is_made_by_new(target));
-        let names: HashSet<String> = std::iter::once(name.clone()).collect();
-
-        // A local cannot be named outside the body that declared it, and the
-        // file being edited is searched as it is now.
-        let mut found: Vec<Reference> = Vec::new();
-        let local = matches!(target, Resolved::Local { .. });
-        if local || view.speculation.is_some() {
-            let here = view.root.full_text();
-            found.extend(view.references_to(&names, creations, &targets, path, &here));
-        }
-        if !local {
-            let candidates: Vec<usize> = self
-                .paths
-                .keys()
-                .copied()
-                .filter(|&other| other != tree || view.speculation.is_none())
-                .collect();
-            let per_file = parallel(candidates.len(), |index| {
-                let tree = candidates[index];
-                let Some(text) = self.compilation.trees().source(tree).map(|s| s.text()) else {
-                    return Vec::new();
-                };
-                if !mentions(text, &name, creations) {
-                    return Vec::new();
-                }
-                let Some(mut view) = self.view(tree) else {
-                    return Vec::new();
-                };
-                let path = self.paths[&tree].clone();
-                view.references_to(&names, creations, &targets, &path, text)
-            });
-            found.extend(per_file.into_iter().flatten());
-        }
-        // An indexer is used by its brackets, with no name to search for.
-        if !local {
-            let indexers: Vec<SymbolId> = targets
-                .iter()
-                .filter_map(|target| match target {
-                    Resolved::Symbol(symbol) if self.is_indexer(*symbol) => Some(*symbol),
-                    _ => None,
-                })
-                .collect();
-            found.extend(self.indexer_references(&indexers));
-        }
+        let collected = Mutex::new(Vec::new());
+        let word = self.references_detailed_streaming(path, offset, text, &|| false, &|batch| {
+            collected
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .extend_from_slice(batch);
+        })?;
+        let mut found = collected
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         found.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
@@ -149,6 +102,340 @@ impl Semantic {
         });
         found.dedup_by(|a, b| a.path == b.path && a.span == b.span);
         Some((word, found))
+    }
+
+    /// Streams references to what is at `offset` in non-empty, duplicate-free
+    /// batches as files finish scanning, stopping early once `cancel` returns
+    /// true.
+    ///
+    /// Files are scanned in UX priority order: the open file first, then
+    /// regular project files, and generated files last.
+    #[must_use]
+    pub fn references_detailed_streaming(
+        &self,
+        path: &Path,
+        offset: u32,
+        text: Option<&str>,
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[Reference]) + Sync),
+    ) -> Option<String> {
+        self.references_detailed_streaming_with_generated(path, offset, text, &[], cancel, on_batch)
+    }
+
+    pub(crate) fn references_detailed_streaming_with_generated(
+        &self,
+        path: &Path,
+        offset: u32,
+        text: Option<&str>,
+        generated_folders: &[PathBuf],
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[Reference]) + Sync),
+    ) -> Option<String> {
+        let tree = self.tree_index(path)?;
+        let mut view = self.view_of(path, text)?;
+        let token = view.name_token_at(offset)?;
+        let target = view.resolve_use(&token)?;
+        let word = token.value_text().to_string();
+        if cancel() {
+            return Some(word);
+        }
+
+        match target {
+            Resolved::Local { ref name, .. } => {
+                let names: HashSet<String> = std::iter::once(name.clone()).collect();
+                let targets = [target];
+                let here = view.root.full_text();
+                let mut batch = view.references_to(&names, false, &targets, path, &here);
+                batch.sort_by_key(|reference| reference.span.start());
+                batch.dedup_by(|a, b| a.span == b.span);
+                if !batch.is_empty() && !cancel() {
+                    on_batch(&batch);
+                }
+                Some(word)
+            }
+            Resolved::Symbol(symbol) => {
+                self.references_of_symbol_streaming_with_generated(
+                    symbol,
+                    Some((path, tree, view)),
+                    generated_folders,
+                    cancel,
+                    on_batch,
+                );
+                Some(word)
+            }
+        }
+    }
+
+    /// Streams every reference to an already-resolved `symbol` across the
+    /// project in non-empty, duplicate-free batches, stopping early once
+    /// `cancel` returns true.
+    ///
+    /// Regular project files are scanned before generated files.
+    pub fn references_of_symbol_streaming(
+        &self,
+        symbol: SymbolId,
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[Reference]) + Sync),
+    ) {
+        self.references_of_symbol_streaming_with_generated(symbol, None, &[], cancel, on_batch);
+    }
+
+    pub(crate) fn references_of_symbol_streaming_with_generated(
+        &self,
+        symbol: SymbolId,
+        open_file: Option<(&Path, usize, View<'_>)>,
+        generated_folders: &[PathBuf],
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[Reference]) + Sync),
+    ) {
+        if cancel() {
+            return;
+        }
+        // A `private` non-explicit member in a metadata assembly cannot be
+        // referenced from any source file in the project.
+        if self.compilation.is_from_metadata(symbol) {
+            let info = self.compilation.symbols().get(symbol);
+            if info.accessibility == rustlyn_semantics::Accessibility::Private
+                && !info.name.contains('.')
+            {
+                return;
+            }
+        }
+
+        let name = self.search_name(symbol);
+        let target_symbols = self.cascade(symbol);
+        let targets: Vec<Resolved> = target_symbols
+            .iter()
+            .copied()
+            .map(Resolved::Symbol)
+            .collect();
+        if cancel() {
+            return;
+        }
+        let creations = targets.iter().any(|target| self.is_made_by_new(target));
+        let names: HashSet<String> = std::iter::once(name.clone()).collect();
+
+        let indexers: Vec<SymbolId> = targets
+            .iter()
+            .filter_map(|target| match target {
+                Resolved::Symbol(id) if self.is_indexer(*id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        let emitted = (!indexers.is_empty()).then(|| Mutex::new(HashSet::new()));
+        let emit_file_batch = |mut batch: Vec<Reference>| {
+            if batch.is_empty() || cancel() {
+                return;
+            }
+            batch.sort_by_key(|reference| reference.span.start());
+            batch.dedup_by(|a, b| a.span == b.span);
+            if let Some(seen) = &emitted {
+                let mut seen = seen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                batch.retain(|reference| seen.insert((reference.path.clone(), reference.span)));
+            }
+            if !batch.is_empty() && !cancel() {
+                on_batch(&batch);
+            }
+        };
+
+        let scoped = match targets.as_slice() {
+            [Resolved::Symbol(id)] => self.private_scope_trees(*id),
+            _ => None,
+        };
+
+        // Phase 1: current open file first (when triggered from a source file).
+        let open_path_buf = open_file.as_ref().map(|(path, _, _)| path.to_path_buf());
+        let open_tree = if let Some((path, tree, mut view)) = open_file {
+            let search_open_file = scoped.as_ref().is_none_or(|trees| trees.contains(&tree));
+            if search_open_file {
+                if view.speculation.is_some() {
+                    let here = view.root.full_text();
+                    emit_file_batch(view.references_to(&names, creations, &targets, path, &here));
+                } else if let Some(source) = self.compilation.trees().source(tree)
+                    && mentions(source.text(), &name, creations)
+                {
+                    emit_file_batch(view.references_to(
+                        &names,
+                        creations,
+                        &targets,
+                        path,
+                        source.text(),
+                    ));
+                }
+            }
+            drop(view);
+            Some(tree)
+        } else {
+            None
+        };
+
+        if cancel() {
+            return;
+        }
+
+        // Prune to assemblies that can transitively reference the target
+        // symbols (lossless for source targets with known assembly graph).
+        let reachable = self.compilation.reachable_assemblies(&target_symbols);
+        let raw_candidates: Vec<usize> = match scoped {
+            Some(trees) => trees
+                .into_iter()
+                .filter(|&other| Some(other) != open_tree)
+                .collect(),
+            None => self
+                .paths
+                .keys()
+                .copied()
+                .filter(|&other| {
+                    Some(other) != open_tree
+                        && reachable.as_ref().is_none_or(|allowed| {
+                            self.compilation.tree_in_assemblies(other, allowed)
+                        })
+                })
+                .collect(),
+        };
+
+        // High-affinity hints for Wave 1: enclosing type names (e.g.
+        // `ElementId` when searching `ElementId.Value`) and the declaration's
+        // folder / feature folder.
+        let symbols = self.compilation.symbols();
+        let mut container_names: Vec<String> = Vec::new();
+        let mut affinity_dirs: Vec<PathBuf> = Vec::new();
+        for &target_id in &target_symbols {
+            let info = symbols.get(target_id);
+            if let Some(container) = info.container {
+                let owner = symbols.get(container);
+                if owner.kind == SymbolKind::NamedType
+                    && !owner.name.is_empty()
+                    && !container_names.contains(&owner.name)
+                {
+                    container_names.push(owner.name.clone());
+                }
+            }
+            for loc in &info.locations {
+                if let Some(decl_path) = self.paths.get(&loc.tree) {
+                    push_affinity_dirs(decl_path, &mut affinity_dirs);
+                }
+            }
+        }
+        if let Some(open_path) = &open_path_buf {
+            push_affinity_dirs(open_path, &mut affinity_dirs);
+        }
+
+        // Fast parallel text prefilter (no CST parsing) classifying matching
+        // files into 3 UX waves:
+        //   Wave 1: regular files mentioning a container type or in the same feature folder
+        //   Wave 2: all other regular files in reachable assemblies
+        //   Wave 3: generated files (`Temp/GeneratedCode`, `.gen.cs`, `.g.cs`)
+        #[derive(Clone, Copy)]
+        enum Wave {
+            Skip,
+            HighAffinity,
+            Regular,
+            Generated,
+        }
+        let classify_one = |index: usize| -> Wave {
+            if cancel() {
+                return Wave::Skip;
+            }
+            let other = raw_candidates[index];
+            let Some(source_text) = self.compilation.trees().source(other).map(|s| s.text()) else {
+                return Wave::Skip;
+            };
+            if !mentions(source_text, &name, creations) {
+                return Wave::Skip;
+            }
+            let other_path = &self.paths[&other];
+            if self.is_generated(other_path)
+                || crate::project::is_generated(generated_folders, other_path)
+                || path_looks_generated(other_path)
+            {
+                return Wave::Generated;
+            }
+            let mentions_container = container_names
+                .iter()
+                .any(|container| contains_word(source_text, container));
+            let in_affinity_dir = affinity_dirs.iter().any(|dir| other_path.starts_with(dir));
+            if mentions_container || in_affinity_dir {
+                Wave::HighAffinity
+            } else {
+                Wave::Regular
+            }
+        };
+        let classified: Vec<Wave> = if raw_candidates.len() >= 256 {
+            parallel(raw_candidates.len(), classify_one)
+        } else {
+            (0..raw_candidates.len()).map(classify_one).collect()
+        };
+        if cancel() {
+            return;
+        }
+
+        let mut wave_high = Vec::new();
+        let mut wave_regular = Vec::new();
+        let mut wave_generated = Vec::new();
+        for (other, wave) in raw_candidates.into_iter().zip(classified) {
+            match wave {
+                Wave::Skip => {}
+                Wave::HighAffinity => wave_high.push(other),
+                Wave::Regular => wave_regular.push(other),
+                Wave::Generated => wave_generated.push(other),
+            }
+        }
+        wave_high.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
+        wave_regular.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
+        wave_generated.sort_by(|a, b| self.paths[a].cmp(&self.paths[b]));
+
+        // Run each wave in parallel to completion before starting the next so
+        // every CPU core focuses on high-affinity files first.
+        for wave in [&wave_high, &wave_regular, &wave_generated] {
+            if cancel() {
+                break;
+            }
+            if wave.is_empty() {
+                continue;
+            }
+            parallel_for_each(wave.len(), cancel, |index| {
+                if cancel() {
+                    return;
+                }
+                let other = wave[index];
+                let Some(source_text) = self.compilation.trees().source(other).map(|s| s.text())
+                else {
+                    return;
+                };
+                let Some(mut scan) = self.scan_view(other) else {
+                    return;
+                };
+                let other_path = self.paths[&other].clone();
+                let batch =
+                    scan.references_to(&names, creations, &targets, &other_path, source_text);
+                emit_file_batch(batch);
+            });
+        }
+
+        // Phase 4: indexer bracket accesses (`x[i]`), with no name to search for.
+        if !indexers.is_empty() && !cancel() {
+            let mut extra = self.indexer_references(&indexers, cancel);
+            if !extra.is_empty() && !cancel() {
+                extra.sort_by(|a, b| {
+                    a.path
+                        .cmp(&b.path)
+                        .then(a.span.start().cmp(&b.span.start()))
+                });
+                extra.dedup_by(|a, b| a.path == b.path && a.span == b.span);
+                if let Some(seen) = &emitted {
+                    let mut seen = seen
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    extra.retain(|reference| seen.insert((reference.path.clone(), reference.span)));
+                }
+                if !extra.is_empty() && !cancel() {
+                    on_batch(&extra);
+                }
+            }
+        }
     }
 
     /// Whether `symbol` is an indexer.
@@ -162,21 +449,31 @@ impl Semantic {
 
     /// The `x[i]` of the project that run one of `indexers`, as references:
     /// read, or written when assigned.
-    fn indexer_references(&self, indexers: &[SymbolId]) -> Vec<Reference> {
-        if indexers.is_empty() {
+    fn indexer_references(
+        &self,
+        indexers: &[SymbolId],
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Vec<Reference> {
+        if indexers.is_empty() || cancel() {
             return Vec::new();
         }
         let mut found = Vec::new();
         for symbol in indexers {
+            if cancel() {
+                break;
+            }
             let Some(container) = self.compilation.symbols().get(*symbol).container else {
                 continue;
             };
             let index = self.implicit_index(super::implicit::construct::INDEX, container);
             for used in index.by_symbol.get(symbol).into_iter().flatten() {
+                if cancel() {
+                    break;
+                }
                 let (Some(path), Some(source), Some(view)) = (
                     self.paths.get(&used.tree),
                     self.compilation.trees().source(used.tree),
-                    self.view(used.tree),
+                    self.scan_view(used.tree),
                 ) else {
                     continue;
                 };
@@ -203,17 +500,14 @@ impl Semantic {
     /// interface member is asking about the interface member, and so about
     /// every other implementation of it.
     pub(super) fn cascade(&self, symbol: SymbolId) -> Vec<SymbolId> {
-        self.cascade_where(symbol, &mut None, &|_| true)
+        self.cascade_where(symbol, &|_| true)
     }
 
     /// [`Semantic::cascade`] through the members `keep` lets in only: one
-    /// it turns away is neither in the answer nor looked past. `derived` is
-    /// worked out on the first member that can have overrides, and kept for
-    /// the next question.
+    /// it turns away is neither in the answer nor looked past.
     pub(super) fn cascade_where(
         &self,
         symbol: SymbolId,
-        derived: &mut Option<Derived>,
         keep: &dyn Fn(SymbolId) -> bool,
     ) -> Vec<SymbolId> {
         let mut related = vec![symbol];
@@ -221,7 +515,7 @@ impl Semantic {
         // A hierarchy is small; the bound is against a cycle the binder
         // might produce in broken code.
         while next < related.len() && related.len() < 256 {
-            for found in self.cascade_once(related[next], derived) {
+            for found in self.cascade_once(related[next]) {
                 if keep(found) && !related.contains(&found) {
                     related.push(found);
                 }
@@ -234,7 +528,7 @@ impl Semantic {
     /// One step of [`Semantic::cascade`]: a member, what it overrides or
     /// implements, and — when it can be — what overrides or implements it
     /// in the project.
-    fn cascade_once(&self, symbol: SymbolId, derived: &mut Option<Derived>) -> Vec<SymbolId> {
+    fn cascade_once(&self, symbol: SymbolId) -> Vec<SymbolId> {
         let symbols = self.compilation.symbols();
         let found = symbols.get(symbol);
         let mut related = vec![symbol];
@@ -286,8 +580,7 @@ impl Semantic {
             || found.modifiers.contains(Modifiers::ABSTRACT)
             || found.modifiers.contains(Modifiers::OVERRIDE);
         if overridable {
-            let derived = derived.get_or_insert_with(|| Derived::new(self, &model));
-            for &ty in derived.from(container) {
+            for ty in self.derived(container, true) {
                 related.extend(symbols.get(ty).members.iter().copied().filter(|&member| {
                     same_member(member)
                         && (in_interface
@@ -372,6 +665,50 @@ pub(super) fn same(semantic: &Semantic, resolved: &Resolved, target: &Resolved) 
         (Resolved::Local { span: a, .. }, Resolved::Local { span: b, .. }) => a == b,
         _ => false,
     }
+}
+
+/// Records a declaration file's folder (and its parent feature folder when
+/// it is not a broad root like `Assets`, `Scripts`, `src`, or `Runtime`) as
+/// high-affinity directories for Wave 1 prioritization.
+fn push_affinity_dirs(path: &Path, dirs: &mut Vec<PathBuf>) {
+    let is_broad_root = |dir: &Path| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "assets" | "scripts" | "runtime" | "editor" | "src" | "source" | "packages"
+                )
+            })
+    };
+    if let Some(parent) = path.parent() {
+        let target = parent
+            .parent()
+            .filter(|grand| grand.parent().is_some() && !is_broad_root(grand))
+            .unwrap_or(parent);
+        let buf = target.to_path_buf();
+        if !dirs.contains(&buf) {
+            dirs.push(buf);
+        }
+    }
+}
+
+/// Heuristic for prioritizing regular source files ahead of generated code
+/// even when no explicit generated-folder list is provided. Never excludes
+/// files — only moves generated outputs to the tail of the streaming order.
+fn path_looks_generated(path: &Path) -> bool {
+    if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".g.cs") || lower.ends_with(".gen.cs") {
+            return true;
+        }
+    }
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|part| part.eq_ignore_ascii_case("GeneratedCode"))
+    })
 }
 
 /// Whether a file's text can hold a use: the word, an attribute written
@@ -1038,36 +1375,6 @@ pub(super) fn short_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
-/// The types of the project that derive from each type or implement it,
-/// all the way down: where the overrides and implementations of a member
-/// can be. One walk over the project's types answers it for every member a
-/// question cascades from, rather than one walk per member.
-#[derive(Debug, Default)]
-pub(super) struct Derived {
-    by_base: HashMap<SymbolId, Vec<SymbolId>>,
-}
-
-impl Derived {
-    fn new(semantic: &Semantic, model: &SemanticModel<'_>) -> Self {
-        let mut by_base: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
-        for ty in semantic.compilation.symbols().iter().filter(|candidate| {
-            candidate.kind == SymbolKind::NamedType
-                && !candidate.locations.is_empty()
-                && !semantic.compilation.is_from_metadata(candidate.id)
-        }) {
-            for base in all_bases(model, ty.id) {
-                by_base.entry(base).or_default().push(ty.id);
-            }
-        }
-        Self { by_base }
-    }
-
-    /// The project's types below `ty`.
-    fn from(&self, ty: SymbolId) -> &[SymbolId] {
-        self.by_base.get(&ty).map_or(&[], Vec::as_slice)
-    }
-}
-
 /// Every type `ty` derives from or implements, all the way up.
 fn all_bases(model: &SemanticModel<'_>, ty: SymbolId) -> Vec<SymbolId> {
     let mut found = Vec::new();
@@ -1398,5 +1705,208 @@ mod tests {
             .map(|found| found.message)
             .collect();
         assert!(unread.is_empty(), "{unread:?}");
+    }
+
+    #[test]
+    fn a_private_member_of_a_partial_type_is_found_across_parts_without_parsing_other_files() {
+        let part1 = "partial class Worker { private void OnUpdate() { } }\n";
+        let part2 = "partial class Worker { public void Run() { OnUpdate(); } }\n";
+        let other = "class Unrelated { public void OnUpdate() { } void Call() { OnUpdate(); } }\n";
+        let built = compile(
+            &[
+                ("Part1.cs", part1),
+                ("Part2.cs", part2),
+                ("Other.cs", other),
+            ],
+            false,
+        )
+        .expect("compiled");
+        let reloaded = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let other_tree = reloaded
+            .tree_index(Path::new("/p/Other.cs"))
+            .expect("Other.cs");
+        assert!(!reloaded.compilation().trees().is_parsed(other_tree));
+
+        let (_, found) = reloaded
+            .references_detailed(Path::new("/p/Part1.cs"), at(part1, "OnUpdate", 0), None)
+            .expect("references");
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found.iter().any(|r| r.path == Path::new("/p/Part2.cs")),
+            "private member usage in another partial file must be found: {found:?}"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(other_tree),
+            "unrelated files mentioning the same name must not be parsed for a private member"
+        );
+    }
+
+    #[test]
+    fn references_detailed_streaming_prioritizes_open_file_and_regular_before_generated_and_cancels()
+     {
+        let def = "public class Item { public int Count; void Bump() { Count++; } }\n";
+        let reg = "public class UseA { int Read(Item i) => i.Count; }\n";
+        let generated = "public class GenUse { int Read(Item i) => i.Count; }\n";
+        let semantic = compile(
+            &[
+                ("Item.cs", def),
+                ("UseA.cs", reg),
+                ("Auto.gen.cs", generated),
+            ],
+            false,
+        )
+        .expect("compiled");
+        let def_path = Path::new("/p/Item.cs");
+        let offset = at(def, "Count;", 0);
+
+        let (expected_word, expected) = semantic
+            .references_detailed(def_path, offset, None)
+            .expect("detailed");
+
+        let batches: Mutex<Vec<Vec<Reference>>> = Mutex::new(Vec::new());
+        let word = semantic
+            .references_detailed_streaming(def_path, offset, None, &|| false, &|batch| {
+                assert!(!batch.is_empty());
+                batches.lock().unwrap().push(batch.to_vec());
+            })
+            .expect("streaming");
+        assert_eq!(word, expected_word);
+
+        let batches = batches.into_inner().unwrap();
+        // First batch must come from the open file (`Item.cs`).
+        assert!(
+            batches
+                .first()
+                .is_some_and(|first| first.iter().all(|r| r.path == def_path)),
+            "first batch should be the open file: {batches:?}"
+        );
+        // Combined streamed results must match `references_detailed` with no duplicates.
+        let mut flat: Vec<Reference> = batches.into_iter().flatten().collect();
+        let before_dedup = flat.len();
+        flat.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then(a.span.start().cmp(&b.span.start()))
+        });
+        flat.dedup_by(|a, b| a.path == b.path && a.span == b.span);
+        assert_eq!(flat.len(), before_dedup, "streaming emitted duplicates");
+        assert_eq!(flat, expected);
+
+        // Cancellation before scanning stops immediately with zero batches.
+        let cancelled_batches = std::sync::atomic::AtomicUsize::new(0);
+        let _ = semantic.references_detailed_streaming(def_path, offset, None, &|| true, &|_| {
+            cancelled_batches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(
+            cancelled_batches.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn references_streaming_prunes_unreachable_assemblies_and_prioritizes_affinity_waves() {
+        let def = "public struct ElementId { public int Value; }\n";
+        let helper = "public static class Holder { public static ElementId Get() => default; }\n";
+        let high = "public class DirectUse { int Read(ElementId id) => id.Value; }\n";
+        let indirect =
+            "public class IndirectUse { int Read() { var x = Holder.Get(); return x.Value; } }\n";
+        let generated = "public class GenUse { int Read(ElementId id) => id.Value; }\n";
+        let decoy = "public class Unrelated { public int Value; void M() { var s = \"ElementId\"; _ = Value; _ = s; } }\n";
+
+        let project = crate::project::Project {
+            kind: crate::project::ProjectKind::Unity,
+            projects: 3,
+            roots: Vec::new(),
+            files: Vec::new(),
+            everything: true,
+            references: Vec::new(),
+            symbols: Vec::new(),
+            generated: String::new(),
+            assemblies: vec![
+                "App".to_string(),
+                "App.Editor".to_string(),
+                "UnrelatedPkg".to_string(),
+            ],
+            owned_files: vec![
+                (PathBuf::from("/p/Features/Elements/ElementId.cs"), 0),
+                (PathBuf::from("/p/Features/Elements/Holder.cs"), 0),
+                (PathBuf::from("/p/Other/DirectUse.cs"), 0),
+                (PathBuf::from("/p/Editor/IndirectUse.cs"), 1),
+                (PathBuf::from("/p/Temp/GeneratedCode/GenUse.gen.cs"), 0),
+                (PathBuf::from("/p/Packages/Unrelated/Decoy.cs"), 2),
+            ],
+            owned_folders: Vec::new(),
+            language_versions: Vec::new(),
+            owned_only: false,
+            unbuilt: Vec::new(),
+            assembly_symbols: Vec::new(),
+            // App (0) refs nothing; App.Editor (1) refs App (0); UnrelatedPkg (2) refs nothing.
+            assembly_references: vec![vec![], vec![0], vec![]],
+            shared_files: Vec::new(),
+            assembly_metadata: Vec::new(),
+            assembly_warnings: Vec::new(),
+            assembly_nullable: Vec::new(),
+        };
+
+        let built = Semantic::build(
+            project,
+            vec![
+                (
+                    PathBuf::from("/p/Features/Elements/ElementId.cs"),
+                    def.to_string(),
+                ),
+                (
+                    PathBuf::from("/p/Features/Elements/Holder.cs"),
+                    helper.to_string(),
+                ),
+                (PathBuf::from("/p/Other/DirectUse.cs"), high.to_string()),
+                (
+                    PathBuf::from("/p/Editor/IndirectUse.cs"),
+                    indirect.to_string(),
+                ),
+                (
+                    PathBuf::from("/p/Temp/GeneratedCode/GenUse.gen.cs"),
+                    generated.to_string(),
+                ),
+                (
+                    PathBuf::from("/p/Packages/Unrelated/Decoy.cs"),
+                    decoy.to_string(),
+                ),
+            ],
+            &[],
+            None,
+        );
+        let reloaded = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let decoy_tree = reloaded
+            .tree_index(Path::new("/p/Packages/Unrelated/Decoy.cs"))
+            .expect("decoy tree");
+        assert!(!reloaded.compilation().trees().is_parsed(decoy_tree));
+
+        let def_path = Path::new("/p/Features/Elements/ElementId.cs");
+        let offset = at(def, "Value;", 0);
+
+        let order: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+        let word = reloaded
+            .references_detailed_streaming(def_path, offset, None, &|| false, &|batch| {
+                order.lock().unwrap().push(batch[0].path.clone());
+            })
+            .expect("streaming");
+        assert_eq!(word, "Value");
+
+        let order = order.into_inner().unwrap();
+        assert_eq!(
+            order,
+            vec![
+                PathBuf::from("/p/Features/Elements/ElementId.cs"),
+                PathBuf::from("/p/Other/DirectUse.cs"),
+                PathBuf::from("/p/Editor/IndirectUse.cs"),
+                PathBuf::from("/p/Temp/GeneratedCode/GenUse.gen.cs"),
+            ],
+            "expected strict wave order: open -> high-affinity -> indirect regular -> generated"
+        );
+        assert!(
+            !reloaded.compilation().trees().is_parsed(decoy_tree),
+            "unreachable assembly file must be pruned without parsing"
+        );
     }
 }

@@ -32,7 +32,21 @@ pub(crate) enum Import {
     /// `using static System.Math;`
     Static(SymbolId),
     /// `using Alias = System.Collections.Generic.List<int>;`
-    Alias { name: String, target: SyntaxNode },
+    Alias { name: String, target: AliasTarget },
+}
+
+/// Where an alias's target type syntax lives.
+///
+/// Compiled files record only `(tree, span, kind)` so caching a file's imports
+/// on [`Compilation`] never pins its full green syntax tree in memory.
+#[derive(Clone, Debug)]
+pub(crate) enum AliasTarget {
+    Compiled {
+        tree: usize,
+        span: TextSpan,
+        kind: SyntaxKind,
+    },
+    Speculative(SyntaxNode),
 }
 
 /// One level of the scope chain.
@@ -108,6 +122,18 @@ pub struct Binder<'a> {
     /// Whether a body may ask what is obsolete or experimental: not while
     /// that is being found out, from attributes whose arguments are bound.
     knows_notices: bool,
+    /// One ephemerally parsed tree for bulk scans (e.g. building the
+    /// derivation map) that avoids populating `Trees`' LRU cache or
+    /// `Compilation::imports` across tens of thousands of files.
+    ephemeral: Option<EphemeralTree>,
+}
+
+#[derive(Debug)]
+struct EphemeralTree {
+    tree: usize,
+    root: SyntaxNode,
+    imports:
+        std::sync::Mutex<std::collections::HashMap<crate::compilation::ImportsKey, Vec<Import>>>,
 }
 
 /// One file of a compilation as it is now, rather than as it was compiled.
@@ -363,6 +389,28 @@ impl<'a> Binder<'a> {
             compilation,
             speculation: None,
             knows_notices: true,
+            ephemeral: None,
+        }
+    }
+
+    /// A binder backed by one ephemerally parsed tree whose syntax and
+    /// imports stay local to this binder instead of filling the compilation's
+    /// shared caches.
+    #[must_use]
+    pub(crate) fn with_ephemeral_tree(
+        compilation: &'a Compilation,
+        tree: usize,
+        root: SyntaxNode,
+    ) -> Self {
+        Self {
+            compilation,
+            speculation: None,
+            knows_notices: true,
+            ephemeral: Some(EphemeralTree {
+                tree,
+                root,
+                imports: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }),
         }
     }
 
@@ -373,6 +421,7 @@ impl<'a> Binder<'a> {
             compilation,
             speculation: Some(std::sync::Arc::new(speculation)),
             knows_notices: true,
+            ephemeral: None,
         }
     }
 
@@ -380,6 +429,11 @@ impl<'a> Binder<'a> {
     /// file being speculated about.
     #[must_use]
     pub fn tree_root(&self, tree: usize) -> Option<SyntaxNode> {
+        if let Some(ephemeral) = &self.ephemeral
+            && ephemeral.tree == tree
+        {
+            return Some(ephemeral.root.clone());
+        }
         match &self.speculation {
             Some(speculation) if speculation.tree == tree => Some(speculation.root.clone()),
             _ => Some(self.compilation.trees().get(tree)?.root()),
@@ -633,7 +687,33 @@ impl<'a> Binder<'a> {
         if let Some(cached) = self.compilation.cached_imports(key) {
             return cached;
         }
-        let imports = self.imports_of(tree, container, namespace);
+        // Never populate the shared `Compilation::imports` cache from a
+        // speculative tree; its nodes and spans may diverge from the compiled
+        // syntax (for example right after loading a snapshot).
+        if speculation.is_some() {
+            return self.speculative_imports(tree, container, namespace);
+        }
+        if let Some(ephemeral) = &self.ephemeral
+            && ephemeral.tree == tree
+        {
+            if let Some(cached) = ephemeral
+                .imports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .cloned()
+            {
+                return cached;
+            }
+            let imports = self.imports_of(tree, container, namespace, None, false);
+            ephemeral
+                .imports
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(key, imports.clone());
+            return imports;
+        }
+        let imports = self.imports_of(tree, container, namespace, None, false);
         self.compilation.cache_imports(key, imports.clone());
         imports
     }
@@ -652,7 +732,7 @@ impl<'a> Binder<'a> {
         namespace: Option<SymbolId>,
     ) -> Vec<Import> {
         let Some(speculation) = &self.speculation else {
-            return self.imports_of(tree, container, namespace);
+            return self.imports_of(tree, container, namespace, None, true);
         };
         let key = (container.span(), container.kind(), namespace);
         let cache = || {
@@ -666,7 +746,7 @@ impl<'a> Binder<'a> {
         }
         // Worked out with the cache unlocked: resolving a `using` asks for
         // the imports around it.
-        let imports = self.imports_of(tree, container, namespace);
+        let imports = self.imports_of(tree, container, namespace, Some(speculation), true);
         cache().insert(key, imports.clone());
         imports
     }
@@ -676,11 +756,15 @@ impl<'a> Binder<'a> {
         tree: usize,
         container: &SyntaxNode,
         namespace: Option<SymbolId>,
+        speculation: Option<&Speculation>,
+        speculative: bool,
     ) -> Vec<Import> {
         container
             .children()
             .filter(|child| child.kind() == SyntaxKind::UsingDirective)
-            .filter_map(|directive| self.import_of(tree, &directive, namespace))
+            .filter_map(|directive| {
+                self.import_of(tree, &directive, namespace, speculation, speculative)
+            })
             .collect()
     }
 
@@ -718,7 +802,13 @@ impl<'a> Binder<'a> {
                     .collect::<Vec<_>>()
             })
             .filter_map(|(tree, directive)| {
-                self.import_of(tree, &directive, Some(self.compilation.global_namespace()))
+                self.import_of(
+                    tree,
+                    &directive,
+                    Some(self.compilation.global_namespace()),
+                    None,
+                    false,
+                )
             })
             .collect()
     }
@@ -728,6 +818,8 @@ impl<'a> Binder<'a> {
         tree: usize,
         directive: &SyntaxNode,
         namespace: Option<SymbolId>,
+        speculation: Option<&Speculation>,
+        speculative: bool,
     ) -> Option<Import> {
         let target = directive
             .children()
@@ -739,6 +831,15 @@ impl<'a> Binder<'a> {
                 .find(|token| token.kind() == SyntaxKind::IdentifierToken)?
                 .value_text()
                 .to_string();
+            let target = if speculative || speculation.is_some() {
+                AliasTarget::Speculative(target)
+            } else {
+                AliasTarget::Compiled {
+                    tree,
+                    span: target.span(),
+                    kind: target.kind(),
+                }
+            };
             return Some(Import::Alias { name, target });
         }
 
@@ -966,7 +1067,12 @@ impl<'a> Binder<'a> {
                     Import::Alias {
                         name: alias,
                         target,
-                    } if alias == name => Some(target.clone()),
+                    } if alias == name => match target {
+                        AliasTarget::Compiled { tree, span, kind } => {
+                            self.compiled_alias_node(*tree, *span, *kind)
+                        }
+                        AliasTarget::Speculative(node) => Some(node.clone()),
+                    },
                     _ => None,
                 })
             {
@@ -1875,7 +1981,30 @@ impl<'a> Binder<'a> {
     /// syntax.
     #[must_use]
     pub fn node_at(&self, tree: usize, span: TextSpan) -> Option<SyntaxNode> {
+        if let Some(ephemeral) = &self.ephemeral
+            && ephemeral.tree == tree
+        {
+            return ephemeral.root.find_node(span);
+        }
         self.compilation.trees().get(tree)?.root().find_node(span)
+    }
+
+    fn compiled_alias_node(
+        &self,
+        tree: usize,
+        span: TextSpan,
+        kind: SyntaxKind,
+    ) -> Option<SyntaxNode> {
+        let node = self.node_at(tree, span)?;
+        if node.span() != span {
+            return None;
+        }
+        if node.kind() == kind {
+            return Some(node);
+        }
+        node.ancestors()
+            .take_while(|ancestor| ancestor.span() == span)
+            .find(|ancestor| ancestor.kind() == kind)
     }
 
     /// The interface a member names in front of itself, where it names one.
@@ -1902,9 +2031,14 @@ impl<'a> Binder<'a> {
         }
     }
 
-    /// The binder that finds out what is obsolete or experimental.
-    pub(crate) const fn before_notices(compilation: &'a Compilation) -> Self {
-        let mut binder = Self::new(compilation);
+    /// The binder that finds out what is obsolete or experimental, for the
+    /// attributes of one file.
+    pub(crate) fn before_notices(
+        compilation: &'a Compilation,
+        tree: usize,
+        root: SyntaxNode,
+    ) -> Self {
+        let mut binder = Self::with_ephemeral_tree(compilation, tree, root);
         binder.knows_notices = false;
         binder
     }
@@ -1955,6 +2089,12 @@ impl<'a> Binder<'a> {
             .compilation
             .declaration_nodes(symbol)
             .iter()
+            .filter(|(tree, _)| {
+                self.compilation
+                    .trees()
+                    .source(*tree)
+                    .is_some_and(|source| source.text().contains("InlineArray"))
+            })
             .filter_map(|(tree, span)| self.compilation.trees().get(*tree)?.root().find_node(*span))
             .find_map(|node| inline_array_length(&node))?;
         let mut sink = Diagnostics::new();
@@ -1974,6 +2114,15 @@ impl<'a> Binder<'a> {
     pub fn conditional_symbols(&self, method: SymbolId) -> Option<Vec<String>> {
         if let Some(found) = self.compilation.metadata_conditions(method) {
             return Some(found.to_vec());
+        }
+        let &(tree, _) = self.compilation.declaration_nodes(method).first()?;
+        if !self
+            .compilation
+            .trees()
+            .source(tree)
+            .is_some_and(|source| source.text().contains("Conditional"))
+        {
+            return None;
         }
         let node = self.compilation.declaration_node(method)?;
         let mut found = Vec::new();
@@ -2016,6 +2165,14 @@ impl<'a> Binder<'a> {
         let Some(&(tree, span)) = self.compilation.declaration_nodes(indexer).first() else {
             return "Item".to_string();
         };
+        if !self
+            .compilation
+            .trees()
+            .source(tree)
+            .is_some_and(|source| source.text().contains("IndexerName"))
+        {
+            return "Item".to_string();
+        }
         let Some(node) = self
             .compilation
             .trees()
@@ -2077,6 +2234,12 @@ impl<'a> Binder<'a> {
         self.compilation
             .declaration_nodes(ty)
             .iter()
+            .filter(|(tree, _)| {
+                self.compilation
+                    .trees()
+                    .source(*tree)
+                    .is_some_and(|source| source.text().contains("ComImport"))
+            })
             .filter_map(|(tree, span)| {
                 self.compilation
                     .trees()
@@ -2117,6 +2280,14 @@ impl<'a> Binder<'a> {
             }
             let mut found = None;
             for (tree, span) in self.compilation.declaration_nodes(interface).to_vec() {
+                if !self
+                    .compilation
+                    .trees()
+                    .source(tree)
+                    .is_some_and(|source| source.text().contains("CoClass"))
+                {
+                    continue;
+                }
                 let Some(node) = self
                     .compilation
                     .trees()
@@ -2250,6 +2421,12 @@ impl<'a> Binder<'a> {
         self.compilation
             .declaration_nodes(task)
             .iter()
+            .filter(|(tree, _)| {
+                self.compilation
+                    .trees()
+                    .source(*tree)
+                    .is_some_and(|source| source.text().contains("AsyncMethodBuilder"))
+            })
             .find_map(|&(tree, span)| {
                 let node = self.compilation.trees().get(tree)?.root().find_node(span)?;
                 let written = crate::declare::parameter_attribute(&node, "AsyncMethodBuilder")?
@@ -3284,5 +3461,77 @@ fn function_pointer_convention(node: &SyntaxNode) -> (u8, Vec<String>) {
             _ => (9, names),
         },
         _ => (9, names),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustlyn_syntax::parse;
+    use rustlyn_text::SourceText;
+
+    #[test]
+    fn speculative_imports_do_not_poison_compilation_alias_cache() {
+        let compiled_src = "namespace Ns {\n    using MyAlias = System.Int32;\n    public class C { public MyAlias Value; }\n}\n";
+        let built = Compilation::create(vec![parse(SourceText::new("C.cs", compiled_src))]);
+        let bytes = built.write_snapshot();
+        let reloaded = Compilation::read_snapshot(&bytes).expect("reloaded snapshot");
+        let tree_idx = reloaded.corlib_trees;
+
+        // Edit inside the namespace shifting the alias target span while keeping
+        // the outer namespace node span mappable via prefix/suffix stretches.
+        let edited_src = "namespace Ns {\n    // shifted comment inside namespace\n    using MyAlias = System.String;\n    public class C { public MyAlias Value; }\n}\n";
+        let edited_tree = parse(SourceText::new("C.cs", edited_src));
+        let speculation = Speculation::new(tree_idx, compiled_src, &edited_tree);
+
+        let ns_node = edited_tree
+            .root()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::NamespaceDeclaration)
+            .expect("namespace node");
+        let mapped_ns_span = speculation
+            .map(ns_node.span())
+            .expect("namespace span stays mappable across inner edit");
+        let cache_key = (tree_idx, mapped_ns_span, SyntaxKind::NamespaceDeclaration);
+        assert!(
+            reloaded.cached_imports(cache_key).is_none(),
+            "cache must start cold after snapshot reload"
+        );
+
+        let spec_binder = Binder::speculative(&reloaded, speculation);
+        let value_id = edited_tree
+            .root()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::IdentifierName && n.text().trim() == "MyAlias")
+            .expect("MyAlias in edited tree");
+        let spec_ctx = spec_binder.context_at(tree_idx, &value_id);
+        let mut sink = Diagnostics::new();
+        let spec_ty = spec_binder.resolve_type(&value_id, &spec_ctx, &mut sink);
+        assert_eq!(spec_ty.display(reloaded.symbols()), "string");
+        assert!(
+            reloaded.cached_imports(cache_key).is_none(),
+            "speculative lookup must never populate shared Compilation::imports"
+        );
+
+        // Fresh non-speculative binder must still resolve the compiled alias to `int`.
+        let compiled_tree = reloaded.trees().get(tree_idx).expect("compiled tree");
+        let compiled_alias_ref = compiled_tree
+            .root()
+            .descendants()
+            .find(|n| n.kind() == SyntaxKind::IdentifierName && n.text().trim() == "MyAlias")
+            .expect("MyAlias in compiled tree");
+        let binder = Binder::new(&reloaded);
+        let ctx = binder.context_at(tree_idx, &compiled_alias_ref);
+        let mut sink = Diagnostics::new();
+        let compiled_ty = binder.resolve_type(&compiled_alias_ref, &ctx, &mut sink);
+        assert_eq!(compiled_ty.display(reloaded.symbols()), "int");
+
+        // Mismatched span in `compiled_alias_node` must return `None` instead
+        // of returning an enclosing/random node.
+        let bad_span = TextSpan::new(compiled_alias_ref.span().start() + 1, 2);
+        assert_eq!(
+            binder.compiled_alias_node(tree_idx, bad_span, SyntaxKind::QualifiedName),
+            None
+        );
     }
 }

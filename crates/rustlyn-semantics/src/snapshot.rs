@@ -30,6 +30,7 @@ use crate::corlib::SpecialType;
 use crate::fxhash::FxHashMap;
 use crate::metadata::{ComDefault, Loaded, Reference};
 use crate::obsolete::Notice;
+use crate::source_table::SourceTable;
 use crate::symbol::{
     Accessibility, CallerInfo, Detail, Event, Field, Local, Location, Method, MethodKind,
     Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,
@@ -39,7 +40,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 29;
+const FORMAT: u32 = 31;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -161,6 +162,18 @@ impl Compilation {
                 out.u32(u32::from(*assembly));
             }
         }
+        out.table(crate::obsolete::declared_notices(self), Writer::notice);
+        out.table(
+            crate::priority::declared_priorities(self),
+            |out, priority| out.u32(priority.cast_unsigned()),
+        );
+        let mut source_derivation: Vec<_> = self.source_derivation_map().iter().collect();
+        source_derivation.sort_by_key(|(base, _)| base.0);
+        out.usize(source_derivation.len());
+        for (base, derived) in source_derivation {
+            out.id(*base);
+            out.ids(derived);
+        }
         out.finish()
     }
 
@@ -263,6 +276,15 @@ impl Compilation {
                 .collect::<Option<Vec<u16>>>()?;
             tree_assemblies_also.insert(tree, also);
         }
+        let source_obsolete = input.table(Reader::notice)?;
+        let source_priorities = input.table(|input| Some(input.u32()?.cast_signed()))?;
+        let derivation_count = input.usize()?;
+        let mut source_derivation = HashMap::with_capacity(derivation_count);
+        for _ in 0..derivation_count {
+            let base = input.id()?;
+            let derived = input.ids()?;
+            source_derivation.insert(base, derived);
+        }
         if !input.is_eof() || symbols.symbols.len() <= global.index() {
             return None;
         }
@@ -273,6 +295,7 @@ impl Compilation {
             symbols,
             global,
             diagnostics: Vec::new(),
+            syntax_diagnostic_count: 0,
             special_types: Default::default(),
             well_known: Default::default(),
             declarations,
@@ -290,10 +313,12 @@ impl Compilation {
             circular_constants: RwLock::new(std::collections::BTreeSet::new()),
             imports: RwLock::new(HashMap::new()),
             global_imports: RwLock::new(None),
-            obsolete: std::sync::OnceLock::new(),
+            obsolete: std::sync::OnceLock::from(source_obsolete),
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: crate::compilation::CompilationOptions::default(),
-            priorities: std::sync::OnceLock::new(),
+            priorities: std::sync::OnceLock::from(source_priorities),
+            source_derivation: std::sync::OnceLock::from(source_derivation),
+            metadata_derivation: std::sync::OnceLock::new(),
             assembly_references,
             namespaces_seen: RwLock::new(HashMap::new()),
             source_friends,
@@ -658,20 +683,7 @@ fn write_loaded(out: &mut Writer<'_>, loaded: &Loaded) {
     out.usize(obsolete.len());
     for (id, notice) in obsolete {
         out.id(*id);
-        let texts = match notice {
-            Notice::Obsolete { message, error } => {
-                out.u8(u8::from(*error));
-                [message, &None, &None]
-            }
-            Notice::Experimental { id, url, message } => {
-                out.u8(2);
-                [message, id, url]
-            }
-        };
-        for text in texts {
-            out.u8(u8::from(text.is_some()));
-            out.str(text.as_deref().unwrap_or(""));
-        }
+        out.notice(notice);
     }
     let mut allow_multiple: Vec<_> = loaded.allow_multiple.iter().collect();
     allow_multiple.sort_by_key(|(id, _)| id.0);
@@ -852,25 +864,7 @@ fn read_loaded(input: &mut Reader<'_>) -> Option<Loaded> {
     }
     for _ in 0..input.usize()? {
         let id = input.id()?;
-        let kind = input.u8()?;
-        let mut text = || {
-            let given = input.u8()? != 0;
-            let text = input.string()?;
-            Some(given.then_some(text))
-        };
-        let (message, own_id, url) = (text()?, text()?, text()?);
-        let notice = if kind == 2 {
-            Notice::Experimental {
-                id: own_id,
-                url,
-                message,
-            }
-        } else {
-            Notice::Obsolete {
-                message,
-                error: kind == 1,
-            }
-        };
+        let notice = input.notice()?;
         loaded.obsolete.insert(id, notice);
     }
     for _ in 0..input.usize()? {
@@ -1246,6 +1240,43 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn notice(&mut self, notice: &Notice) {
+        let texts = match notice {
+            Notice::Obsolete { message, error } => {
+                self.u8(u8::from(*error));
+                [message, &None, &None]
+            }
+            Notice::Experimental { id, url, message } => {
+                self.u8(2);
+                [message, id, url]
+            }
+        };
+        for text in texts {
+            self.bool(text.is_some());
+            self.str(text.as_deref().unwrap_or(""));
+        }
+    }
+
+    fn table<T>(&mut self, table: &SourceTable<T>, said: impl Fn(&mut Self, &T)) {
+        let mut symbols: Vec<_> = table.symbols.iter().collect();
+        symbols.sort_by_key(|(id, _)| id.0);
+        self.usize(symbols.len());
+        for (id, (value, tree)) in symbols {
+            self.id(*id);
+            self.usize(*tree);
+            said(self, value);
+        }
+        self.usize(table.files.len());
+        for (tree, value) in &table.files {
+            self.usize(*tree);
+            said(self, value);
+        }
+        self.usize(table.from_constants.len());
+        for tree in &table.from_constants {
+            self.usize(*tree);
+        }
+    }
+
     fn id(&mut self, id: SymbolId) {
         self.u32(id.0);
     }
@@ -1555,6 +1586,40 @@ impl<'a> Reader<'a> {
 
     fn strings(&mut self) -> Option<Vec<String>> {
         (0..self.usize()?).map(|_| self.string()).collect()
+    }
+
+    fn notice(&mut self) -> Option<Notice> {
+        let kind = self.u8()?;
+        let mut text = || {
+            let given = self.bool()?;
+            let text = self.string()?;
+            Some(given.then_some(text))
+        };
+        let (message, id, url) = (text()?, text()?, text()?);
+        Some(match kind {
+            0 | 1 => Notice::Obsolete {
+                message,
+                error: kind == 1,
+            },
+            2 => Notice::Experimental { id, url, message },
+            _ => return None,
+        })
+    }
+
+    fn table<T>(&mut self, said: impl Fn(&mut Self) -> Option<T>) -> Option<SourceTable<T>> {
+        let mut table = SourceTable::default();
+        for _ in 0..self.usize()? {
+            let (id, tree) = (self.id()?, self.usize()?);
+            table.symbols.insert(id, (said(self)?, tree));
+        }
+        for _ in 0..self.usize()? {
+            let tree = self.usize()?;
+            table.files.insert(tree, said(self)?);
+        }
+        for _ in 0..self.usize()? {
+            table.from_constants.insert(self.usize()?);
+        }
+        Some(table)
     }
 
     fn id(&mut self) -> Option<SymbolId> {

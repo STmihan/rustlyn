@@ -101,6 +101,40 @@ impl Session {
             .collect())
     }
 
+    /// Semantic tokens for UTF-16 range `start..end` of a decompiled assembly
+    /// (`dll_path`). Parses the decompiled C# into a small bounded LRU cache
+    /// on the session and classifies only tokens intersecting the requested
+    /// viewport range so scrolling stays in the 1-3 ms range.
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled or when the assembly cannot be read.
+    pub fn assembly_semantic_tokens(
+        &self,
+        dll_path: impl AsRef<Path>,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<SemanticRun>, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let (tree, map) = self.decompiled_tree(dll_path, &surface);
+        let range = TextSpan::from_bounds(map.to_byte(start), map.to_byte(end.max(start)));
+        let found = semantic.assembly_semantic_tokens(&surface, dll_path, &tree, range);
+        Ok(found
+            .into_iter()
+            .map(|token| {
+                let (start, length) = map.span(token.span);
+                SemanticRun {
+                    start,
+                    length,
+                    class: token.class,
+                    modifiers: token.modifiers,
+                }
+            })
+            .collect())
+    }
+
     /// What to highlight for the cursor at `offset`: every occurrence in the
     /// file of the symbol under it, as declaration, write or read; or the
     /// keywords of the construct a keyword belongs to. The keywords need no
@@ -210,6 +244,135 @@ impl Session {
             })
             .collect();
         Ok(DetailedUses { word, items })
+    }
+
+    /// Streams references to the name at `offset` across the project in
+    /// non-empty, duplicate-free batches as files finish scanning: the open
+    /// file first, then regular project files, and generated files last.
+    ///
+    /// Stops early and returns [`Refusal::Cancelled`] when `cancel` returns
+    /// true.
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, off a name, or when cancelled.
+    pub fn references_detailed_streaming(
+        &self,
+        path: impl AsRef<Path>,
+        offset: u32,
+        text: Option<&str>,
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[ReferenceItem]) + Sync),
+    ) -> Result<String, Refusal> {
+        let path = path.as_ref();
+        let semantic = self.compiled(path)?;
+        let here = self
+            .text_of(&semantic, path, text)
+            .ok_or(Refusal::NotOpen)?;
+        let byte = Utf16Map::new(&here).to_byte(offset);
+        let generated = self.generated_folders();
+        let word = semantic.references_detailed_streaming_with_generated(
+            path,
+            byte,
+            text,
+            &generated,
+            cancel,
+            &|batch| {
+                self.emit_reference_batch(&semantic, Some((path, &here)), batch, cancel, on_batch);
+            },
+        );
+        if cancel() {
+            return Err(Refusal::Cancelled);
+        }
+        word.ok_or(Refusal::NotAName)
+    }
+
+    /// Streams references across the project to the metadata symbol at UTF-16
+    /// `offset` inside a decompiled assembly (`dll_path`).
+    ///
+    /// Regular project files are scanned before generated files; stops early
+    /// and returns [`Refusal::Cancelled`] when `cancel` returns true.
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, when the assembly cannot be read,
+    /// when `offset` is not on a symbol, or when cancelled.
+    pub fn assembly_references_streaming(
+        &self,
+        dll_path: impl AsRef<Path>,
+        offset: u32,
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[ReferenceItem]) + Sync),
+    ) -> Result<String, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let byte = Utf16Map::new(&surface.text).to_byte(offset);
+        let (word, symbol) = semantic
+            .resolve_assembly_symbol(&surface, dll_path, byte)
+            .ok_or(Refusal::NotAName)?;
+        let generated = self.generated_folders();
+        semantic.references_of_symbol_streaming_with_generated(
+            symbol,
+            None,
+            &generated,
+            cancel,
+            &|batch| {
+                self.emit_reference_batch(&semantic, None, batch, cancel, on_batch);
+            },
+        );
+        if cancel() {
+            return Err(Refusal::Cancelled);
+        }
+        Ok(word)
+    }
+
+    fn emit_reference_batch(
+        &self,
+        semantic: &crate::semantic::Semantic,
+        open: Option<(&Path, &str)>,
+        batch: &[crate::semantic::Reference],
+        cancel: &(dyn Fn() -> bool + Sync),
+        on_batch: &(dyn Fn(&[ReferenceItem]) + Sync),
+    ) {
+        if batch.is_empty() || cancel() {
+            return;
+        }
+        let mut cached_path: Option<&Path> = None;
+        let mut cached_lines: Option<Lines> = None;
+        let mut items = Vec::with_capacity(batch.len());
+        for reference in batch {
+            if cached_path != Some(reference.path.as_path()) {
+                let content = if let Some((open_path, open_text)) = open
+                    && reference.path == open_path
+                {
+                    open_text.to_owned()
+                } else {
+                    self.text_of(semantic, &reference.path, None)
+                        .unwrap_or_default()
+                };
+                cached_lines = Some(Lines::new(content));
+                cached_path = Some(reference.path.as_path());
+            }
+            let lines = cached_lines.as_ref().expect("populated above");
+            let (line, character, length) = lines.position(reference.span);
+            items.push(ReferenceItem {
+                path: reference
+                    .path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&reference.path)
+                    .to_path_buf(),
+                line,
+                character,
+                length,
+                kind: reference.kind,
+                container: reference.container.clone(),
+                preview: reference.preview.clone(),
+            });
+        }
+        if !items.is_empty() && !cancel() {
+            on_batch(&items);
+        }
     }
 
     /// Where the code lens of the file goes — each declaration's name, in
@@ -451,6 +614,41 @@ mod tests {
             session.document_highlights(&path, units(text, "M()"), Some(text)),
             Err(Refusal::NotCompiled)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn references_detailed_streaming_converts_items_and_reports_cancellation() {
+        let pawn = "class Pawn { public int Health; public void Hit() { Health -= 1; } }\n";
+        let arena = "class Arena { void F(Pawn p) { p.Health = 0; } }\n";
+        let (session, dir) = compiled("stream-refs", &[("Pawn.cs", pawn), ("Arena.cs", arena)]);
+        let path = dir.join("Pawn.cs");
+        let offset = units(pawn, "Health");
+
+        let expected = session
+            .references_detailed(&path, offset, None)
+            .expect("detailed");
+        let collected = std::sync::Mutex::new(Vec::new());
+        let word = session
+            .references_detailed_streaming(&path, offset, None, &|| false, &|batch| {
+                collected.lock().unwrap().extend_from_slice(batch);
+            })
+            .expect("streaming");
+        assert_eq!(word, expected.word);
+        let mut streamed = collected.into_inner().unwrap();
+        streamed.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then(a.line.cmp(&b.line))
+                .then(a.character.cmp(&b.character))
+        });
+        assert_eq!(streamed, expected.items);
+
+        let cancelled =
+            session.references_detailed_streaming(&path, offset, None, &|| true, &|_| {
+                panic!("cancelled search must not emit batches")
+            });
+        assert_eq!(cancelled, Err(Refusal::Cancelled));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

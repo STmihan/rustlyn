@@ -1345,6 +1345,13 @@ impl BodyBinder<'_> {
     pub(super) fn source_collection_builder(&self, symbol: SymbolId) -> Option<(SymbolId, String)> {
         let compilation = self.binder.compilation();
         for &(tree, span) in compilation.declaration_nodes(symbol) {
+            if !compilation
+                .trees()
+                .source(tree)
+                .is_some_and(|source| source.text().contains("CollectionBuilder"))
+            {
+                continue;
+            }
             let Some(node) = compilation
                 .trees()
                 .get(tree)

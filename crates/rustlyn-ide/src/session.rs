@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use rustlyn_syntax::{ParseOptions, SyntaxTree};
 
@@ -157,6 +157,18 @@ struct Open {
     tree: Option<Arc<SyntaxTree>>,
 }
 
+/// Maximum number of parsed decompiled-assembly syntax trees retained on a
+/// [`Session`] so scrolling stays in the 1-3 ms range without unbounded RAM.
+const MAX_DECOMPILED_TREES: usize = 6;
+
+struct DecompiledTreeEntry {
+    path: PathBuf,
+    /// Keeping a `Weak` prevents allocator address reuse (ABA) while cached.
+    surface: Weak<AssemblySurface>,
+    tree: Arc<SyntaxTree>,
+    utf16: Arc<Utf16Map>,
+}
+
 /// The editor's handle on everything below.
 pub struct Session {
     root: PathBuf,
@@ -184,6 +196,8 @@ pub struct Session {
     /// project of one editor version, and decompiling it once per project
     /// is waste. See [`Session::share_assembly_cache`].
     assembly_cache: std::sync::OnceLock<Arc<Cache>>,
+    /// Bounded LRU cache of parsed decompiled assembly trees and UTF-16 maps.
+    decompiled_trees: Mutex<Vec<DecompiledTreeEntry>>,
     /// Where the project's source generators write, as last found. Finding
     /// it walks `Library/Bee` and reads every response file there — tens of
     /// milliseconds on a Unity project, seconds when the disk is busy — and
@@ -345,6 +359,7 @@ impl Session {
             unsaved: std::sync::atomic::AtomicBool::new(false),
             assemblies: Mutex::new(HashMap::new()),
             assembly_cache: std::sync::OnceLock::new(),
+            decompiled_trees: Mutex::new(Vec::new()),
             generated: RwLock::new(None),
             hot: Mutex::new(None),
             hot_generated: RwLock::new(None),
@@ -578,6 +593,43 @@ impl Session {
             Lookup::Hit(outline) => Ok(outline),
             Lookup::Miss(_, print) => {
                 let outline = FileOutline::of(document.source(), &self.options);
+                Ok(self.cache.store(&key, print, outline))
+            }
+        }
+    }
+
+    /// The outline of `text` for `path` without touching `Session`'s open
+    /// document table, keeping outline queries read-only and race-free.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `path` is not a C# file (`.cs` or `.csx`).
+    pub fn outline_text(
+        &self,
+        path: impl AsRef<Path>,
+        text: &str,
+    ) -> Result<Arc<FileOutline>, Refusal> {
+        let path = path.as_ref();
+        let is_csharp = matches!(
+            path.extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("cs" | "csx")
+        );
+        if !is_csharp {
+            return Err(Refusal::NotCsharp);
+        }
+        let key = self.key(Layer::Outline, path);
+        match self
+            .cache
+            .lookup_bytes::<FileOutline>(&key, text.as_bytes())
+        {
+            Lookup::Hit(outline) => Ok(outline),
+            Lookup::Miss(_, print) => {
+                let source =
+                    rustlyn_text::SourceText::new(path.to_string_lossy().into_owned(), text);
+                let outline = FileOutline::of(&source, &self.options);
                 Ok(self.cache.store(&key, print, outline))
             }
         }
@@ -1906,6 +1958,123 @@ impl Session {
         }
     }
 
+    /// Looks up the path on disk of a referenced assembly by its file stem,
+    /// file name, or virtual decompiled `.cs` name (e.g. `"Newtonsoft.Json"`,
+    /// `"Newtonsoft.Json.dll"`, `"Newtonsoft.Json.cs"`).
+    #[must_use]
+    pub fn assembly_path(&self, stem_or_name: &str) -> Option<PathBuf> {
+        self.semantic()?.assembly_path(stem_or_name)
+    }
+
+    /// Returns the parsed syntax tree and UTF-16 offset map for a decompiled
+    /// assembly surface from a small bounded LRU cache (`MAX_DECOMPILED_TREES`).
+    pub(crate) fn decompiled_tree(
+        &self,
+        dll_path: &Path,
+        surface: &Arc<AssemblySurface>,
+    ) -> (Arc<SyntaxTree>, Arc<Utf16Map>) {
+        let surface_weak = Arc::downgrade(surface);
+        {
+            let mut cache = self
+                .decompiled_trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = cache
+                .iter()
+                .position(|entry| entry.path == dll_path && entry.surface.ptr_eq(&surface_weak))
+            {
+                let entry = cache.remove(pos);
+                let result = (entry.tree.clone(), entry.utf16.clone());
+                cache.push(entry);
+                return result;
+            }
+        }
+        // Parse outside the lock so concurrent requests never block each other.
+        let parsed = Arc::new(rustlyn_syntax::parse_with(
+            rustlyn_text::SourceText::new(
+                dll_path.to_string_lossy().into_owned(),
+                surface.text.as_str(),
+            ),
+            &ParseOptions::default(),
+        ));
+        let utf16 = Arc::new(Utf16Map::new(&surface.text));
+        let evicted;
+        {
+            let mut cache = self
+                .decompiled_trees
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(pos) = cache
+                .iter()
+                .position(|entry| entry.path == dll_path && entry.surface.ptr_eq(&surface_weak))
+            {
+                let entry = cache.remove(pos);
+                let existing = (entry.tree.clone(), entry.utf16.clone());
+                cache.push(entry);
+                return existing;
+            }
+            // Drop dead surfaces and any stale entry for the same path.
+            cache.retain(|entry| entry.path != dll_path && entry.surface.strong_count() > 0);
+            evicted = if cache.len() >= MAX_DECOMPILED_TREES {
+                Some(cache.remove(0))
+            } else {
+                None
+            };
+            cache.push(DecompiledTreeEntry {
+                path: dll_path.to_path_buf(),
+                surface: surface_weak,
+                tree: parsed.clone(),
+                utf16: utf16.clone(),
+            });
+        }
+        drop(evicted);
+        (parsed, utf16)
+    }
+
+    /// One-line signature description of the metadata symbol at UTF-16 `offset`
+    /// in a decompiled assembly (`dll_path`).
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, when the assembly cannot be read,
+    /// or when `offset` is not on a symbol.
+    pub fn assembly_describe(
+        &self,
+        dll_path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Result<String, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let byte = Utf16Map::new(&surface.text).to_byte(offset);
+        let (_, symbol) = semantic
+            .resolve_assembly_symbol(&surface, dll_path, byte)
+            .ok_or(Refusal::NotAName)?;
+        Ok(semantic.describe(&crate::semantic::Resolved::Symbol(symbol)))
+    }
+
+    /// Signature, container, and XML documentation for the metadata symbol at
+    /// UTF-16 `offset` in a decompiled assembly (`dll_path`).
+    ///
+    /// # Errors
+    ///
+    /// Fails before the project is compiled, when the assembly cannot be read,
+    /// or when `offset` is not on a symbol.
+    pub fn assembly_documentation(
+        &self,
+        dll_path: impl AsRef<Path>,
+        offset: u32,
+    ) -> Result<crate::semantic::Documentation, Refusal> {
+        let dll_path = dll_path.as_ref();
+        let semantic = self.semantic().ok_or(Refusal::NotCompiled)?;
+        let surface = self.assembly(dll_path)?;
+        let byte = Utf16Map::new(&surface.text).to_byte(offset);
+        let (_, symbol) = semantic
+            .resolve_assembly_symbol(&surface, dll_path, byte)
+            .ok_or(Refusal::NotAName)?;
+        Ok(semantic.documentation_of_symbol(symbol))
+    }
+
     /// One method's IL, asked for by the token the surface handed out.
     ///
     /// # Errors
@@ -2717,6 +2886,63 @@ mod tests {
             semantic
                 .text(&path)
                 .is_some_and(|text| text.contains("Disk"))
+        );
+    }
+
+    #[test]
+    fn decompiled_tree_cache_does_not_reuse_stale_tree_after_surface_replacement() {
+        let dir = TempDir::new("decompiled-aba");
+        let dll_path = dir.0.join("Sample.dll");
+        let session = Session::new(&dir.0, None, Vec::new());
+
+        let first = Arc::new(AssemblySurface {
+            name: "Sample".to_string(),
+            text: "public class First { }\n".to_string(),
+            declarations: Vec::new(),
+        });
+        let (tree1, _) = session.decompiled_tree(&dll_path, &first);
+        assert!(tree1.source().text().contains("First"));
+        drop(tree1);
+        drop(first);
+
+        let second = Arc::new(AssemblySurface {
+            name: "Sample".to_string(),
+            text: "public class Second { }\n".to_string(),
+            declarations: Vec::new(),
+        });
+        let (tree2, _) = session.decompiled_tree(&dll_path, &second);
+        assert!(
+            tree2.source().text().contains("Second"),
+            "replaced surface must re-parse even if allocator reuses the old address"
+        );
+        assert!(!tree2.source().text().contains("First"));
+    }
+
+    #[test]
+    fn outline_text_does_not_mutate_open_documents() {
+        let dir = TempDir::new("outline-readonly");
+        let path = dir.write("A.cs", "class Disk { }\n");
+        let session = Session::new(&dir.0, None, Vec::new());
+
+        let outline = session
+            .outline_text(&path, "class Temporary { public void Run() { } }\n")
+            .expect("outline_text");
+        assert!(outline.declarations.iter().any(|d| d.name == "Temporary"));
+        assert!(
+            session.document(&path).is_none(),
+            "outline_text must not open closed files"
+        );
+
+        session.open(&path).expect("open");
+        session.set_text(&path, "class Live { }\n").expect("edit");
+        let other = session
+            .outline_text(&path, "class Snapshot { }\n")
+            .expect("outline_text on open path");
+        assert!(other.declarations.iter().any(|d| d.name == "Snapshot"));
+        assert_eq!(
+            session.document(&path).expect("still open").text(),
+            "class Live { }\n",
+            "outline_text must not overwrite open document buffers"
         );
     }
 }

@@ -326,6 +326,14 @@ impl Semantic {
         })
     }
 
+    /// The declaration places of every implementation of an already-resolved
+    /// `symbol` (e.g. an interface or virtual member from a decompiled DLL).
+    #[must_use]
+    pub fn implementations_of_symbol(&self, symbol: SymbolId) -> Vec<Found> {
+        let symbols = self.implementation_symbols(symbol);
+        self.places_of_all(&symbols)
+    }
+
     /// The symbols [`Self::implementations`] leads to.
     #[must_use]
     pub fn implementation_symbols(&self, symbol: SymbolId) -> Vec<SymbolId> {
@@ -449,20 +457,18 @@ impl Semantic {
     /// that extend it among them.
     #[must_use]
     pub fn derived(&self, ty: SymbolId, transitive: bool) -> Vec<SymbolId> {
-        let map = self.derivation_map();
-        let mut found: Vec<SymbolId> = Vec::new();
-        let mut queue = vec![ty];
-        while let Some(current) = queue.pop() {
-            for &derived in map.get(&current).map_or(&[][..], Vec::as_slice) {
-                if derived != ty && !found.contains(&derived) {
-                    found.push(derived);
-                    if transitive {
-                        queue.push(derived);
-                    }
-                }
-            }
-        }
-        found
+        let symbols = self.compilation.symbols();
+        self.compilation
+            .derived_source_types(ty, transitive)
+            .into_iter()
+            .filter(|&derived| {
+                symbols
+                    .get(derived)
+                    .locations
+                    .iter()
+                    .any(|location| self.paths.contains_key(&location.tree))
+            })
+            .collect()
     }
 
     /// The types derived from whatever is at `offset`, however indirectly:
@@ -491,40 +497,6 @@ impl Semantic {
                 })
                 .collect()
         })
-    }
-
-    /// The types declared in the project's files, as opposed to those read
-    /// from assemblies or made up by the compiler.
-    fn project_types(&self) -> Vec<SymbolId> {
-        self.compilation
-            .all_types()
-            .filter(|symbol| {
-                symbol
-                    .locations
-                    .iter()
-                    .any(|location| self.paths.contains_key(&location.tree))
-                    && !self.compilation.is_from_metadata(symbol.id)
-            })
-            .map(|symbol| symbol.id)
-            .collect()
-    }
-
-    /// Each type the project derives from, with the project's types that
-    /// name it after their `:`.
-    fn derivation_map(&self) -> HashMap<SymbolId, Vec<SymbolId>> {
-        let model = SemanticModel::new(&self.compilation, 0);
-        let mut map: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
-        for ty in self.project_types() {
-            for base in model.base_types_of(ty) {
-                if let Type::Named { symbol, .. } = base {
-                    let list = map.entry(symbol).or_default();
-                    if !list.contains(&ty) {
-                        list.push(ty);
-                    }
-                }
-            }
-        }
-        map
     }
 
     // MARK: - matching members
@@ -1015,7 +987,7 @@ impl Semantic {
             if !mentions {
                 return Vec::new();
             }
-            let Some(mut view) = self.view(tree) else {
+            let Some(mut view) = self.scan_view(tree) else {
                 return Vec::new();
             };
             let mut calls: Vec<(SymbolId, bool, TextSpan, UseKind)> = Vec::new();

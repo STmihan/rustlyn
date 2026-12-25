@@ -32,6 +32,7 @@ mod sha256;
 mod warnings;
 pub use sha256::sha256;
 mod snapshot;
+mod source_table;
 mod symbol;
 pub mod timing;
 mod trees;

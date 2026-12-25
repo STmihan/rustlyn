@@ -7,10 +7,8 @@
 //! Code that is itself obsolete may use obsolete things freely, as Roslyn
 //! has it, and experimental code experimental ones.
 
-use std::collections::HashMap;
-
 use rustlyn_diagnostics::{Diagnostic, ErrorCode};
-use rustlyn_syntax::{SyntaxKind, SyntaxNode, TokenValue};
+use rustlyn_syntax::{SyntaxKind, SyntaxNode, SyntaxTree, TokenValue};
 use rustlyn_text::TextSpan;
 
 use crate::binder::{Binder, Diagnostics};
@@ -18,6 +16,7 @@ use crate::bound::{BoundBody, BoundExpression, BoundSymbol, ConstantValue};
 use crate::checks::member_display_by;
 use crate::compilation::Compilation;
 use crate::fxhash::FxHashMap;
+use crate::source_table::{FileEntries, Reading, SourceTable};
 use crate::symbol::{MethodKind, Modifiers, SymbolId, SymbolKind};
 use crate::types::Type;
 
@@ -56,14 +55,9 @@ impl Notice {
     }
 }
 
-/// The notices the source gives.
-#[derive(Debug, Default)]
-pub(crate) struct Declared {
-    symbols: HashMap<SymbolId, Notice>,
-    /// Those on a whole assembly, `[assembly: Experimental("ID")]`, by the
-    /// assembly of the file that says so.
-    assemblies: HashMap<u16, Notice>,
-}
+/// The notices the source gives. Those of a file are on its whole assembly:
+/// `[assembly: Experimental("ID")]`.
+pub(crate) type Notices = SourceTable<Notice>;
 
 /// Adds a diagnostic for every name in `body` that means an obsolete member
 /// or type of the source.
@@ -595,10 +589,7 @@ impl Context {
     fn of(compilation: &Compilation, tree: usize, member: Option<SymbolId>) -> Self {
         let mut found = Self {
             obsolete: false,
-            experimental: compilation
-                .declared_notices()
-                .assemblies
-                .contains_key(&compilation.tree_assembly(tree)),
+            experimental: assembly_notice(compilation, tree).is_some(),
         };
         let mut current = member;
         while let Some(symbol) = current {
@@ -764,18 +755,11 @@ fn notice(compilation: &Compilation, symbol: SymbolId) -> Option<Notice> {
     if compilation.is_from_metadata(symbol) {
         return compilation.loaded.obsolete.get(&symbol).cloned();
     }
-    let declared = compilation.declared_notices();
-    if let Some(found) = declared.symbols.get(&symbol) {
+    if let Some((found, _)) = declared_notices(compilation).symbols.get(&symbol) {
         return Some(found.clone());
     }
-    if declared.assemblies.is_empty() {
-        return None;
-    }
     let location = compilation.symbols().get(symbol).locations.first()?;
-    declared
-        .assemblies
-        .get(&compilation.tree_assembly(location.tree))
-        .cloned()
+    assembly_notice(compilation, location.tree).cloned()
 }
 
 /// Whether [`notice`] finds anything.
@@ -783,70 +767,93 @@ fn has_notice(compilation: &Compilation, symbol: SymbolId) -> bool {
     if compilation.is_from_metadata(symbol) {
         return compilation.loaded.obsolete.contains_key(&symbol);
     }
-    let declared = compilation.declared_notices();
+    let declared = declared_notices(compilation);
     declared.symbols.contains_key(&symbol)
-        || !declared.assemblies.is_empty() && notice(compilation, symbol).is_some()
+        || !declared.files.is_empty() && notice(compilation, symbol).is_some()
 }
 
-/// Every declaration in the source with an `[Obsolete]` or an
-/// `[Experimental]` on it. A file that never says either is neither parsed
-/// nor walked.
-///
-/// The text is asked before the tree: a compilation read back from disk
-/// parses a tree the first time it is asked for, and asking for every tree
-/// here parsed the whole project to find the handful of files that say
-/// `Obsolete` — seconds on a large one, and every tree kept after.
-fn declared_obsolete(compilation: &Compilation) -> Declared {
-    let mut found = Declared::default();
-    let binder = Binder::before_notices(compilation);
-    for tree in compilation.corlib_trees..compilation.trees().len() {
-        if !says(compilation, tree, "Obsolete") && !says(compilation, tree, "Experimental") {
-            continue;
-        }
-        let Some(syntax) = compilation.trees().get(tree) else {
+/// What the assembly of file `tree` says of all that is in it.
+fn assembly_notice(compilation: &Compilation, tree: usize) -> Option<&Notice> {
+    let assembly = compilation.tree_assembly(tree);
+    declared_notices(compilation)
+        .files
+        .iter()
+        .find(|(file, _)| compilation.tree_assembly(**file) == assembly)
+        .map(|(_, notice)| notice)
+}
+
+/// How the notices of a file are read. A file that never says either is
+/// neither parsed nor walked.
+pub(crate) const NOTICES: Reading<Notice> = Reading {
+    words: &["Obsolete", "Experimental"],
+    read: declared_in_tree,
+};
+
+/// Every notice declared in the source, computed once.
+pub(crate) fn declared_notices(compilation: &Compilation) -> &Notices {
+    compilation
+        .obsolete
+        .get_or_init(|| SourceTable::build(compilation, NOTICES))
+}
+
+fn declared_in_tree(
+    compilation: &Compilation,
+    tree: usize,
+    syntax: &SyntaxTree,
+) -> FileEntries<Notice> {
+    let root = syntax.root();
+    let binder = Binder::before_notices(compilation, tree, root.clone());
+    let mut found = FileEntries::default();
+    for list in root
+        .descendants()
+        .filter(|node| node.kind() == SyntaxKind::AttributeList)
+    {
+        let Some(declaration) = list.parent() else {
             continue;
         };
-        for list in syntax
-            .root()
-            .descendants()
-            .filter(|node| node.kind() == SyntaxKind::AttributeList)
-        {
-            let Some(declaration) = list.parent() else {
-                continue;
-            };
-            let Some(obsolete) =
-                attribute_of(declaration).or_else(|| experimental_on(&binder, tree, declaration))
-            else {
-                continue;
-            };
-            if declaration.kind() == SyntaxKind::CompilationUnit {
-                if obsolete.is_experimental() {
-                    found
-                        .assemblies
-                        .insert(compilation.tree_assembly(tree), obsolete);
-                }
-                continue;
+        found.from_constants |= experimental_attribute(declaration)
+            .is_some_and(|attribute| !is_given_literals(&attribute));
+        let Some(notice) =
+            attribute_of(declaration).or_else(|| experimental_on(&binder, tree, declaration))
+        else {
+            continue;
+        };
+        if declaration.kind() == SyntaxKind::CompilationUnit {
+            if notice.is_experimental() {
+                found.file = Some(notice);
             }
-            // A field's attributes are on the declaration that holds its
-            // declarators, and each declarator is a symbol.
-            let declared: Vec<SyntaxNode> = match declaration.kind() {
-                SyntaxKind::FieldDeclaration | SyntaxKind::EventFieldDeclaration => declaration
-                    .descendants()
-                    .filter(|node| node.kind() == SyntaxKind::VariableDeclarator)
-                    .collect(),
-                _ => vec![declaration.clone()],
-            };
-            for node in declared {
-                if let Some(symbol) = compilation
-                    .declared_symbol(tree, node.span())
-                    .or_else(|| other_part(compilation, tree, &node))
-                {
-                    found.symbols.insert(symbol, obsolete.clone());
-                }
+            continue;
+        }
+        // A field's attributes are on the declaration that holds its
+        // declarators, and each declarator is a symbol.
+        let declared: Vec<SyntaxNode> = match declaration.kind() {
+            SyntaxKind::FieldDeclaration | SyntaxKind::EventFieldDeclaration => declaration
+                .descendants()
+                .filter(|node| node.kind() == SyntaxKind::VariableDeclarator)
+                .collect(),
+            _ => vec![declaration.clone()],
+        };
+        for node in declared {
+            if let Some(symbol) = compilation
+                .declared_symbol(tree, node.span())
+                .or_else(|| other_part(compilation, tree, &node))
+            {
+                found.symbols.push((symbol, notice.clone()));
             }
         }
     }
     found
+}
+
+/// Whether every argument of an attribute is a literal, whose value is
+/// there to be read.
+fn is_given_literals(attribute: &SyntaxNode) -> bool {
+    attribute
+        .child_of_kind(SyntaxKind::AttributeArgumentList)
+        .into_iter()
+        .flat_map(|list| list.children())
+        .filter_map(|argument| argument.children().last())
+        .all(|value| value.kind() == SyntaxKind::StringLiteralExpression)
 }
 
 /// The method or property a declaring part is of, whose implementing part is
@@ -890,13 +897,10 @@ pub(crate) fn says(compilation: &Compilation, tree: usize, word: &str) -> bool {
 pub(crate) const EXPERIMENTAL_ATTRIBUTE: &str =
     "System.Diagnostics.CodeAnalysis.ExperimentalAttribute";
 
-/// What an `[Experimental]` on a declaration says. Its arguments are bound:
-/// an id is often a constant kept with the others.
-fn experimental_on(binder: &Binder<'_>, tree: usize, node: &SyntaxNode) -> Option<Notice> {
-    let compilation = binder.compilation();
+/// The attribute on a declaration that is `[Experimental]` by its name.
+fn experimental_attribute(node: &SyntaxNode) -> Option<SyntaxNode> {
     let is_field = node.kind() == SyntaxKind::FieldDeclaration;
-    let attribute = node
-        .children()
+    node.children()
         .filter(|child| child.kind() == SyntaxKind::AttributeList)
         // `[return: X]` and an automatic property's `[field: X]` are on
         // something else.
@@ -921,7 +925,14 @@ fn experimental_on(binder: &Binder<'_>, tree: usize, node: &SyntaxNode) -> Optio
                         Some("Experimental" | "ExperimentalAttribute")
                     )
                 })
-        })?;
+        })
+}
+
+/// What an `[Experimental]` on a declaration says. Its arguments are bound:
+/// an id is often a constant kept with the others.
+fn experimental_on(binder: &Binder<'_>, tree: usize, node: &SyntaxNode) -> Option<Notice> {
+    let compilation = binder.compilation();
+    let attribute = experimental_attribute(node)?;
     let bound = crate::body::BodyBinder::bind_attribute(binder, tree, node, &attribute)?;
     if compilation.symbols().qualified_name(bound.ty.symbol()?) != EXPERIMENTAL_ATTRIBUTE {
         return None;
@@ -1176,18 +1187,13 @@ fn in_nameof(declaration: &SyntaxNode, span: TextSpan) -> bool {
 }
 
 impl Compilation {
-    /// What the declarations of the source say of their use.
-    fn declared_notices(&self) -> &Declared {
-        self.obsolete.get_or_init(|| declared_obsolete(self))
-    }
-
     /// Whether anything at all is obsolete or experimental: a declaration of
     /// the source, or a type or member of a reference.
     pub(crate) fn has_obsolete(&self) -> bool {
-        let declared = self.declared_notices();
+        let declared = declared_notices(self);
         !self.loaded.obsolete.is_empty()
             || !declared.symbols.is_empty()
-            || !declared.assemblies.is_empty()
+            || !declared.files.is_empty()
     }
 
     /// What an `[Obsolete]` on `symbol` says, in the source or in an
@@ -1210,10 +1216,42 @@ mod tests {
 
     #[test]
     fn only_a_file_that_says_obsolete_is_parsed_to_find_it() {
+        let compilation = Compilation::parse_with_references(
+            vec![
+                SourceText::new(
+                    "Old.cs",
+                    "public class Old { [System.Obsolete(\"gone\")] public void M() { } }",
+                ),
+                SourceText::new("Plain.cs", "public class Plain { public void N() { } }"),
+            ],
+            &rustlyn_syntax::ParseOptions::default(),
+            &[],
+        );
+        let (old, plain) = (compilation.corlib_trees, compilation.corlib_trees + 1);
+        assert!(!compilation.trees().is_parsed(old) && !compilation.trees().is_parsed(plain));
+
+        let class = compilation.type_by_metadata_name("Old").expect("Old");
+        let method = compilation.symbols().lookup(class, "M")[0];
+        assert_eq!(
+            compilation.obsolete_of(method),
+            Some((Some("gone".to_string()), false))
+        );
+        assert!(
+            compilation.trees().is_parsed(old),
+            "the file that says it is read"
+        );
+        assert!(
+            !compilation.trees().is_parsed(plain),
+            "a file that never says Obsolete stays unparsed"
+        );
+    }
+
+    #[test]
+    fn obsolete_survives_a_snapshot_without_parsing_any_file() {
         let compilation = Compilation::create(vec![
             parse(SourceText::new(
                 "Old.cs",
-                "public class Old { [System.Obsolete(\"gone\")] public void M() { } }",
+                "public class Old { [System.Obsolete(\"gone\", true)] public void M() { } }",
             )),
             parse(SourceText::new(
                 "Plain.cs",
@@ -1227,12 +1265,13 @@ mod tests {
 
         let class = read.type_by_metadata_name("Old").expect("Old");
         let method = read.symbols().lookup(class, "M")[0];
-        let (message, _) = read.obsolete_of(method).expect("M is obsolete");
-        assert_eq!(message.as_deref(), Some("gone"));
-        assert!(read.trees().is_parsed(old), "the file that says it is read");
+        assert_eq!(
+            read.obsolete_of(method),
+            Some((Some("gone".to_string()), true))
+        );
         assert!(
-            !read.trees().is_parsed(plain),
-            "a file that never says Obsolete stays unparsed"
+            !read.trees().is_parsed(old) && !read.trees().is_parsed(plain),
+            "reloaded snapshot answers obsolete without parsing any file"
         );
     }
 }

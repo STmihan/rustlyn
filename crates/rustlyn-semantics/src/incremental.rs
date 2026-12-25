@@ -216,14 +216,13 @@ impl Compilation {
 
     /// The same for several files at once: a file and what the generators
     /// wrote for it. Each must declare what it did before.
+    ///
+    /// Works on lazy and reloaded-snapshot compilations too: only the replaced
+    /// files' previous trees are parsed to diff declarations, while untouched
+    /// files remain unparsed.
     #[must_use]
     pub fn with_trees_replaced(&self, replaced: Vec<(usize, SyntaxTree)>) -> Option<Self> {
         if replaced.is_empty() {
-            return None;
-        }
-        // A compilation read back from disk has trees not parsed yet, and
-        // what their syntax says is not to be had without parsing them all.
-        if (0..self.trees.len()).any(|at| !self.trees.is_parsed(at)) {
             return None;
         }
         let timing = crate::timing::phase("redeclare");
@@ -233,8 +232,8 @@ impl Compilation {
             if *index < self.corlib_trees || moves.contains_key(index) {
                 return None;
             }
-            let moved = Moves::between(old, tree)?;
-            if !declares_the_same(old, tree, &moved) {
+            let moved = Moves::between(&old, tree)?;
+            if !declares_the_same(&old, tree, &moved) {
                 return None;
             }
             moves.insert(*index, moved);
@@ -282,19 +281,11 @@ impl Compilation {
             .collect();
         // Syntax first, file by file, then what declaring found — as the
         // whole compilation lists them.
-        let syntax: usize = (0..self.trees.len())
-            .map(|at| {
-                self.trees
-                    .get(at)
-                    .map_or(0, |tree| tree.diagnostics().len())
-            })
-            .sum();
+        let syntax = self.syntax_diagnostic_count.min(self.diagnostics.len());
         // The old syntax diagnostics of untouched files, in their places:
         // rebuilt file by file, the edited ones from their new trees.
         let mut diagnostics = Vec::with_capacity(self.diagnostics.len());
-        let mut old_syntax = self.diagnostics[..syntax.min(self.diagnostics.len())]
-            .iter()
-            .peekable();
+        let mut old_syntax = self.diagnostics[..syntax].iter().peekable();
         for at in 0..self.trees.len() {
             let mut own = Vec::new();
             while old_syntax.peek().is_some_and(|entry| entry.tree == at) {
@@ -305,6 +296,7 @@ impl Compilation {
                 None => diagnostics.extend(own),
             }
         }
+        let syntax_diagnostic_count = diagnostics.len();
         for entry in self.diagnostics.iter().skip(syntax) {
             if moves.contains_key(&entry.tree) {
                 let span = span_in(entry.tree, entry.diagnostic.span())?;
@@ -332,12 +324,12 @@ impl Compilation {
         global_using_trees.sort_unstable();
 
         let mut trees = None::<crate::trees::Trees>;
-        for (index, tree) in replaced {
+        for (index, tree) in &replaced {
             trees = Some(
                 trees
                     .as_ref()
                     .unwrap_or(&self.trees)
-                    .with_replaced(index, tree),
+                    .with_replaced(*index, tree.clone()),
             );
         }
 
@@ -347,6 +339,7 @@ impl Compilation {
             symbols,
             global: self.global,
             diagnostics,
+            syntax_diagnostic_count,
             special_types: self.special_types,
             well_known: self.well_known,
             declarations,
@@ -374,6 +367,8 @@ impl Compilation {
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: self.options.clone(),
             priorities: std::sync::OnceLock::new(),
+            source_derivation: std::sync::OnceLock::new(),
+            metadata_derivation: std::sync::OnceLock::new(),
             assembly_references: self.assembly_references.clone(),
             namespaces_seen: RwLock::new(HashMap::new()),
             source_friends: self.source_friends.clone(),
@@ -382,6 +377,117 @@ impl Compilation {
             tree_assemblies_also: self.tree_assemblies_also.clone(),
             tree_assemblies: self.tree_assemblies.clone(),
         };
+
+        // Incrementally carry over source `[Obsolete]` and
+        // `[OverloadResolutionPriority]` tables when already computed, so a
+        // 1-file save never forces a full-project rescan on the next query.
+        // The priorities first: binding an attribute may ask for them.
+        if let Some(previous) = self.priorities.get() {
+            let updated =
+                previous.carried_over(&compilation, &replaced, crate::priority::PRIORITIES);
+            let _ = compilation.priorities.set(updated);
+        }
+        if let Some(previous) = self.obsolete.get() {
+            let updated = previous.carried_over(&compilation, &replaced, crate::obsolete::NOTICES);
+            let _ = compilation.obsolete.set(updated);
+        }
+
+        // Incrementally carry over direct source derivation edges when no
+        // `global using` file was edited, re-resolving only the types whose
+        // base-type list lies in an edited file.
+        let global_using_edited = self
+            .global_using_trees
+            .iter()
+            .any(|tree| moves.contains_key(tree))
+            || compilation
+                .global_using_trees
+                .iter()
+                .any(|tree| moves.contains_key(tree));
+        if !global_using_edited && let Some(previous) = self.source_derivation.get() {
+            let mut affected: HashSet<crate::symbol::SymbolId> = HashSet::new();
+            let mut by_tree: HashMap<usize, Vec<(crate::symbol::SymbolId, TextSpan)>> =
+                HashMap::new();
+            for symbol in &compilation.symbols.symbols[..compilation.metadata_floor] {
+                if symbol.kind != crate::symbol::SymbolKind::NamedType
+                    || symbol.locations.is_empty()
+                {
+                    continue;
+                }
+                let Some(detail) = symbol.as_named_type() else {
+                    continue;
+                };
+                let touches_edited = detail.base_types.iter().any(|reference| {
+                    reference.loaded_symbol().is_none() && moves.contains_key(&reference.0.tree)
+                });
+                if !touches_edited {
+                    continue;
+                }
+                affected.insert(symbol.id);
+                for reference in &detail.base_types {
+                    if reference.loaded_symbol().is_none() {
+                        by_tree
+                            .entry(reference.0.tree)
+                            .or_default()
+                            .push((symbol.id, reference.0.span));
+                    }
+                }
+            }
+            if affected.is_empty() {
+                let _ = compilation.source_derivation.set(previous.clone());
+            } else {
+                let mut updated = previous.clone();
+                updated.retain(|_, derived| {
+                    derived.retain(|id| !affected.contains(id));
+                    !derived.is_empty()
+                });
+                let mut touched_bases = HashSet::new();
+                for (tree, items) in by_tree {
+                    let edges = if let Some(syntax) = new_trees.get(&tree) {
+                        compilation.direct_base_edges_in_tree(tree, syntax, &items)
+                    } else if let Some(syntax) = compilation.trees.get_ephemeral(tree) {
+                        compilation.direct_base_edges_in_tree(tree, &syntax, &items)
+                    } else {
+                        Vec::new()
+                    };
+                    for (base, derived) in edges {
+                        updated.entry(base).or_default().push(derived);
+                        touched_bases.insert(base);
+                    }
+                }
+                let equatable = compilation.type_by_metadata_name("System.IEquatable`1");
+                let union_iface =
+                    compilation.type_by_metadata_name("System.Runtime.CompilerServices.IUnion");
+                for &ty in &affected {
+                    let Some(detail) = compilation.symbols.get(ty).as_named_type() else {
+                        continue;
+                    };
+                    if matches!(
+                        detail.type_kind,
+                        Some(
+                            crate::symbol::TypeKind::Record | crate::symbol::TypeKind::RecordStruct
+                        )
+                    ) && let Some(base) = equatable
+                    {
+                        updated.entry(base).or_default().push(ty);
+                        touched_bases.insert(base);
+                    }
+                    if detail.union_declaration
+                        && let Some(base) = union_iface
+                    {
+                        updated.entry(base).or_default().push(ty);
+                        touched_bases.insert(base);
+                    }
+                }
+                for base in touched_bases {
+                    if let Some(derived) = updated.get_mut(&base) {
+                        derived.sort_unstable_by_key(|id| id.0);
+                        derived.dedup();
+                    }
+                }
+                let _ = compilation.source_derivation.set(updated);
+            }
+        }
+
         drop(timing);
         Some(compilation)
     }
@@ -462,4 +568,228 @@ fn new_syntax(tree: &SyntaxTree, index: usize) -> impl Iterator<Item = Compilati
             tree: index,
             diagnostic: diagnostic.clone(),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use rustlyn_syntax::parse;
+    use rustlyn_text::SourceText;
+
+    use crate::Compilation;
+
+    #[test]
+    fn with_tree_replaced_succeeds_on_a_reloaded_unparsed_snapshot() {
+        let a = parse(SourceText::new("A.cs", "class A { public int F() => 1; }"));
+        let b = parse(SourceText::new(
+            "B.cs",
+            "class B { int G() => new A().F(); }",
+        ));
+        let built = Compilation::create(vec![a, b]);
+        let bytes = built.write_snapshot();
+        let reloaded = Compilation::read_snapshot(&bytes).expect("snapshot reads back");
+
+        let a_index = reloaded.trees().len() - 2;
+        let b_index = reloaded.trees().len() - 1;
+        assert!(!reloaded.trees().is_parsed(a_index));
+        assert!(!reloaded.trees().is_parsed(b_index));
+
+        let edited_a = parse(SourceText::new("A.cs", "class A { public int F() => 42; }"));
+        let updated = reloaded
+            .with_tree_replaced(a_index, edited_a)
+            .expect("body edit reuses reloaded snapshot without full recompile");
+
+        assert!(updated.trees().is_parsed(a_index));
+        assert!(
+            !updated.trees().is_parsed(b_index),
+            "untouched files remain unparsed"
+        );
+        assert_eq!(
+            updated.trees().source(a_index).map(SourceText::text),
+            Some("class A { public int F() => 42; }")
+        );
+        assert!(updated.semantic_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn with_tree_replaced_preserves_obsolete_and_priorities_without_rescanning() {
+        let old = parse(SourceText::new(
+            "Old.cs",
+            "public class Old { [System.Obsolete(\"gone\")] public void M() { } [OverloadResolutionPriority(3)] public void P() { } }",
+        ));
+        let edited = parse(SourceText::new(
+            "Work.cs",
+            "public class Work { public int F() => 1; }",
+        ));
+        let built = Compilation::create(vec![old, edited]);
+        let reloaded =
+            Compilation::read_snapshot(&built.write_snapshot()).expect("snapshot reads back");
+
+        let old_index = reloaded.trees().len() - 2;
+        let work_index = reloaded.trees().len() - 1;
+        assert!(!reloaded.trees().is_parsed(old_index));
+
+        let next_work = parse(SourceText::new(
+            "Work.cs",
+            "public class Work { public int F() => 99; }",
+        ));
+        let updated = reloaded
+            .with_tree_replaced(work_index, next_work)
+            .expect("body edit succeeds");
+
+        let old_type = updated.type_by_metadata_name("Old").expect("Old");
+        let m = updated.symbols().lookup(old_type, "M")[0];
+        let p = updated.symbols().lookup(old_type, "P")[0];
+        assert_eq!(
+            updated.obsolete_of(m),
+            Some((Some("gone".to_string()), false))
+        );
+        assert_eq!(crate::priority::priority(&updated, p), 3);
+        assert!(
+            !updated.trees().is_parsed(old_index),
+            "untouched Old.cs must remain unparsed after incremental save"
+        );
+    }
+
+    /// An id or a priority taken from a constant follows the constant, in
+    /// whatever file it is; and what a file said of itself or of its assembly
+    /// goes when the file no longer says it.
+    #[test]
+    fn what_attributes_say_follows_the_constants_and_files_it_comes_from() {
+        let file = |name: &str, text: &str| parse(SourceText::new(name, text));
+        let built = Compilation::create(vec![
+            file("Ids.cs", "static class Ids { public const string A = (\"ID1\"); public const int P = (3); }"),
+            file(
+                "Api.cs",
+                "using System.Diagnostics.CodeAnalysis; public class Api { [Experimental(Ids.A)] public static void M() { } [OverloadResolutionPriority(Ids.P)] public static void P() { } }",
+            ),
+            file("Use.cs", "class Use { void F() { Api.M(); } }"),
+            file(
+                "Attributes.cs",
+                "namespace System.Diagnostics.CodeAnalysis { public class ExperimentalAttribute : System.Attribute { public ExperimentalAttribute(string id) { } } }
+public class OverloadResolutionPriorityAttribute : System.Attribute { public OverloadResolutionPriorityAttribute(int p) { } }",
+            ),
+        ]);
+        let first = built.trees().len() - 4;
+        let ids = |compilation: &Compilation| -> Vec<String> {
+            compilation
+                .semantic_diagnostics()
+                .iter()
+                .filter(|entry| entry.diagnostic.own_id().is_some())
+                .map(|entry| entry.diagnostic.id())
+                .collect()
+        };
+        let priority = |compilation: &Compilation| {
+            let api = compilation.type_by_metadata_name("Api").expect("Api");
+            let method = compilation.symbols().lookup(api, "P")[0];
+            crate::priority::priority(compilation, method)
+        };
+        let read =
+            Compilation::read_snapshot(&built.write_snapshot()).expect("the snapshot reads back");
+        assert_eq!((ids(&read), priority(&read)), (vec!["ID1".to_string()], 3));
+
+        // The constants change, and the file that names them does not.
+        let changed = read
+            .with_tree_replaced(
+                first,
+                file(
+                    "Ids.cs",
+                    "static class Ids { public const string A = (\"ID2\"); public const int P = (7); }",
+                ),
+            )
+            .expect("an edit of values");
+        assert_eq!(
+            (ids(&changed), priority(&changed)),
+            (vec!["ID2".to_string()], 7)
+        );
+
+        // The using file joins an experimental assembly, and leaves it.
+        let whole = changed
+            .with_tree_replaced(
+                first + 2,
+                file(
+                    "Use.cs",
+                    "[assembly: System.Diagnostics.CodeAnalysis.Experimental(\"ALL\")] class Use { void F() { Api.M(); } }",
+                ),
+            )
+            .expect("an edit of an attribute");
+        assert_eq!(ids(&whole), Vec::<String>::new());
+        let again = whole
+            .with_tree_replaced(
+                first + 2,
+                file("Use.cs", "class Use { void F() { Api.M(); } }"),
+            )
+            .expect("an edit of an attribute");
+        assert_eq!(ids(&again), ["ID2"]);
+    }
+
+    #[test]
+    fn derivation_map_survives_snapshot_and_incremental_edits_without_parsing_untouched_files() {
+        let iface = parse(SourceText::new(
+            "Base.cs",
+            "namespace N { public interface IRoot { } public abstract class Base : IRoot { } }",
+        ));
+        let alias_user = parse(SourceText::new(
+            "Leaf.cs",
+            "using AliasBase = N.Base;\nnamespace M { public class Leaf : AliasBase { public int F() => 1; } }",
+        ));
+        let unrelated = parse(SourceText::new(
+            "Other.cs",
+            "namespace N { public class Sibling : IRoot { } }",
+        ));
+        let built = Compilation::create(vec![iface, alias_user, unrelated]);
+        let reloaded =
+            Compilation::read_snapshot(&built.write_snapshot()).expect("snapshot reads back");
+
+        let base_idx = reloaded.trees().len() - 3;
+        let leaf_idx = reloaded.trees().len() - 2;
+        let other_idx = reloaded.trees().len() - 1;
+        assert_eq!(reloaded.trees().cached_count(), 0);
+
+        let iroot = reloaded.type_by_metadata_name("N.IRoot").expect("IRoot");
+        let base = reloaded.type_by_metadata_name("N.Base").expect("Base");
+        let leaf = reloaded.type_by_metadata_name("M.Leaf").expect("Leaf");
+        let sibling = reloaded
+            .type_by_metadata_name("N.Sibling")
+            .expect("Sibling");
+
+        let direct = reloaded.derived_source_types(iroot, false);
+        assert!(
+            direct.contains(&base) && direct.contains(&sibling),
+            "{direct:?}"
+        );
+        assert!(!direct.contains(&leaf), "{direct:?}");
+
+        let transitive = reloaded.derived_source_types(iroot, true);
+        assert!(
+            transitive.contains(&base)
+                && transitive.contains(&sibling)
+                && transitive.contains(&leaf),
+            "{transitive:?}"
+        );
+        // Querying derived types after snapshot reload must not parse any file.
+        assert_eq!(reloaded.trees().cached_count(), 0);
+        assert!(!reloaded.trees().is_parsed(base_idx));
+        assert!(!reloaded.trees().is_parsed(leaf_idx));
+        assert!(!reloaded.trees().is_parsed(other_idx));
+
+        // Body edit on Leaf.cs carries over the derivation map without parsing Other.cs.
+        let edited_leaf = parse(SourceText::new(
+            "Leaf.cs",
+            "using AliasBase = N.Base;\nnamespace M { public class Leaf : AliasBase { public int F() => 42; } }",
+        ));
+        let updated = reloaded
+            .with_tree_replaced(leaf_idx, edited_leaf)
+            .expect("body edit succeeds");
+        let transitive_after = updated.derived_source_types(iroot, true);
+        assert!(
+            transitive_after.contains(&base)
+                && transitive_after.contains(&sibling)
+                && transitive_after.contains(&leaf),
+            "{transitive_after:?}"
+        );
+        assert!(
+            !updated.trees().is_parsed(other_idx),
+            "untouched Other.cs must remain unparsed after incremental save"
+        );
+    }
 }
