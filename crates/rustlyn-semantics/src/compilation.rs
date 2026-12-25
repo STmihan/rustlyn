@@ -1756,6 +1756,7 @@ impl Compilation {
     }
 
     fn semantic_diagnostics_here(&self) -> Vec<CompilationDiagnostic> {
+        let _whole = self.trees.keep_all();
         let mut sink = self.check_declarations(None);
 
         // Then the bodies, where names and expressions are bound.

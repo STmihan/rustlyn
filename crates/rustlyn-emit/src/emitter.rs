@@ -847,6 +847,7 @@ fn emit_assembly(
     library: bool,
     main_type: Option<&str>,
 ) -> Result<Emitted, EmitError> {
+    let _whole = compilation.trees().keep_all();
     // Lowering and generating code walk each body as deep as it nests, here
     // and in every other way of asking for them below: whoever asks may be
     // on a main thread's one megabyte.
@@ -957,6 +958,7 @@ pub fn survey_with_resources(
     name: &str,
     resources: &[Resource],
 ) -> Result<(Emitted, Vec<(String, String)>), EmitError> {
+    let _whole = compilation.trees().keep_all();
     rustlyn_semantics::parallel::deep(|| survey_here(compilation, name, resources))
 }
 

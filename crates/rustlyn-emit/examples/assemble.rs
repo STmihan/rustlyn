@@ -119,10 +119,12 @@ fn main() -> std::process::ExitCode {
         |stem| stem.to_string_lossy().into(),
     );
     let started = std::time::Instant::now();
+    let whole = compilation.trees().keep_all();
     let result = rustlyn_emit::survey_with_resources(&compilation, &name, &resources);
     // The process ends here, and handing a whole compilation back to the
     // allocator one node at a time is a second the operating system does in
     // no time at all.
+    std::mem::forget(whole);
     std::mem::forget(compilation);
     match result {
         Ok((emitted, skipped)) => {

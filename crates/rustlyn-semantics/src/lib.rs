@@ -63,6 +63,6 @@ pub use symbol::{
     Modifiers, NamedType, Parameter, Property, RefKind, Symbol, SymbolId, SymbolKind, Symbols,
     SynthesizedType, TypeKind, TypeParameter, TypeSyntaxRef, Variance,
 };
-pub use trees::Trees;
+pub use trees::{KeptTrees, Trees};
 pub use types::{FunctionPointer, TupleElement, Type};
 pub use unions::UnionMembers;

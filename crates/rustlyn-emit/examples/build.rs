@@ -170,6 +170,8 @@ fn run() -> std::process::ExitCode {
         }
         .with_options(compilation_options),
     );
+    // Checked, and then emitted: the same trees for both.
+    let _whole = compilation.trees().keep_all();
     let mut failed = false;
     for entry in compilation.source_diagnostics() {
         println!("{}", compilation.render(entry));
