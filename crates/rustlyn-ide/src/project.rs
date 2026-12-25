@@ -3633,7 +3633,7 @@ mod tests {
             let mut references = References::default();
             references.add_newer(first, &built);
             references.add_newer(second, &built);
-            assert_eq!(references.paths, [new.clone()]);
+            assert_eq!(references.paths, std::slice::from_ref(&new));
         }
         // What a project names itself stays, whatever the version.
         let mut references = References::default();
