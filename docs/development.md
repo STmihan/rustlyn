@@ -57,10 +57,14 @@ incremental generator via `dotnet build`.
 * [`.github/workflows/corpus.yml`](../.github/workflows/corpus.yml): compiles and
   verifies the pinned external corpus
   [`STmihan/csharp-compiler-corpus`](https://github.com/STmihan/csharp-compiler-corpus)
-  (22 open-source C# libraries plus `Constructions`) against `csc` in parallel with
-  `ci.yml` — on .NET 10 for PRs and pushes to `master`, and across .NET 8, 9, 10, and 11
-  nightly and on manual dispatch. Roslyn has a job of its own; the corpus compiles it on
-  .NET 10 and 11.
+  (25 open-source C# projects, Roslyn among them, plus `Constructions` and
+  `UnityConstructions`) against `csc` in parallel with `ci.yml`, for PRs, pushes to
+  `master` and on manual dispatch. One job builds Rustlyn; the others take that build,
+  one for each of .NET 8, 9, 10 and 11 and each of the corpus's profiles `modern`
+  (`preview`, not optimized) and `unity` (C# 9, optimized), and one for `release`
+  (`preview`, optimized) on .NET 10. Roslyn has jobs of its own on .NET 10 and 11; the
+  corpus does not compile it on 8 and 9, nor as `unity`. Everything has to pass: there
+  is no list of known failures.
 * [`.github/workflows/fuzz.yml`](../.github/workflows/fuzz.yml): nightly editor-layer
   fuzzing.
 
