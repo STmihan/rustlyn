@@ -756,6 +756,8 @@ pub fn machine_body<'a>(
         fold_iterator_tries(&mut stmts, &finally_bodies);
         strip_try_markers(&mut stmts);
     }
+    let mut zeroed = crate::assigned::read_unassigned(&stmts);
+    zeroed.extend(set_to_default(&stmts));
     drop_final_clears(&mut stmts, &field_locals);
     if !matches!(ctx.this_type, TypeSig::ByRef(_)) {
         replace_this_copy(&mut stmts);
@@ -766,6 +768,7 @@ pub fn machine_body<'a>(
         slot_types: &blocks.slot_types,
         extra_locals: std::cell::RefCell::new(Vec::new()),
         hints: std::cell::RefCell::new(hints),
+        zeroed: std::cell::RefCell::new(zeroed),
     };
     if crate::expression_trees::has_trees(resolver, &stmts) {
         crate::simplify::simplify(&typer, &mut stmts);
@@ -862,6 +865,7 @@ pub fn machine_body<'a>(
     }
     let extras = typer.extra_locals.into_inner();
     let local_hints = typer.hints.into_inner();
+    let zeroed = typer.zeroed.into_inner();
     let mut ctx = ctx;
     ctx.locals.extend(extras);
     let mut consumed = options.consumed.borrow_mut();
@@ -872,6 +876,7 @@ pub fn machine_body<'a>(
         stmts,
         param_names: outer_params,
         local_hints,
+        zeroed,
         ctx,
         slot_types: blocks.slot_types,
         is_async: machine.kind == Kind::Async,
@@ -1288,6 +1293,24 @@ fn fold_iterator_tries(stmts: &mut Vec<Stmt>, finally_bodies: &HashMap<String, V
             }
         }
     }
+}
+
+/// The locals `default` of a value type is stored in. The compiler lets go
+/// of a value that way, and where the source reads it afterwards the store
+/// is dropped all the same: it reads the zero of its declaration instead.
+fn set_to_default(stmts: &[Stmt]) -> HashSet<crate::assigned::Place> {
+    let mut found = HashSet::new();
+    for stmt in stmts {
+        stmt.walk_exprs(&mut |e| {
+            if let Expr::Assign(target, value) = e
+                && let Expr::Local(local) = target.as_ref()
+                && matches!(value.as_ref(), Expr::Default(_))
+            {
+                found.insert(crate::assigned::Place::Local(*local));
+            }
+        });
+    }
+    found
 }
 
 /// A hoisted local set to `null` right before a `yield break` or at the end

@@ -82,6 +82,8 @@ pub struct Decompiled<'a> {
     pub param_names: Vec<String>,
     /// Names the simplifier suggests for locals it made or renamed.
     pub local_hints: HashMap<u16, String>,
+    /// The variables the IL reads the zero of that it starts them with.
+    pub zeroed: std::collections::HashSet<assigned::Place>,
     /// Whether the method carries an `AsyncStateMachine` attribute.
     pub is_async: bool,
     /// Whether the constructor's base call has no arguments.
@@ -95,7 +97,20 @@ impl<'a> Decompiled<'a> {
         let mut printer =
             print::Printer::new(&self.ctx, self.param_names.clone(), &self.slot_types);
         printer.hints = self.local_hints.clone();
+        printer.zeroed = self.zeroed.clone();
         printer
+    }
+
+    /// The stack slots with their types, in the order they were made: what
+    /// is numbered after them comes out the same every time.
+    pub(crate) fn slots_in_order(&self) -> Vec<(u32, TypeSig)> {
+        let mut slots: Vec<_> = self
+            .slot_types
+            .iter()
+            .map(|(id, ty)| (*id, ty.clone()))
+            .collect();
+        slots.sort_unstable_by_key(|(id, _)| *id);
+        slots
     }
 
     /// The type a field token of this assembly belongs to.
@@ -342,6 +357,7 @@ pub fn decompile_body<'a>(
         slot_types: &blocks.slot_types,
         extra_locals: std::cell::RefCell::new(Vec::new()),
         hints: std::cell::RefCell::new(HashMap::new()),
+        zeroed: std::cell::RefCell::new(assigned::read_unassigned(&stmts)),
     };
     simplify::simplify(&typer, &mut stmts);
     if debug {
@@ -383,6 +399,7 @@ pub fn decompile_body<'a>(
     simplify::retype_span_strings(&typer, &stmts, &mut retyped, &mut slot_types);
     simplify::retype_object_slots(&typer, &stmts, &mut slot_types);
     let local_hints = typer.hints.into_inner();
+    let zeroed = typer.zeroed.into_inner();
     let mut ctx = ctx;
     ctx.locals = retyped;
     if matches!(stmts.last(), Some(Stmt::Return(None))) {
@@ -405,6 +422,7 @@ pub fn decompile_body<'a>(
         stmts,
         param_names: param_names(resolver, method_row, sig.parameters.len()),
         local_hints,
+        zeroed,
         ctx,
         slot_types,
         is_async,

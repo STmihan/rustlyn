@@ -45,6 +45,8 @@ pub struct Printer<'c, 'a> {
     /// Variables C# would call unassigned somewhere they are read: they are
     /// declared with a value.
     unassigned: HashSet<Var>,
+    /// The variables the IL reads the zero of that it starts them with.
+    pub(crate) zeroed: HashSet<crate::assigned::Place>,
     /// Variables only ever passed as `out` and never read: `out T _`.
     discards: HashSet<Var>,
     /// Variables declared in the block at each path, each right before
@@ -206,6 +208,7 @@ impl<'c, 'a> Printer<'c, 'a> {
         Self {
             field_keyword: None,
             unassigned: HashSet::new(),
+            zeroed: HashSet::new(),
             hints: HashMap::new(),
             ctx,
             param_names,
@@ -238,6 +241,8 @@ impl<'c, 'a> Printer<'c, 'a> {
         }
         self.unassigned = crate::assigned::read_unassigned(stmts)
             .into_iter()
+            // Where the IL itself stores first, a store was lost since.
+            .filter(|place| self.zeroed.contains(place))
             .map(|place| match place {
                 crate::assigned::Place::Local(at) => Var::Local(at),
                 crate::assigned::Place::Slot(at) => Var::Slot(at),
@@ -322,6 +327,7 @@ impl<'c, 'a> Printer<'c, 'a> {
             slot_types: &slot_types,
             extra_locals: std::cell::RefCell::new(Vec::new()),
             hints: std::cell::RefCell::new(HashMap::new()),
+            zeroed: std::cell::RefCell::default(),
         }
         .type_of(expr)
     }
@@ -2152,9 +2158,23 @@ impl<'c, 'a> Printer<'c, 'a> {
                                     if self.ctx.resolver.is_nullable(ty)
                                         && arguments.first() == Some(boxed))
                         }
+                        // Of a string none ever is, and an operator of the
+                        // type's own takes one.
                         Expr::Str(_) => {
-                            !matches!(ty, TypeSig::Generic { .. })
-                                || self.ctx.resolver.is_nullable(ty)
+                            let named = match ty {
+                                TypeSig::Generic { arguments, .. }
+                                    if self.ctx.resolver.is_nullable(ty) =>
+                                {
+                                    arguments.first()
+                                }
+                                TypeSig::Generic { .. } => None,
+                                other => Some(other),
+                            };
+                            named.is_some_and(|named| {
+                                !["op_Implicit", "op_Explicit"].iter().any(|operator| {
+                                    self.ctx.resolver.declares_method(named, operator)
+                                })
+                            })
                         }
                         _ => false,
                     } =>
@@ -2680,6 +2700,7 @@ impl<'c, 'a> Printer<'c, 'a> {
         let a_reference = matches!(
             value,
             Expr::Local(_)
+                | Expr::Slot(_)
                 | Expr::Arg(_)
                 | Expr::Call { .. }
                 | Expr::Index { .. }

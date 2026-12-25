@@ -1296,3 +1296,106 @@ class Program
     };
     expect(&text, &["= default("]);
 }
+
+/// What `csc` and this compiler make of these has more than one reading,
+/// and the text has to keep the one that prints the same.
+#[test]
+fn values_and_references_keep_what_they_are() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Linq.Expressions;
+
+struct T
+{
+    public string S;
+    public static implicit operator T(string s) => new T { S = s };
+}
+
+class Program
+{
+    static void Show(T t) => Console.WriteLine(t.S);
+    static void M(DayOfWeek a = DayOfWeek.Friday, long l = 5, bool b = false, params string[] c)
+        => Console.WriteLine(a + " " + l + " " + b + " " + c.Length);
+
+    static void Main()
+    {
+        T t = "b";
+        Show(t);
+        Show("c");
+        M();
+        M(DayOfWeek.Monday, 1, true, "x");
+        int?[] a = { 1, null };
+        int i = 0;
+        a[i++] += 2;
+        a[i++] += 2;
+        Console.WriteLine(a[0] + "|" + a[1] + "|" + i);
+        Expression<Func<string, char>> first = s => s[0];
+        Console.WriteLine(first + " " + first.Compile()("hi"));
+    }
+}
+"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "DayOfWeek a = DayOfWeek.Friday, long l = 5, bool b = false, params string[] c",
+            "Show((T)\"b\")",
+            "s[0]",
+        ],
+    );
+}
+
+/// The same assembly is the same text, however often it is read.
+#[test]
+fn the_text_is_the_same_every_time() {
+    let Some(references) = references() else {
+        println!("note: skipped; no .NET shared framework was found");
+        return;
+    };
+    let images: Vec<&[u8]> = references.iter().map(Vec::as_slice).collect();
+    let path = format!(
+        "{}/tests/fixtures/roslyn_modern_debug.dll",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(path).expect("fixture");
+    let read =
+        || decompile_with_references(&bytes, &images, None, &Options::default()).expect("readable");
+    let first = read();
+    for _ in 0..4 {
+        assert!(read() == first, "two readings differ");
+    }
+}
+
+/// Roslyn keeps the address of `values[at++]` on the stack where this
+/// compiler works out the parts again: what is stored through it stays. And
+/// a captured variable whose value is not found is left without one, for
+/// the text not to compile, rather than be given a zero nobody wrote.
+#[test]
+fn a_store_through_a_reference_stays_and_no_zero_is_made_up() {
+    let Some(references) = references() else {
+        println!("note: skipped; no .NET shared framework was found");
+        return;
+    };
+    let images: Vec<&[u8]> = references.iter().map(Vec::as_slice).collect();
+    let path = format!(
+        "{}/tests/fixtures/roslyn_stores.dll",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(path).expect("fixture");
+    let text =
+        decompile_with_references(&bytes, &images, None, &Options::default()).expect("readable");
+    expect(
+        &text,
+        &[
+            "ref int? num2 = ref values[at++];",
+            "num2 = (num.HasValue ? (num.GetValueOrDefault() + 2) : default(int?));",
+            "ref int? num2 = ref slots[at].Count;",
+            "num2 = (num.HasValue ? (num.GetValueOrDefault() - 1) : default(int?));",
+        ],
+    );
+    assert!(!text.contains("factor = default"), "{text}");
+}

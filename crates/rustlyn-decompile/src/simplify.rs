@@ -25,6 +25,8 @@ pub struct Typer<'c, 'a> {
     pub extra_locals: std::cell::RefCell<Vec<TypeSig>>,
     /// Names suggested for locals: a captured variable keeps its field's.
     pub hints: std::cell::RefCell<HashMap<u16, String>>,
+    /// Variables the IL reads the zero of that it starts them with.
+    pub zeroed: std::cell::RefCell<HashSet<crate::assigned::Place>>,
 }
 
 impl Typer<'_, '_> {
@@ -229,15 +231,19 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
     crate::fit::fit_arguments(typer, stmts);
     for _ in 0..4 {
         rewrite_exprs(typer, stmts);
-        let reads = Uses {
-            slots: slot_reads(stmts),
+        let mut reads = Uses {
+            slots: slot_reads(typer, stmts),
             locals: typed_local_uses(typer, stmts),
             args_written: args_written(stmts),
             gotos: all_goto_counts(stmts),
         };
         // Copies are propagated over the whole body: a slot's assignments
         // may sit in different branches.
-        propagate_slot_copies(stmts, &reads);
+        if propagate_slot_copies(typer, stmts, &reads) {
+            // What was copied is read once more for each copy gone.
+            reads.slots = slot_reads(typer, stmts);
+            reads.locals = typed_local_uses(typer, stmts);
+        }
         propagate_immutable_locals(typer, stmts, &reads);
         drop_dead_local_stores(typer, stmts, &reads);
         simplify_block(typer, stmts, &reads);
@@ -264,7 +270,7 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
     }
     if moved {
         let reads = Uses {
-            slots: slot_reads(stmts),
+            slots: slot_reads(typer, stmts),
             locals: typed_local_uses(typer, stmts),
             args_written: args_written(stmts),
             gotos: all_goto_counts(stmts),
@@ -1360,8 +1366,9 @@ fn own_exprs<'s>(stmt: &'s Stmt, visit: &mut dyn FnMut(&'s Expr)) {
     }
 }
 
-/// How often each slot is read anywhere in the statements.
-fn slot_reads(stmts: &[Stmt]) -> HashMap<u32, usize> {
+/// How often each slot is read anywhere in the statements: a store through
+/// the reference one holds reads it too.
+fn slot_reads(typer: &Typer<'_, '_>, stmts: &[Stmt]) -> HashMap<u32, usize> {
     let mut reads: HashMap<u32, usize> = HashMap::new();
     fn count(expr: &Expr, reads: &mut HashMap<u32, usize>) {
         expr.walk(&mut |e| {
@@ -1370,11 +1377,14 @@ fn slot_reads(stmts: &[Stmt]) -> HashMap<u32, usize> {
             }
         });
     }
-    fn scan(stmts: &[Stmt], reads: &mut HashMap<u32, usize>) {
+    fn scan(typer: &Typer<'_, '_>, stmts: &[Stmt], reads: &mut HashMap<u32, usize>) {
         for stmt in stmts {
             if let Some((target, value)) = assignment(stmt)
                 && slot_of(target).is_some()
             {
+                if stores_through(typer, target, value) {
+                    count(target, reads);
+                }
                 count(value, reads);
                 continue;
             }
@@ -1383,17 +1393,17 @@ fn slot_reads(stmts: &[Stmt]) -> HashMap<u32, usize> {
                 if let Expr::Lambda { body, .. } = e
                     && let Body::Block(inner) = body.as_ref()
                 {
-                    scan(inner, reads);
+                    scan(typer, inner, reads);
                 } else {
                     count(e, reads);
                 }
             });
             for block in stmt.blocks() {
-                scan(block, reads);
+                scan(typer, block, reads);
             }
         }
     }
-    scan(stmts, &mut reads);
+    scan(typer, stmts, &mut reads);
     reads
 }
 
@@ -1853,7 +1863,8 @@ fn fold_ref_compounds(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses: &Uses)
         let variable = variable.clone();
         let used_once = match &variable {
             Expr::Local(r) => matches!(uses.locals.get(r), Some((2, 1, _))),
-            Expr::Slot(slot) => uses.slots.get(slot) == Some(&1),
+            // The read, and the store.
+            Expr::Slot(slot) => uses.slots.get(slot) == Some(&2),
             _ => false,
         };
         if !matches!(typer.type_of(&variable), Some(TypeSig::ByRef(_))) || !used_once {
@@ -4079,21 +4090,23 @@ fn hoist_invoked_lambdas(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) -> bool {
 
 /// A slot that only ever holds one variable that nothing rewrites is that
 /// variable: the copies made where a branch carried it are dropped.
-fn propagate_slot_copies(stmts: &mut Vec<Stmt>, uses: &Uses) -> bool {
+fn propagate_slot_copies(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, uses: &Uses) -> bool {
     let mut values: BTreeMap<u32, Vec<Expr>> = BTreeMap::new();
-    fn scan(stmts: &[Stmt], values: &mut BTreeMap<u32, Vec<Expr>>) {
+    fn scan(typer: &Typer<'_, '_>, stmts: &[Stmt], values: &mut BTreeMap<u32, Vec<Expr>>) {
         for stmt in stmts {
             if let Some((target, value)) = assignment(stmt)
                 && let Some(slot) = slot_of(target)
+                // One through a reference gives the reference no value.
+                && !stores_through(typer, target, value)
             {
                 values.entry(slot).or_default().push(value.clone());
             }
             for block in stmt.blocks() {
-                scan(block, values);
+                scan(typer, block, values);
             }
         }
     }
-    scan(stmts, &mut values);
+    scan(typer, stmts, &mut values);
     // Resolve slot-to-slot copies first, so `s2 = s1; s1 = x` reads as `x`.
     let mut resolved: BTreeMap<u32, Expr> = BTreeMap::new();
     let stable = |expr: &Expr, uses: &Uses| -> bool {
@@ -4151,13 +4164,15 @@ fn propagate_slot_copies(stmts: &mut Vec<Stmt>, uses: &Uses) -> bool {
         }
         resolved.insert(slot, value);
     }
-    fn apply(stmts: &mut Vec<Stmt>, resolved: &BTreeMap<u32, Expr>) {
+    fn apply(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, resolved: &BTreeMap<u32, Expr>) {
         stmts.retain(|stmt| {
-            !matches!(assignment(stmt), Some((target, _)) if slot_of(target).is_some_and(|slot| resolved.contains_key(&slot)))
+            !matches!(assignment(stmt), Some((target, value))
+                if slot_of(target).is_some_and(|slot| resolved.contains_key(&slot))
+                    && !stores_through(typer, target, value))
         });
         for stmt in stmts.iter_mut() {
             for block in stmt.blocks_mut() {
-                apply(block, resolved);
+                apply(typer, block, resolved);
             }
             stmt.map_exprs(&mut |e| {
                 if let Some(slot) = slot_of(e)
@@ -4168,7 +4183,7 @@ fn propagate_slot_copies(stmts: &mut Vec<Stmt>, uses: &Uses) -> bool {
             });
         }
     }
-    apply(stmts, &resolved);
+    apply(typer, stmts, &resolved);
     true
 }
 
@@ -6772,7 +6787,7 @@ fn fold_compound(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) -> bool {
 /// Slots nothing reads are dropped, and the ones read more than once stay
 /// as temporaries.
 fn drop_dead_slots(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
-    let reads = slot_reads(stmts);
+    let reads = slot_reads(typer, stmts);
     fn prune(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, reads: &HashMap<u32, usize>) {
         let mut index = 0;
         while index < stmts.len() {
@@ -6800,6 +6815,41 @@ fn drop_dead_slots(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) {
         }
     }
     prune(typer, stmts, &reads);
+}
+
+/// Whether an assignment to a slot stores through the reference the slot
+/// holds, and leaves the slot as it was: a value is given, no reference.
+fn stores_through(typer: &Typer<'_, '_>, target: &Expr, value: &Expr) -> bool {
+    fn reference(typer: &Typer<'_, '_>, expr: &Expr) -> bool {
+        match expr {
+            Expr::Unary(UnOp::AddressOf, _) => true,
+            // An address moved, and an element of a `fixed` buffer, which is
+            // written for its address.
+            Expr::Binary(BinOp::Add | BinOp::Sub, base, _)
+                if matches!(base.as_ref(), Expr::Unary(UnOp::AddressOf, _)) =>
+            {
+                true
+            }
+            Expr::Index { array, .. }
+                if typer
+                    .type_of(array)
+                    .is_some_and(|ty| typer.ctx.resolver.fixed_buffer_element(&ty).is_some()) =>
+            {
+                true
+            }
+            // `r | x` has the type of `r`, and is a value.
+            Expr::Local(_)
+            | Expr::Slot(_)
+            | Expr::Arg(_)
+            | Expr::Call { .. }
+            | Expr::Property { .. }
+            | Expr::Field { .. }
+            | Expr::Index { .. } => matches!(typer.type_of(expr), Some(TypeSig::ByRef(_))),
+            Expr::Conditional(_, a, b) => reference(typer, a) && reference(typer, b),
+            _ => false,
+        }
+    }
+    reference(typer, target) && !reference(typer, value)
 }
 
 trait PipeAssignment {
@@ -6840,7 +6890,7 @@ fn fold_filter(typer: &Typer<'_, '_>, catch: &mut Catch) {
     for _ in 0..2 {
         rewrite_exprs(typer, stmts);
         let reads = Uses {
-            slots: slot_reads(stmts),
+            slots: slot_reads(typer, stmts),
             locals: HashMap::new(),
             args_written: HashSet::new(),
             gotos: all_goto_counts(stmts),

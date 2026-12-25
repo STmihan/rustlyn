@@ -1588,28 +1588,22 @@ impl<'a> Writer<'a> {
     /// What the flags of a parameter say that its modifiers and its default
     /// value do not: `[In]`, `[Out]`, `[Optional]` and
     /// `[DefaultParameterValue]`.
-    fn direction_attributes(&self, parameter: Token, flags: u32) -> Vec<String> {
+    fn direction_attributes(
+        &self,
+        parameter: Token,
+        flags: u32,
+        generics: &Generics,
+    ) -> Vec<String> {
         const IN: u32 = 0x0001;
         const OUT: u32 = 0x0002;
         const OPTIONAL: u32 = 0x0010;
         const HAS_DEFAULT: u32 = 0x1000;
         let mut names: Vec<String> = Vec::new();
-        let methods = self.resolver.assembly.table(table::METHOD_DEF);
-        // The method whose parameters the row is among, for its type.
-        let by_ref = (1..=methods.len())
-            .take_while(|row| {
-                methods
-                    .row(*row)
-                    .is_some_and(|method| method.number(5) <= parameter.row())
-            })
-            .last()
-            .and_then(|row| methods.row(row))
-            .and_then(|method| self.resolver.method_sig_at(method.number(4)))
-            .zip(self.resolver.assembly.row(parameter))
-            .is_some_and(|(sig, row)| {
-                let at = row.number(1).wrapping_sub(1) as usize;
-                matches!(sig.parameters.get(at), Some(TypeSig::ByRef(_)))
-            });
+        if flags & (IN | OUT | OPTIONAL | HAS_DEFAULT) == 0 {
+            return names;
+        }
+        let ty = self.type_of_parameter(parameter);
+        let by_ref = matches!(ty, Some(TypeSig::ByRef(_)));
         if flags & IN != 0 && (!by_ref || flags & OUT != 0) {
             names.push("System.Runtime.InteropServices.In".into());
         }
@@ -1626,12 +1620,66 @@ impl<'a> Writer<'a> {
             && flags & OPTIONAL == 0
             && let Some(constant) = self.resolver.constant_of(parameter)
         {
-            names.push(format!(
-                "System.Runtime.InteropServices.DefaultParameterValue({})",
-                constant_text(&constant)
-            ));
+            names.push(self.default_parameter_value(&constant, ty.as_ref(), generics));
         }
         names.into_iter().map(|name| format!("[{name}]")).collect()
+    }
+
+    /// The type of the parameter a `Param` row is of, which only the
+    /// signature of its method says.
+    fn type_of_parameter(&self, parameter: Token) -> Option<TypeSig> {
+        let methods = self.resolver.assembly.table(table::METHOD_DEF);
+        // Methods come in the order of their parameters: the one sought is
+        // the last whose parameters start no later than the row.
+        let (mut low, mut high) = (1, methods.len() + 1);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if methods.row(middle)?.number(5) <= parameter.row() {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        let method = methods.row(low.checked_sub(1)?)?;
+        let sequence = self.resolver.assembly.row(parameter)?.number(1);
+        let sig = self.resolver.method_sig_at(method.number(4))?;
+        sig.parameters
+            .get(sequence.checked_sub(1)? as usize)
+            .cloned()
+    }
+
+    /// `[DefaultParameterValue]` for a constant, whose argument has to be of
+    /// the parameter's own type (CS1908).
+    fn default_parameter_value(
+        &self,
+        constant: &Constant,
+        ty: Option<&TypeSig>,
+        generics: &Generics,
+    ) -> String {
+        let value = constant_text(constant);
+        let ty = match ty {
+            Some(TypeSig::ByRef(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let typed = match (constant, ty) {
+            (
+                Constant::Int(_),
+                Some(
+                    ty @ (TypeSig::SByte
+                    | TypeSig::Byte
+                    | TypeSig::Int16
+                    | TypeSig::UInt16
+                    | TypeSig::UInt32
+                    | TypeSig::Int64
+                    | TypeSig::UInt64),
+                ),
+            ) => format!("({}){value}", self.tn(ty, generics)),
+            (Constant::Int(value), Some(ty)) if self.resolver.enum_underlying(ty).is_some() => {
+                self.enum_number(ty, *value, generics)
+            }
+            _ => value,
+        };
+        format!("System.Runtime.InteropServices.DefaultParameterValue({typed})")
     }
 
     /// The attributes of a method and of its result.
@@ -1817,7 +1865,7 @@ impl<'a> Writer<'a> {
                 texts.push(text);
             }
             if parent.table() == table::PARAM {
-                texts.extend(self.direction_attributes(parent, flags));
+                texts.extend(self.direction_attributes(parent, flags, generics));
             }
             if parent.table() == table::FIELD
                 && let Some(offset) = self
@@ -2138,22 +2186,25 @@ impl<'a> Writer<'a> {
             let _ = write!(text, " {}", escape_name(&names[index]));
             // Nothing can be left out before a parameter that cannot: the
             // value of an extension indexer's setter is such a one.
+            // A `params` array can be.
             let trailing = params.iter().all(|(sequence, flags, _)| {
-                (*sequence as usize) <= index + 1 || flags & 0x0010 != 0
-            }) || (index + 2 == sig.parameters.len()
-                && param_row_of(index + 2).is_some_and(|token| {
-                    self.resolver
-                        .has_attribute(token, "System.ParamArrayAttribute")
-                }));
+                let at = *sequence as usize;
+                at <= index + 1
+                    || flags & 0x0010 != 0
+                    || at == sig.parameters.len()
+                        && param_row_of(at).is_some_and(|token| {
+                            self.resolver
+                                .has_attribute(token, "System.ParamArrayAttribute")
+                        })
+            });
             if !trailing
                 && flags & 0x1010 == 0x1010
                 && let Some(constant) =
                     param_token.and_then(|token| self.resolver.constant_of(token))
             {
                 text = format!(
-                    "[System.Runtime.InteropServices.Optional, \
-                     System.Runtime.InteropServices.DefaultParameterValue({})] {text}",
-                    constant_text(&constant)
+                    "[System.Runtime.InteropServices.Optional, {}] {text}",
+                    self.default_parameter_value(&constant, Some(ty), generics)
                 );
             }
             if trailing {

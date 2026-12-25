@@ -43,6 +43,10 @@ fn join(a: State, b: State) -> State {
 const ROUNDS: usize = 16;
 
 /// The variables read, on some path, before anything is stored in them.
+///
+/// One nothing is ever stored in is not among them. No C# compiles to it:
+/// its value was lost on the way here, and a made-up zero would hide that
+/// from whoever compiles the text.
 #[must_use]
 pub fn read_unassigned(stmts: &[Stmt]) -> HashSet<Place> {
     let mut flow = Flow {
@@ -57,7 +61,7 @@ pub fn read_unassigned(stmts: &[Stmt]) -> HashSet<Place> {
             break;
         }
     }
-    flow.found
+    flow.found.intersection(&flow.stored).copied().collect()
 }
 
 /// How many times each variable is named.
@@ -76,6 +80,8 @@ fn mentions(stmts: &[Stmt]) -> HashMap<Place, usize> {
 #[derive(Default)]
 struct Flow {
     found: HashSet<Place>,
+    /// What anything at all is stored in.
+    stored: HashSet<Place>,
     /// The state every jump to a label agrees on.
     labels: HashMap<u32, State>,
     /// Where `break` and `continue` go, innermost last.
@@ -91,7 +97,8 @@ impl Flow {
         }
     }
 
-    fn assign(place: Place, state: &mut State) {
+    fn assign(&mut self, place: Place, state: &mut State) {
+        self.stored.insert(place);
         if let Some(known) = state {
             known.insert(place);
         }
@@ -124,7 +131,7 @@ impl Flow {
                 }
                 self.expr(value, state);
                 if let Some(place) = filled {
-                    Self::assign(place, state);
+                    self.assign(place, state);
                 }
             }
             Expr::Call {
@@ -150,7 +157,7 @@ impl Flow {
                     }
                 }
                 for place in given {
-                    Self::assign(place, &mut inner);
+                    self.assign(place, &mut inner);
                 }
                 // The arguments of `x?.M(…)` may never be worked out.
                 if !skipped {
@@ -176,7 +183,7 @@ impl Flow {
             Expr::Lambda { params, body, .. } => {
                 let mut inner = state.clone();
                 for param in params {
-                    Self::assign(Place::Local(*param), &mut inner);
+                    self.assign(Place::Local(*param), &mut inner);
                 }
                 self.nested(|flow| match body.as_ref() {
                     Body::Expr(value) => flow.expr(value, &mut inner.clone()),
@@ -218,7 +225,7 @@ impl Flow {
                 self.expr(inner, &mut state);
                 let mut matched = state.clone();
                 if let Some(place) = Place::of(target) {
-                    Self::assign(place, &mut matched);
+                    self.assign(place, &mut matched);
                 }
                 (matched, state)
             }
@@ -266,7 +273,7 @@ impl Flow {
                 match value {
                     Some(value) => {
                         self.expr(value, &mut state);
-                        Self::assign(Place::Local(*local), &mut state);
+                        self.assign(Place::Local(*local), &mut state);
                     }
                     None => {
                         if let Some(known) = &mut state {
@@ -325,7 +332,7 @@ impl Flow {
             } => {
                 self.expr(source, &mut state);
                 let mut inner = state.clone();
-                Self::assign(Place::Local(*local), &mut inner);
+                self.assign(Place::Local(*local), &mut inner);
                 self.looped(body, inner);
                 state
             }
@@ -336,13 +343,13 @@ impl Flow {
             } => {
                 self.expr(resource, &mut state);
                 if let Some(local) = local {
-                    Self::assign(Place::Local(*local), &mut state);
+                    self.assign(Place::Local(*local), &mut state);
                 }
                 self.block(body, state)
             }
             Stmt::Fixed { local, init, body } => {
                 self.expr(init, &mut state);
-                Self::assign(Place::Local(*local), &mut state);
+                self.assign(Place::Local(*local), &mut state);
                 self.block(body, state)
             }
             Stmt::Lock { target, body } => {
@@ -374,7 +381,7 @@ impl Flow {
                 for catch in catches {
                     let mut inner = state.clone();
                     if let Some(variable) = catch.variable {
-                        Self::assign(Place::Local(variable), &mut inner);
+                        self.assign(Place::Local(variable), &mut inner);
                     }
                     if let Some(filter) = &catch.filter {
                         inner = self.condition(filter, inner).0;

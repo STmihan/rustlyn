@@ -659,7 +659,14 @@ impl Reader<'_, '_, '_> {
                 let receiver = self.receiver(receiver)?;
                 let args = self.nodes(given)?;
                 Some(match receiver {
-                    Some(receiver) if called.name == "get_Item" => Expr::Indexer { receiver, args },
+                    Some(receiver)
+                        if called.name == "get_Item"
+                        // A string's own, which has another name.
+                        || called.name == "get_Chars"
+                            && called.declaring == TypeSig::String =>
+                    {
+                        Expr::Indexer { receiver, args }
+                    }
                     receiver => Expr::Call {
                         method: called,
                         receiver,

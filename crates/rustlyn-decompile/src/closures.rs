@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use rustlyn_metadata::signature::TypeSig;
 use rustlyn_metadata::{Token, table};
 
+use crate::assigned::Place;
 use crate::ir::{BinOp, Body, Expr, Stmt};
 use crate::names::{MethodRef, Resolver};
 use crate::simplify::Typer;
@@ -412,6 +413,9 @@ impl Pass<'_, '_, '_> {
         }
         let ty = crate::stack::substitute(&field.ty, &field.declaring, &[]);
         let local = self.typer.new_local(ty);
+        // The IL starts a field with a zero, and may read it on a way C#
+        // cannot tell never happens.
+        self.typer.zeroed.borrow_mut().insert(Place::Local(local));
         let hint = field
             .name
             .trim_start_matches('<')
@@ -756,10 +760,14 @@ impl Pass<'_, '_, '_> {
         self.local_functions.push((method_row, Stmt::Break));
         let owner = self.resolver.method_owner(method_row).unwrap_or(0);
         let this_display = self.display_row(&self.resolver.declared_type_sig(owner));
+        let inner_slots = inner.slots_in_order();
         let mut stmts = inner.stmts;
         let mut locals: HashMap<u16, u16> = HashMap::new();
         for (at, ty) in inner.ctx.locals.iter().enumerate() {
             let local = self.typer.new_local(ty.clone());
+            if inner.zeroed.contains(&Place::Local(at as u16)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
             if let Some(hint) = inner.local_hints.get(&(at as u16)) {
                 self.typer.hints.borrow_mut().insert(local, hint.clone());
             }
@@ -811,8 +819,12 @@ impl Pass<'_, '_, '_> {
             outs.push(declared_outs.get(at).copied().unwrap_or(false));
         }
         let mut slots: HashMap<u32, u16> = HashMap::new();
-        for (id, ty) in &inner.slot_types {
-            slots.insert(*id, self.typer.new_local(ty.clone()));
+        for (id, ty) in inner_slots {
+            let local = self.typer.new_local(ty.clone());
+            if inner.zeroed.contains(&Place::Slot(id)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
+            slots.insert(id, local);
         }
         for stmt in &mut stmts {
             stmt.map_exprs(&mut |expr| match expr {
@@ -969,12 +981,16 @@ impl Pass<'_, '_, '_> {
             .in_progress
             .remove(&method_row);
         let inner = inner?;
+        let inner_slots = inner.slots_in_order();
         let mut stmts = inner.stmts;
 
         // The lifted method's variables become the enclosing method's.
         let mut locals: HashMap<u16, u16> = HashMap::new();
         for (at, ty) in inner.ctx.locals.iter().enumerate() {
             let local = self.typer.new_local(in_method(ty));
+            if inner.zeroed.contains(&Place::Local(at as u16)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
             if let Some(hint) = inner.local_hints.get(&(at as u16)) {
                 self.typer.hints.borrow_mut().insert(local, hint.clone());
             }
@@ -991,8 +1007,12 @@ impl Pass<'_, '_, '_> {
             params.push(local);
         }
         let mut slots: HashMap<u32, u16> = HashMap::new();
-        for (id, ty) in &inner.slot_types {
-            slots.insert(*id, self.typer.new_local(in_method(ty)));
+        for (id, ty) in inner_slots {
+            let local = self.typer.new_local(in_method(&ty));
+            if inner.zeroed.contains(&Place::Slot(id)) {
+                self.typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
+            slots.insert(id, local);
         }
         let this_display = display.as_ref().map(|(row, _)| *row);
         let direct: HashMap<String, Expr> = display
@@ -1199,7 +1219,13 @@ fn promote_display_slots(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
     }
     let locals: HashMap<u32, u16> = found
         .into_iter()
-        .map(|(id, ty)| (id, typer.new_local(ty)))
+        .map(|(id, ty)| {
+            let local = typer.new_local(ty);
+            if typer.zeroed.borrow().contains(&Place::Slot(id)) {
+                typer.zeroed.borrow_mut().insert(Place::Local(local));
+            }
+            (id, local)
+        })
         .collect();
     for stmt in stmts.iter_mut() {
         stmt.map_exprs(&mut |expr| {
