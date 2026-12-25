@@ -32862,3 +32862,48 @@ static unsafe class P
          7 9 7 7\n",
     );
 }
+
+/// The guard of a `case` or of a `switch` arm is a condition like an `if`'s:
+/// its type may convert to `bool`, or have an `operator true`. The output is
+/// `csc`'s.
+#[test]
+fn a_guard_converts_to_bool_as_a_condition_does() {
+    check(
+        "GuardConversions",
+        r#"
+using System;
+class C
+{
+    public int V;
+    public static implicit operator bool(C c) { Console.Write("[bool]"); return c.V > 1; }
+}
+struct S
+{
+    public int V;
+    public static bool operator true(S s) { Console.Write("[true]"); return s.V > 1; }
+    public static bool operator false(S s) => s.V <= 1;
+}
+static class P
+{
+    static int Arm(object o) => o switch { C c when c => 1, S s when s => 2, C => 3, _ => 4 };
+    static string Label(C c)
+    {
+        switch (c.V)
+        {
+            case 0 when c: return "zero";
+            case 5 when c: return "five";
+            case var x when c: return "over " + x;
+            default: return "none";
+        }
+    }
+    static void Main()
+    {
+        Console.WriteLine(Arm(new C { V = 2 }) + " " + Arm(new C()) + " " + Arm(new S { V = 2 }) + " " + Arm(new S()));
+        Console.WriteLine(Label(new C()) + " " + Label(new C { V = 5 }) + " " + Label(new C { V = 6 }));
+    }
+}
+"#,
+        "[bool][bool][true][true]1 3 2 4\n\
+         [bool][bool][bool][bool]none five over 6\n",
+    );
+}

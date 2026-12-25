@@ -3714,3 +3714,16 @@ fn only_a_ref_goes_to_a_ref_readonly_parameter_before_csharp_12() {
     );
     assert!(diagnose_as(LanguageVersion::CSharp12, source).is_empty());
 }
+
+#[test]
+fn a_guard_that_does_not_convert_to_bool_is_an_error() {
+    assert_eq!(
+        diagnose(&in_method(
+            "object o = 1; switch (o) { case int n when n: break; } var r = o switch { string s when s => 1, _ => 2 };"
+        )),
+        [
+            "CS0029 'n': Cannot implicitly convert type 'int' to 'bool'",
+            "CS0029 's': Cannot implicitly convert type 'string' to 'bool'",
+        ]
+    );
+}

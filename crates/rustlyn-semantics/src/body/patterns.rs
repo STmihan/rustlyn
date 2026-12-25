@@ -1405,18 +1405,14 @@ impl BodyBinder<'_> {
     }
 
     /// The `when` clause of a label or an arm, which runs after the pattern
-    /// matched and so sees the names it bound.
+    /// matched and so sees the names it bound. A condition like an `if`'s:
+    /// its type may convert to `bool`, or have an `operator true`.
     fn bind_when_clause(&mut self, node: &SyntaxNode) -> Option<BoundExpression> {
         let clause = node.child_of_kind(SyntaxKind::WhenClause)?;
         let condition = clause
             .children()
             .find(|child| child.kind().is_expression())?;
-        let bound = self.bind_expression(&condition);
-        if matches!(bound.ty, Type::Dynamic) {
-            return Some(self.as_condition(&condition, bound));
-        }
-        self.check_condition(&condition, &bound.ty.clone());
-        Some(bound)
+        Some(self.bind_condition(Some(&condition)))
     }
 
     /// CS8509 and CS8524: a switch expression over an enum, a `bool` or an
