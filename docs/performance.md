@@ -118,6 +118,31 @@ bounded:
   **1.91 s → 0.24 s** (8×), `derive indexes` **2.20 s → 0.28 s** (7.9×),
   `save_compilation` **2.60 s → 1.40 s**, cold session peak RAM **5.06 GB → 3.58 GB**
   (−29%), warm `load_compilation` peak RAM **1.34 GB → 1.07 GB** (−21%).
+* **Nothing parsed twice, nothing kept twice (`rustlyn-semantics`, `rustlyn-ide`,
+  `rustlyn-lsp`):** who derives from whom is found from the headers of types alone, which
+  are cut out of each file while it is parsed; the outlines of a project are one file and
+  are not held in memory beside the compilation; Unity's list of an assembly's scripts is
+  neither generated nor compiled; the list of a file's tokens is allocated once and used
+  again for the thread's next file, where threads that parse at once waited for each other
+  in the allocator; the server exits without waiting for a compile or a
+  snapshot, whose partial file the next one removes. Measured through the server on a
+  56,000-file Unity project (138 projects, 344 references, Windows x64), the best of two
+  rounds or three, the last row a single one:
+
+  | | before | after |
+  |---|---|---|
+  | cold open to a compilation | 25.6 s | **13.6 s** |
+  | peak of a cold open | 4.2 GB | **2.0 GB** |
+  | snapshot after a cold open | 11.7 s | **2.0 s** |
+  | recompilation after a new member | 16.6 s | **8.2 s** |
+  | references of a type | 5.0 s | **0.3 s** |
+  | memory after searches | 3.2 GB | **1.6 GB** |
+  | exit right after a save | 50 s | **0.6 s** |
+
+  A saved body is recompiled in the time it was, 3 s.
+* **Is the generated code fresh (`rustlyn_ide::generated_code`):** every file 80 assemblies
+  are made of is looked at once, with the scan that finds the project's scripts anyway:
+  **0.3 s** of a start without a server.
 
 ## Editor numbers
 
