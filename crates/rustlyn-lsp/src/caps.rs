@@ -16,9 +16,9 @@ use serde_json::{Value, json};
 
 use crate::uri::{DECOMPILED_SCHEME, GENERATED_SCHEME};
 
-/// OpenIDEA command: returns workspace root URIs fully covered by the server.
+/// Custom workspace command: returns workspace root URIs fully covered by the server.
 pub const CMD_COVERED_ROOTS: &str = "openidea.workspace.coveredRoots";
-/// OpenIDEA command: filters candidate URIs to those covered by the server.
+/// Custom workspace command: filters candidate URIs to those covered by the server.
 pub const CMD_COVERED_FILES: &str = "openidea.workspace.coveredFiles";
 
 /// Client capabilities extracted from `InitializeParams`.
@@ -350,7 +350,7 @@ pub fn initialize_result_json(client: &ClientCaps, legend: &SemanticLegend) -> V
             work_done_progress_options: WorkDoneProgressOptions::default(),
         })),
         // Intentionally do NOT advertise `code_lens_provider` for reference counts
-        // (OpenIDEA computes Code Vision via `textDocument/references`).
+        // (clients that display inline reference counts query `textDocument/references`).
         code_lens_provider: None,
         document_formatting_provider: Some(OneOf::Left(true)),
         document_range_formatting_provider: Some(OneOf::Left(true)),

@@ -1,5 +1,5 @@
 //! Code actions (`textDocument/codeAction`, `codeAction/resolve`) and
-//! `workspace/executeCommand` (including OpenIDEA scope commands).
+//! `workspace/executeCommand` (including workspace scope commands).
 
 use std::collections::HashSet;
 
@@ -250,7 +250,7 @@ fn to_lsp_code_action(
 
     let edit = state.changes_to_workspace_edit(asked_path, asked_text, &action.changes);
     CodeAction {
-        // Keep `using Foo.Bar;` titles verbatim for OpenIDEA's `autoImport.ts`.
+        // Keep `using Foo.Bar;` titles verbatim so client auto-import helpers can match them.
         title: action.title,
         kind: Some(kind),
         diagnostics,
