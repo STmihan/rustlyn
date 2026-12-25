@@ -1682,6 +1682,42 @@ impl<'c, 'a> Printer<'c, 'a> {
                         .collect();
                     // A lambda gives its type arguments only through what its
                     // body returns, which may be nothing: `null`.
+                    // Nor does `Expression<T>` from a lambda.
+                    let in_a_tree =
+                        method
+                            .sig
+                            .parameters
+                            .iter()
+                            .zip(call_args)
+                            .any(|(param, arg)| {
+                                matches!(arg, Expr::Lambda { .. })
+                                    && matches!(param, TypeSig::Generic { arguments, .. }
+                                    if arguments.as_slice() == [TypeSig::MVar(at)])
+                            });
+                    if in_a_tree {
+                        return false;
+                    }
+                    // `x => x` given for a `Func<int, object>` returns an
+                    // `int`, which is what would be inferred.
+                    if let Some(given) = method.type_args.get(at as usize)
+                        && method
+                            .sig
+                            .parameters
+                            .iter()
+                            .zip(call_args)
+                            .any(|(param, arg)| {
+                                matches!(param, TypeSig::Generic { arguments, .. }
+                                if arguments.last() == Some(&TypeSig::MVar(at)))
+                                    && matches!(arg, Expr::Lambda { body, .. }
+                                    if matches!(body.as_ref(), Body::Expr(value)
+                                        if *given == TypeSig::Object
+                                            && self.type_of(value).is_some_and(|ty| {
+                                                self.ctx.resolver.is_value_type(&ty)
+                                            })))
+                            })
+                    {
+                        return false;
+                    }
                     let only_lambdas = method
                         .sig
                         .parameters
@@ -1906,11 +1942,24 @@ impl<'c, 'a> Printer<'c, 'a> {
                 ("field".into(), PRIMARY)
             }
             Expr::Field { receiver, field } => (
-                self.member(
-                    receiver.as_deref(),
-                    &field.declaring,
-                    primary_parameter_name(&field.name),
-                ),
+                // A base's field behind a member of the same name.
+                match receiver.as_deref() {
+                    Some(Expr::This)
+                        if !self.is_own_type(&field.declaring)
+                            && !field.name.starts_with('<')
+                            && self
+                                .ctx
+                                .resolver
+                                .declares_member(self.own_type(), &field.name) =>
+                    {
+                        format!("base.{}", crate::names::identifier(&field.name))
+                    }
+                    receiver => self.member(
+                        receiver,
+                        &field.declaring,
+                        primary_parameter_name(&field.name),
+                    ),
+                },
                 PRIMARY,
             ),
             Expr::Property {

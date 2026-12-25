@@ -499,12 +499,26 @@ impl<'a> Writer<'a> {
             .iter()
             .all(|(row, method)| {
                 let name = heaps.string(method.number(3));
-                name == ".ctor" || name == ".cctor" || consumed.methods.contains(row)
+                name == ".ctor"
+                    || name == ".cctor"
+                    || consumed.methods.contains(row)
+                    || self.is_tree_remnant(*row, *method)
             })
             && self.nested_of(type_row).iter().all(|nested| {
                 // A state machine folded back into its method is gone too.
                 crate::machines::is_folded_machine(&self.options, *nested)
                     || self.fully_consumed(*nested)
+            })
+    }
+
+    /// Whether a method is what is left where a lambda became an expression
+    /// tree: `throw null`, called by nothing.
+    fn is_tree_remnant(&self, method_row: u32, method: Row<'_>) -> bool {
+        let name = self.resolver.assembly.heaps().string(method.number(3));
+        name.contains(">b__")
+            && crate::instructions_of(self.resolver, method_row).is_some_and(|code| {
+                matches!(code.as_slice(), [null, throw, ..]
+                    if null.name == "ldnull" && throw.name == "throw")
             })
     }
 
@@ -992,6 +1006,9 @@ impl<'a> Writer<'a> {
                 continue;
             }
             if self.options.consumed.borrow().methods.contains(&method_row) {
+                continue;
+            }
+            if self.is_tree_remnant(method_row, method) {
                 continue;
             }
             if !self.method_matches(method_row, filter) {
@@ -1553,6 +1570,55 @@ impl<'a> Writer<'a> {
         })
     }
 
+    /// What the flags of a parameter say that its modifiers and its default
+    /// value do not: `[In]`, `[Out]`, `[Optional]` and
+    /// `[DefaultParameterValue]`.
+    fn direction_attributes(&self, parameter: Token, flags: u32) -> Vec<String> {
+        const IN: u32 = 0x0001;
+        const OUT: u32 = 0x0002;
+        const OPTIONAL: u32 = 0x0010;
+        const HAS_DEFAULT: u32 = 0x1000;
+        let mut names: Vec<String> = Vec::new();
+        let methods = self.resolver.assembly.table(table::METHOD_DEF);
+        // The method whose parameters the row is among, for its type.
+        let by_ref = (1..=methods.len())
+            .take_while(|row| {
+                methods
+                    .row(*row)
+                    .is_some_and(|method| method.number(5) <= parameter.row())
+            })
+            .last()
+            .and_then(|row| methods.row(row))
+            .and_then(|method| self.resolver.method_sig_at(method.number(4)))
+            .zip(self.resolver.assembly.row(parameter))
+            .is_some_and(|(sig, row)| {
+                let at = row.number(1).wrapping_sub(1) as usize;
+                matches!(sig.parameters.get(at), Some(TypeSig::ByRef(_)))
+            });
+        if flags & IN != 0 && (!by_ref || flags & OUT != 0) {
+            names.push("System.Runtime.InteropServices.In".into());
+        }
+        if flags & OUT != 0 && (!by_ref || flags & IN != 0) {
+            names.push("System.Runtime.InteropServices.Out".into());
+        }
+        if flags & OPTIONAL != 0
+            && flags & HAS_DEFAULT == 0
+            && self.decimal_constant(parameter).is_none()
+        {
+            names.push("System.Runtime.InteropServices.Optional".into());
+        }
+        if flags & HAS_DEFAULT != 0
+            && flags & OPTIONAL == 0
+            && let Some(constant) = self.resolver.constant_of(parameter)
+        {
+            names.push(format!(
+                "System.Runtime.InteropServices.DefaultParameterValue({})",
+                constant_text(&constant)
+            ));
+        }
+        names.into_iter().map(|name| format!("[{name}]")).collect()
+    }
+
     /// The attributes of a method and of its result.
     fn method_attributes(&self, method_row: u32, generics: &Generics) -> Vec<String> {
         let mut texts = self.attribute_texts(Token::new(table::METHOD_DEF, method_row), generics);
@@ -1587,7 +1653,7 @@ impl<'a> Writer<'a> {
             .table(table::IMPL_MAP)
             .iter()
             .find(|row| row.token(1) == token);
-        if let Some(import) = import {
+        if let Some(import) = &import {
             let library = self
                 .resolver
                 .assembly
@@ -1652,6 +1718,19 @@ impl<'a> Writer<'a> {
                 parts.join(", ")
             ));
         }
+        if import.is_none() && implementation & PRESERVE_SIG != 0 && implementation & 0x0003 == 0 {
+            texts.push("[System.Runtime.InteropServices.PreserveSig]".into());
+        }
+        const SPECIAL_NAME: u32 = 0x0800;
+        let name = heaps.string(method.number(3));
+        if method.number(2) & SPECIAL_NAME != 0
+            && !["op_", "get_", "set_", "add_", "remove_"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            && !name.contains(['.', '<'])
+        {
+            texts.push("[System.Runtime.CompilerServices.SpecialName]".into());
+        }
         // A delegate's methods and those of a runtime class are not said.
         let said = implementation & SAID;
         if said != 0 && implementation & 0x0003 == 0 {
@@ -1684,11 +1763,24 @@ impl<'a> Writer<'a> {
         // What the metadata keeps as flags rather than as attributes.
         if let Some(row) = self.resolver.assembly.row(parent) {
             let flags = row.number(0);
+            if parent.table() == table::TYPE_DEF && flags & 0x0400 != 0 {
+                texts.push("[System.Runtime.CompilerServices.SpecialName]".into());
+            }
+            if parent.table() == table::TYPE_DEF && flags & 0x1000 != 0 {
+                texts.push("[System.Runtime.InteropServices.ComImport]".into());
+            }
             if parent.table() == table::TYPE_DEF && flags & 0x2000 != 0 {
                 texts.push("[Serializable]".into());
             }
             if parent.table() == table::FIELD && flags & 0x0080 != 0 {
                 texts.push("[NonSerialized]".into());
+            }
+            if matches!(parent.table(), table::PROPERTY | table::EVENT) && flags & 0x0200 != 0 {
+                texts.push("[System.Runtime.CompilerServices.SpecialName]".into());
+            }
+            // `value__` of an enum is special without a word.
+            if parent.table() == table::FIELD && flags & 0x0600 == 0x0200 {
+                texts.push("[System.Runtime.CompilerServices.SpecialName]".into());
             }
             // The layout is flags and a ClassLayout row; it changes what the
             // runtime does (a union through `Explicit`), so it is said.
@@ -1696,6 +1788,21 @@ impl<'a> Writer<'a> {
                 && let Some(text) = self.struct_layout(parent.row(), flags)
             {
                 texts.push(text);
+            }
+            if matches!(parent.table(), table::FIELD | table::PARAM)
+                && let Some(marshal) = self
+                    .resolver
+                    .assembly
+                    .table(table::FIELD_MARSHAL)
+                    .iter()
+                    .find(|marshal| marshal.token(0) == parent)
+                && let Ok(blob) = self.resolver.assembly.heaps().blob(marshal.number(1))
+                && let Some(text) = marshal_as(blob)
+            {
+                texts.push(text);
+            }
+            if parent.table() == table::PARAM {
+                texts.extend(self.direction_attributes(parent, flags));
             }
             if parent.table() == table::FIELD
                 && let Some(offset) = self
@@ -1820,6 +1927,11 @@ impl<'a> Writer<'a> {
     /// An attribute argument as C#.
     fn attribute_value(&self, value: &AttributeValue, generics: &Generics) -> String {
         match value {
+            AttributeValue::Boxed(ty, value) => {
+                let shown = self.attribute_value(value, generics);
+                let shown = shown.trim_end_matches("uL");
+                format!("({})({shown})", self.tn(ty, generics))
+            }
             AttributeValue::Bool(value) => value.to_string(),
             AttributeValue::Char(c) => crate::print::char_literal(*c),
             AttributeValue::Int(value) => value.to_string(),
@@ -2016,6 +2128,17 @@ impl<'a> Writer<'a> {
                     self.resolver
                         .has_attribute(token, "System.ParamArrayAttribute")
                 }));
+            if !trailing
+                && flags & 0x1010 == 0x1010
+                && let Some(constant) =
+                    param_token.and_then(|token| self.resolver.constant_of(token))
+            {
+                text = format!(
+                    "[System.Runtime.InteropServices.Optional, \
+                     System.Runtime.InteropServices.DefaultParameterValue({})] {text}",
+                    constant_text(&constant)
+                );
+            }
             if trailing {
                 text.push_str(&self.param_default(param_token, flags, ty, generics));
             }
@@ -2052,7 +2175,8 @@ impl<'a> Writer<'a> {
         {
             return format!(" = {literal}");
         }
-        if flags & 0x1000 == 0 {
+        // One required all the same is said by an attribute.
+        if flags & 0x1010 != 0x1010 {
             return String::new();
         }
         let Some(constant) = self.resolver.constant_of(token) else {
@@ -2733,8 +2857,17 @@ impl<'a> Writer<'a> {
         }
 
         if let Some(backing) = &property.auto_backing {
-            let mut accessors = String::from(" { get; ");
+            let on_accessor = |row: u32| -> String {
+                self.method_attributes(row, type_generics)
+                    .into_iter()
+                    .map(|text| text + " ")
+                    .collect()
+            };
+            let mut accessors = String::from(" { ");
+            accessors.push_str(&property.getter.map_or(String::new(), on_accessor));
+            accessors.push_str("get; ");
             if let Some(setter) = property.setter {
+                accessors.push_str(&on_accessor(setter));
                 let setter_row = self.resolver.assembly.table(table::METHOD_DEF).row(setter);
                 let setter_flags = setter_row.map_or(flags, |row| row.number(2));
                 if setter_flags & 0x7 != flags & 0x7 {
@@ -2806,6 +2939,9 @@ impl<'a> Writer<'a> {
                 continue;
             };
             let accessor_flags = method.number(2);
+            for text in self.method_attributes(row, type_generics) {
+                self.line(&text);
+            }
             let mut line = String::new();
             if accessor_flags & 0x7 != flags & 0x7 && kind != Kind::Interface {
                 line.push_str(member_visibility(accessor_flags & 0x7));
@@ -3352,6 +3488,107 @@ fn virtual_modifiers(flags: u32, kind: Kind, is_finalizer: bool) -> String {
         out.push_str("override ");
     }
     out
+}
+
+/// `[MarshalAs(…)]` from the native type a `FieldMarshal` row holds
+/// (ECMA-335 II.23.4).
+fn marshal_as(blob: &[u8]) -> Option<String> {
+    const TYPE: &str = "System.Runtime.InteropServices.UnmanagedType";
+    // The compressed numbers of a signature.
+    fn number(rest: &mut &[u8]) -> Option<u32> {
+        let (first, tail) = rest.split_first()?;
+        let (value, used) = match first {
+            0x00..=0x7F => (u32::from(*first), 0),
+            0x80..=0xBF => (
+                (u32::from(first & 0x3F) << 8) | u32::from(*tail.first()?),
+                1,
+            ),
+            _ => (
+                (u32::from(first & 0x1F) << 24)
+                    | (u32::from(*tail.first()?) << 16)
+                    | (u32::from(*tail.get(1)?) << 8)
+                    | u32::from(*tail.get(2)?),
+                3,
+            ),
+        };
+        *rest = tail.get(used..)?;
+        Some(value)
+    }
+    fn string(rest: &mut &[u8]) -> Option<String> {
+        let length = number(rest)? as usize;
+        let text = String::from_utf8(rest.get(..length)?.to_vec()).ok()?;
+        *rest = rest.get(length..)?;
+        Some(text)
+    }
+    const NO_ELEMENT: u32 = 0x50;
+    let mut rest = blob;
+    let kind = number(&mut rest)?;
+    let mut parts = vec![format!("({TYPE}){kind}")];
+    match kind {
+        // ByValTStr
+        0x17 => parts.push(format!("SizeConst = {}", number(&mut rest)?)),
+        // ByValArray
+        0x1E => {
+            parts.push(format!("SizeConst = {}", number(&mut rest)?));
+            if let Some(element) = number(&mut rest) {
+                parts.push(format!("ArraySubType = ({TYPE}){element}"));
+            }
+        }
+        // LPArray
+        0x2A => {
+            let element = number(&mut rest)?;
+            if element != NO_ELEMENT {
+                parts.push(format!("ArraySubType = ({TYPE}){element}"));
+            }
+            let parameter = number(&mut rest);
+            let count = number(&mut rest);
+            // A last flag says whether the parameter counts.
+            let by_parameter = number(&mut rest) != Some(0);
+            if let Some(parameter) = parameter
+                && by_parameter
+            {
+                parts.push(format!("SizeParamIndex = {parameter}"));
+            }
+            if let Some(count) = count {
+                parts.push(format!("SizeConst = {count}"));
+            }
+        }
+        // SafeArray
+        0x1D => {
+            if let Some(element) = number(&mut rest) {
+                parts.push(format!(
+                    "SafeArraySubType = (System.Runtime.InteropServices.VarEnum){element}"
+                ));
+            }
+        }
+        // IUnknown, IDispatch, Interface
+        0x19 | 0x1A | 0x1C => {
+            if let Some(parameter) = number(&mut rest) {
+                parts.push(format!("IidParameterIndex = {parameter}"));
+            }
+        }
+        // CustomMarshaler, after a GUID and a native type nobody writes.
+        0x2C => {
+            string(&mut rest)?;
+            string(&mut rest)?;
+            parts.push(format!(
+                "MarshalType = {}",
+                crate::print::string_literal(&string(&mut rest)?)
+            ));
+            let cookie = string(&mut rest)?;
+            if !cookie.is_empty() {
+                parts.push(format!(
+                    "MarshalCookie = {}",
+                    crate::print::string_literal(&cookie)
+                ));
+            }
+        }
+        _ => {}
+    }
+    Some(format!(
+        "[System.Runtime.InteropServices.MarshalAs({})]",
+        parts.join(", ")
+    ))
 }
 
 /// The C# 14 block an extension operator is written in.

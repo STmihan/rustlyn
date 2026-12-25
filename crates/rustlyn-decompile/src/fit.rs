@@ -492,7 +492,12 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
             target,
             value,
         ) => {
-            if let Some(ty) = typer.type_of(target).map(dereferenced) {
+            if let Some(ty) = typer
+                .type_of(target)
+                .map(dereferenced)
+                // A pointer is moved by a number.
+                .filter(|ty| !matches!(ty, TypeSig::Pointer(_)))
+            {
                 // `e += 1` on an enum adds a number.
                 let ty = match typer.ctx.resolver.enum_underlying(&ty) {
                     Some(underlying) if matches!(op, BinOp::Add | BinOp::Sub) => {
@@ -530,6 +535,21 @@ fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
                     Expr::unary(crate::ir::UnOp::Deref, pointer),
                 );
                 return;
+            }
+            // What a reference refers to, where its value is wanted.
+            if let Expr::Unary(crate::ir::UnOp::AddressOf, place) = value.as_mut()
+                && typer.type_of(target).is_some_and(|ty| {
+                    !matches!(
+                        ty,
+                        TypeSig::ByRef(_)
+                            | TypeSig::Pointer(_)
+                            | TypeSig::IntPtr
+                            | TypeSig::UIntPtr
+                    ) && typer.type_of(place).as_ref() == Some(&ty)
+                })
+            {
+                let place = std::mem::replace(place.as_mut(), Expr::Int(0));
+                **value = place;
             }
             // A store through a `ref` or `out` parameter is of its element.
             if let Some(ty) = typer.type_of(target) {

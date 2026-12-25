@@ -279,6 +279,15 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
     drop_ref_unpins(typer, stmts);
     if finalize {
         name_clones(stmts);
+        let mut written = HashMap::new();
+        for stmt in stmts.iter() {
+            stmt.walk_exprs(&mut |e| {
+                if let Expr::Assign(target, _) = e {
+                    *written.entry(format!("{target:?}")).or_insert(0usize) += 1;
+                }
+            });
+        }
+        drop_receiver_copies(stmts, &written, &mut HashMap::new());
         unwrap_nullable_news(typer.ctx.resolver, stmts);
     }
     crate::fit::fit_types(typer, stmts);
@@ -3036,6 +3045,79 @@ fn default_of(ty: &TypeSig) -> Expr {
     }
 }
 
+/// Drops the copy C# makes of the receiver of a compound assignment through a
+/// type parameter, in case it is a class: `ref T r = ref x; if (default(T) ==
+/// null) { T copy = r; r = ref copy; }`. No source can say it, the copy's
+/// scope being the `if`; and it tells nothing where `x` is set only once.
+fn drop_receiver_copies(
+    stmts: &mut Vec<Stmt>,
+    written: &HashMap<String, usize>,
+    referred: &mut HashMap<String, bool>,
+) {
+    let is_variable = |e: &Expr| matches!(e, Expr::Local(_) | Expr::Slot(_));
+    // Whether what a reference is bound to keeps the value it has.
+    let steady = |value: &Expr, referred: &HashMap<String, bool>| {
+        let place = match value {
+            Expr::Unary(UnOp::AddressOf, place) => place.as_ref(),
+            other => other,
+        };
+        let key = format!("{place:?}");
+        match referred.get(&key) {
+            Some(known) => *known,
+            None => match place {
+                Expr::Local(_) | Expr::Slot(_) => written.get(&key).copied().unwrap_or(0) <= 1,
+                Expr::Arg(_) => !written.contains_key(&key),
+                _ => false,
+            },
+        }
+    };
+    let mut index = 0;
+    while index < stmts.len() {
+        if let Some((reference, value)) = assignment(&stmts[index])
+            && is_variable(reference)
+            && (matches!(value, Expr::Unary(UnOp::AddressOf, _))
+                || referred.contains_key(&format!("{value:?}")))
+        {
+            let holds = steady(value, referred);
+            referred
+                .entry(format!("{reference:?}"))
+                .and_modify(|known| *known &= holds)
+                .or_insert(holds);
+        }
+        let dropped = if let Stmt::If {
+            condition: Expr::Compare {
+                op: Cmp::Eq, right, ..
+            },
+            then,
+            otherwise,
+        } = &stmts[index]
+            && **right == Expr::Null
+            && otherwise.is_empty()
+            && let [copy, bind] = then.as_slice()
+            && let (Some((held, read)), Some((reference, Expr::Unary(UnOp::AddressOf, bound)))) =
+                (assignment(copy), assignment(bind))
+            && is_variable(held)
+            && **bound == *held
+            && read.is_pure()
+        {
+            referred
+                .get(&format!("{reference:?}"))
+                .copied()
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if dropped {
+            stmts.remove(index);
+            continue;
+        }
+        for block in stmts[index].blocks_mut() {
+            drop_receiver_copies(block, written, referred);
+        }
+        index += 1;
+    }
+}
+
 /// A record copied with nothing changed is `r with { }`: the method that
 /// copies it has a name C# cannot say.
 fn name_clones(stmts: &mut [Stmt]) {
@@ -4334,6 +4416,34 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
         stmt.walk_exprs(&mut |e| found += usize::from(e == target));
         found
     }
+    // The variables a closure shares with the code around it, which it may
+    // read whenever it is called.
+    fn captured_in(stmts: &[Stmt], totals: &HashMap<u16, usize>) -> HashSet<u16> {
+        let mut inside: HashMap<u16, usize> = HashMap::new();
+        let mut depth_first = |e: &Expr| {
+            if let Expr::Lambda { .. } = e {
+                let mut seen: HashMap<u16, usize> = HashMap::new();
+                e.walk(&mut |inner| {
+                    if let Expr::Local(local) = inner {
+                        *seen.entry(*local).or_default() += 1;
+                    }
+                });
+                // An outer lambda counts what the ones in it do.
+                for (local, count) in seen {
+                    let known = inside.entry(local).or_default();
+                    *known = (*known).max(count);
+                }
+            }
+        };
+        for stmt in stmts {
+            stmt.walk_exprs(&mut depth_first);
+        }
+        inside
+            .into_iter()
+            .filter(|(local, count)| totals.get(local).is_some_and(|total| total > count))
+            .map(|(local, _)| local)
+            .collect()
+    }
     // Written, taken by address, or a receiver somewhere in the statement.
     fn used_as_place(stmt: &Stmt, target: &Expr) -> bool {
         let mut found = false;
@@ -4672,6 +4782,7 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
         stmts: &mut Vec<Stmt>,
         totals: &mut HashMap<u16, usize>,
         addressed: &HashSet<u16>,
+        captured: &HashSet<u16>,
         exits: (Live<'_>, Live<'_>, Live<'_>, Live<'_>),
     ) -> bool {
         // Dead where the list ends, where a `break` and a `continue` go,
@@ -4788,7 +4899,7 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
                 _ => (&unknown, &unknown, &unknown, &unknown),
             };
             for block in stmt.blocks_mut() {
-                changed |= go(typer, block, totals, addressed, children);
+                changed |= go(typer, block, totals, addressed, captured, children);
             }
         }
         let mut index = 0;
@@ -4931,6 +5042,7 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
                 && (simple || (use_at == index + 1 && evaluated_first(next)))
                 && !reference
                 && !addressed.contains(&local)
+                && !captured.contains(&local)
                 && count(next, &variable) == 1
                 // Read, and as a receiver only where that reads the same
                 // thing: not a struct variable, which would be called on
@@ -4980,6 +5092,7 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
     let mut totals = HashMap::new();
     let mut addressed = HashSet::new();
     mentions_in(root, &mut totals, &mut addressed);
+    let captured = captured_in(root, &totals);
     // What the body's end leaves is never read.
     let never = |_: &Expr| false;
     go(
@@ -4987,6 +5100,7 @@ fn forward_local_copies(typer: &Typer<'_, '_>, root: &mut Vec<Stmt>) -> bool {
         root,
         &mut totals,
         &addressed,
+        &captured,
         (&|_| true, &never, &never, &|_| true),
     )
 }
@@ -7038,12 +7152,13 @@ fn span_over_data(resolver: Resolver<'_>, expr: &Expr) -> Option<Expr> {
 /// Expression-level rewrites, applied everywhere.
 /// Whether a value put in a box has to be made the box's type first: on the
 /// stack a `bool` and a `char` are numbers, and `ulong.MaxValue` is `-1`.
-fn boxes_apart(ty: &TypeSig, value: &Expr) -> bool {
+fn boxes_apart(typer: &Typer<'_, '_>, ty: &TypeSig, value: &Expr) -> bool {
     match ty {
         TypeSig::Boolean | TypeSig::Char => true,
         TypeSig::UInt32 | TypeSig::UInt64 => {
             matches!(value, Expr::Int(n) | Expr::Long(n) if *n < 0)
         }
+        TypeSig::IntPtr | TypeSig::UIntPtr => typer.type_of(value).as_ref() != Some(ty),
         _ => false,
     }
 }
@@ -7112,7 +7227,7 @@ fn rewrite_exprs(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
             && let Stmt::Expr(Expr::Assign(_, value)) = stmt
         {
             let mut inner = std::mem::replace(value.as_mut(), Expr::Null);
-            if boxes_apart(&ty, &inner) {
+            if boxes_apart(typer, &ty, &inner) {
                 crate::fit::fit_value(typer, &mut inner, &ty);
             }
             **value = Expr::Box(ty, Box::new(inner));
@@ -7643,7 +7758,7 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
                         && (is_indexer(method) || resolver.is_accessor(method)))
                 {
                     receiver.take().map(|receiver| Expr::Indexer {
-                        receiver,
+                        receiver: through_interface(typer, method, receiver),
                         args: std::mem::take(args),
                     })
                 } else {
@@ -7727,7 +7842,7 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         // `Boolean` is `c`, not the `int` it would print as.
         Expr::Box(ty, inner) => {
             let mut inner = (**inner).clone();
-            if boxes_apart(ty, &inner) {
+            if boxes_apart(typer, ty, &inner) {
                 crate::fit::fit_value(typer, &mut inner, ty);
             }
             Some(inner)
@@ -7984,7 +8099,7 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
         let target = if !args.is_empty() {
             match receiver.take() {
                 Some(receiver) => Expr::Indexer {
-                    receiver,
+                    receiver: through_interface(typer, method, receiver),
                     args: std::mem::take(args),
                 },
                 None => Expr::Property {
@@ -8352,6 +8467,23 @@ pub fn retype_object_slots(
             }
         });
     }
+    // One a value that is only an `object` goes into, a `dynamic`, holds
+    // nothing narrower, whatever reached it first.
+    for (id, values) in &stored {
+        let only_object = values.iter().any(|value| {
+            !matches!(
+                value,
+                Expr::Null | Expr::TypeOf(_) | Expr::CaughtException | Expr::Raw(_)
+            ) && typer.type_of(value) == Some(TypeSig::Object)
+        });
+        if only_object
+            && slots
+                .get(id)
+                .is_some_and(|ty| matches!(ty, TypeSig::String | TypeSig::Class(_)))
+        {
+            slots.insert(*id, TypeSig::Object);
+        }
+    }
     for _ in 0..8 {
         let mut changed = false;
         for (id, values) in &stored {
@@ -8694,6 +8826,27 @@ fn format_expr(args: &mut [Expr]) -> Option<Expr> {
         pieces.push(Interpolation::Text(text));
     }
     Some(Expr::Interpolated(pieces))
+}
+
+/// The receiver of an interface's indexer, as the interface where its class
+/// implements it explicitly: `((I<int>)c)[k]`.
+fn through_interface(
+    typer: &Typer<'_, '_>,
+    method: &crate::names::MethodRef,
+    receiver: Box<Expr>,
+) -> Box<Expr> {
+    let resolver = typer.ctx.resolver;
+    let hidden = resolver.is_interface(&method.declaring)
+        && typer.type_of(&receiver).is_some_and(|ty| {
+            matches!(ty, TypeSig::Class(_) | TypeSig::Generic { .. })
+                && !resolver.is_interface(&ty)
+                && resolver.implements_explicitly(&ty, &method.name, Some(method))
+        });
+    if hidden {
+        Box::new(Expr::Cast(method.declaring.clone(), receiver))
+    } else {
+        receiver
+    }
 }
 
 /// A call of an operator that changes its operand in place (C# 14), `+=`,

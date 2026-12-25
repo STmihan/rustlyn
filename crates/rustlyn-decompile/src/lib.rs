@@ -23,6 +23,7 @@
 pub mod assigned;
 pub mod closures;
 pub mod data;
+pub mod expression_trees;
 pub mod fit;
 pub mod int_switches;
 pub mod ir;
@@ -333,6 +334,9 @@ pub fn decompile_body<'a>(
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
+    if resolver.assembly.heaps().string(method.number(3)) != ".cctor" {
+        closures::say_new_delegates(resolver, &mut stmts);
+    }
     let typer = simplify::Typer {
         ctx: &ctx,
         slot_types: &blocks.slot_types,
@@ -346,14 +350,27 @@ pub fn decompile_body<'a>(
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
-    closures::inline(&typer, options, &mut stmts);
+    expression_trees::fold(&typer, &mut stmts);
+    // A state machine's own statements are in its `MoveNext`, and so is all
+    // the method declares.
+    let is_machine = [
+        "System.Runtime.CompilerServices.AsyncStateMachineAttribute",
+        "System.Runtime.CompilerServices.IteratorStateMachineAttribute",
+        "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute",
+    ]
+    .iter()
+    .any(|name| resolver.has_attribute(Token::new(table::METHOD_DEF, method_row), name));
+    let whole = (options.depth == 0 && !is_machine).then_some(method_row);
+    closures::inline(&typer, options, whole, &mut stmts);
     if debug {
         eprintln!("-- closures");
         for stmt in &stmts {
             eprint!("{}", print::stmt_text(&ctx, stmt));
         }
     }
+    let aside = expression_trees::set_aside(&mut stmts);
     simplify::simplify_final(&typer, &mut stmts);
+    expression_trees::put_back(&mut stmts, &aside);
     if debug {
         eprintln!("-- final");
         for stmt in &stmts {

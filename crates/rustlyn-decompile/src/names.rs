@@ -1905,6 +1905,21 @@ impl<'a> Resolver<'a> {
         self.has_named(ty, name, true)
     }
 
+    /// Whether a type itself, no base of it, declares a field, a method or a
+    /// property of a name.
+    #[must_use]
+    pub fn declares_member(&self, ty: &TypeSig, name: &str) -> bool {
+        self.definition_of_sig(ty).is_some_and(|(there, row)| {
+            let methods = &there.index.methods_by_name;
+            methods.contains_key(&(row, name.to_string()))
+                || methods.contains_key(&(row, format!("get_{name}")))
+                || there
+                    .fields_of(row)
+                    .iter()
+                    .any(|(_, field)| there.string(field.number(1)) == name)
+        })
+    }
+
     /// Whether a type or one of its bases has a method of a name.
     #[must_use]
     pub fn has_method_named(&self, ty: &TypeSig, name: &str) -> bool {
@@ -2074,6 +2089,16 @@ impl<'a> Resolver<'a> {
     pub fn is_accessor(&self, method: &MethodRef) -> bool {
         self.definition_of_method(method)
             .is_some_and(|(there, row)| there.index.semantics_by_method.contains_key(&row))
+    }
+
+    /// Whether the assembly keeps the delegates its method groups convert to,
+    /// as C# 11 does: in a class `<>O`, or `<M>O__…` for a generic method.
+    #[must_use]
+    pub fn caches_method_groups(&self) -> bool {
+        self.assembly.table(table::TYPE_DEF).iter().any(|row| {
+            let name = self.string(row.number(1));
+            name == "<>O" || (name.starts_with('<') && name.contains(">O__"))
+        })
     }
 
     /// Whether a method named like an accessor is known to be none: the ones
@@ -2586,6 +2611,8 @@ pub enum AttributeValue {
     /// An enum value, and the enum's type when the signature says it.
     Enum(Option<TypeSig>, Option<String>, i64),
     Array(Option<Vec<AttributeValue>>),
+    /// A number given as an `object`, with the type it was boxed as.
+    Boxed(TypeSig, Box<AttributeValue>),
 }
 
 /// A custom attribute's constructor arguments, then its named ones.
@@ -2742,10 +2769,7 @@ impl<'a> Resolver<'a> {
         ty: &TypeSig,
     ) -> Option<AttributeValue> {
         match ty {
-            TypeSig::Object => {
-                let ty = reader.serialized_type()?;
-                self.serialized_argument(reader, &ty)
-            }
+            TypeSig::Object => self.serialized_argument(reader, &Serialized::Boxed),
             TypeSig::Vector(element) => {
                 let count = reader.u32()?;
                 if count == u32::MAX {
@@ -2781,7 +2805,19 @@ impl<'a> Resolver<'a> {
             Serialized::Type => Some(AttributeValue::Type(reader.string()?)),
             Serialized::Boxed => {
                 let ty = reader.serialized_type()?;
-                self.serialized_argument(reader, &ty)
+                let value = self.serialized_argument(reader, &ty)?;
+                Some(match ty {
+                    // The types a literal is not of by itself.
+                    Serialized::Primitive(
+                        ty @ (TypeSig::SByte
+                        | TypeSig::Byte
+                        | TypeSig::Int16
+                        | TypeSig::UInt16
+                        | TypeSig::UInt32
+                        | TypeSig::Int64),
+                    ) => AttributeValue::Boxed(ty, Box::new(value)),
+                    _ => value,
+                })
             }
             Serialized::Enum(name) => {
                 let found = self.type_by_serialized_name(name);

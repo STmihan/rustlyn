@@ -937,6 +937,25 @@ impl Reader<'_, '_> {
                     self.push(Expr::binary(op, left.expr, index), left.ty.clone());
                     return None;
                 }
+                // `i + p` too, with the pointer second.
+                if op == BinOp::Add
+                    && !name.contains(".ovf")
+                    && !matches!(left.ty, TypeSig::Pointer(_))
+                    && let TypeSig::Pointer(element) = &right.ty
+                    && let Some(index) = unscale(&left.expr, element)
+                {
+                    self.push(Expr::binary(op, index, right.expr), right.ty.clone());
+                    return None;
+                }
+                // `(p - q) / sizeof(T)` is how C# `p - q` does.
+                if op == BinOp::Div
+                    && let TypeSig::Pointer(element) = &left.ty
+                    && matches!(left.expr, Expr::Binary(BinOp::Sub, ..))
+                    && unscale(&right.expr, element) == Some(Expr::Int(1))
+                {
+                    self.push(left.expr, TypeSig::Int64);
+                    return None;
+                }
                 // C# shifts, multiplies and divides numbers, not enums: an
                 // enum operand is its number, and a shift's count is an
                 // `int` whatever it is shifted by.

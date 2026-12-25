@@ -984,7 +984,18 @@ class Program
     ) else {
         return;
     };
-    expect(&text, &["MakeGenericMethodParameter", "GetField"]);
+    expect(
+        &text,
+        &[
+            "(int x) => Id(x)",
+            "(Box<int> b) => b.Echo(7)",
+            "(Box<int> b) => b.Value",
+            "(Wrap<int> w) => (int)w",
+            "(int x) => Pick(x)",
+            "(int x) => Pick<string>(x)",
+            "(int x) => Pick<string, int>(x)",
+        ],
+    );
 }
 
 #[test]

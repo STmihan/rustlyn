@@ -760,13 +760,19 @@ pub fn machine_body<'a>(
     if !matches!(ctx.this_type, TypeSig::ByRef(_)) {
         replace_this_copy(&mut stmts);
     }
+    crate::closures::say_new_delegates(resolver, &mut stmts);
     let typer = crate::simplify::Typer {
         ctx: &ctx,
         slot_types: &blocks.slot_types,
         extra_locals: std::cell::RefCell::new(Vec::new()),
         hints: std::cell::RefCell::new(hints),
     };
-    crate::closures::inline(&typer, options, &mut stmts);
+    if crate::expression_trees::has_trees(resolver, &stmts) {
+        crate::simplify::simplify(&typer, &mut stmts);
+        crate::expression_trees::fold(&typer, &mut stmts);
+    }
+    let whole = (options.depth == 0).then_some(outer_row);
+    crate::closures::inline(&typer, options, whole, &mut stmts);
     // A lambda in the method reads the variables hoisted into the machine
     // through the machine (`CS$<>8__locals.<count>5__1`): folded in, those
     // reads are the method's variables too, as the method's own were made.
@@ -782,6 +788,8 @@ pub fn machine_body<'a>(
         };
         token.table() == table::TYPE_DEF && token.row() == machine_type
     };
+    // Those only the lambda reads are its own variables.
+    let of_lambdas: std::cell::RefCell<HashMap<String, u16>> = std::cell::RefCell::default();
     let rewrite_machine_fields = |stmts: &mut [Stmt]| {
         for stmt in stmts.iter_mut() {
             stmt.map_exprs(&mut |e| {
@@ -795,8 +803,26 @@ pub fn machine_body<'a>(
                         Some(Role::This) => *e = Expr::This,
                         Some(Role::Parameter(at)) => *e = Expr::Arg(*at),
                         _ => {
-                            if let Some(local) = field_locals.get(&field.name) {
-                                *e = Expr::Local(*local);
+                            let local = field_locals.get(&field.name).copied();
+                            if let Some(local) = local {
+                                *e = Expr::Local(local);
+                            } else if matches!(roles.get(&field.name), Some(Role::Local(_))) {
+                                let local = *of_lambdas
+                                    .borrow_mut()
+                                    .entry(field.name.clone())
+                                    .or_insert_with(|| {
+                                        let local = typer.new_local(crate::stack::substitute(
+                                            &field.ty,
+                                            &field.declaring,
+                                            &[],
+                                        ));
+                                        typer
+                                            .hints
+                                            .borrow_mut()
+                                            .insert(local, hoisted_name(&field.name));
+                                        local
+                                    });
+                                *e = Expr::Local(local);
                             }
                         }
                     }
@@ -804,17 +830,25 @@ pub fn machine_body<'a>(
             });
         }
     };
+    if std::env::var_os("RUSTLYN_DECOMPILE_DEBUG").is_some() {
+        eprintln!("-- machine closures");
+        for stmt in &stmts {
+            eprint!("{}", crate::print::stmt_text(&ctx, stmt));
+        }
+    }
     rewrite_machine_fields(&mut stmts);
     drop_unread_machine_copies(&mut stmts);
+    let aside = crate::expression_trees::set_aside(&mut stmts);
     crate::simplify::simplify(&typer, &mut stmts);
     // Method-group delegate caches (`<>O.<0>__M ?? (<>O.<0>__M = M)`) only
     // fold into coalescing expressions during `simplify`, so inline closures
     // once more afterwards as `decompile_body` does.
-    crate::closures::inline(&typer, options, &mut stmts);
+    crate::closures::inline(&typer, options, None, &mut stmts);
     rewrite_machine_fields(&mut stmts);
     drop_final_clears(&mut stmts, &field_locals);
     drop_dead_clears(&mut stmts, &field_locals);
     crate::simplify::simplify_final(&typer, &mut stmts);
+    crate::expression_trees::put_back(&mut stmts, &aside);
     if machine.kind == Kind::Iterator {
         yield_breaks(&mut stmts);
     }
