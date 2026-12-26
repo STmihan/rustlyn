@@ -441,3 +441,31 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: cases, path: cases.log }
+
+  bench:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && contains(needs.plan.outputs.stages, ' bench ') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: dotnet/roslyn
+          ref: ${{ env.ROSLYN }}
+          path: roslyn
+          sparse-checkout: |
+            src/Compilers
+            src/Dependencies
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/bench.sh 2>&1 | tee bench.log
+      - if: always()
+        run: mkdir -p bench && cp bench.log bench/
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: bench, path: bench }
