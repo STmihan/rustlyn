@@ -6,11 +6,13 @@ import ctypes
 import os
 import pathlib
 import random
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import time
+import urllib.parse
 
 from lab import LAB, WINDOWS, Server, field, finish, fresh, lab, remove, say, uri
 
@@ -119,7 +121,9 @@ def place():
     server.save(root / "Pawn.cs")
     saved = server.saved(30, since)
     server.stop()
-    say("3.5", "the folder deleted under a running server", saved is not None and (home / "compilation.bin").exists(), f"{saved} {listing(home)} status: {git(root, 'status', '--porcelain', '--untracked-files=all')!r}")
+    status = git(root, "status", "--porcelain", "--untracked-files=all")
+    say("3.5", "the folder deleted under a running server is made again", saved is not None and (home / "compilation.bin").exists(), f"{saved} {listing(home)}")
+    say("3.5", "and is still kept out of git", ".rustlyn" not in status, f"status: {status!r}")
 
 
 def options():
@@ -318,6 +322,35 @@ def held():
             say("3.3", f"{file} held, sharing {name}", ok, f"while: {first} | save: {made[-160:]} | partial: {left} | after: {again}".replace("\n", " "))
 
 
+def held_for_a_moment():
+    """A backup or a scanner has the snapshot open just when the server saves."""
+    if not WINDOWS:
+        return
+    base = fresh("moment-base")
+    root = small(fresh("moment"))
+    server = Server("C", root, base)
+    server.ready()
+    server.saved(30)
+    server.stop()
+    snapshot = root / "obj" / ".rustlyn" / "compilation.bin"
+    before = snapshot.read_bytes()
+    put(root / "Pawn.cs", (root / "Pawn.cs").read_text() + "public class Later { }\n")
+    server = Server("C", root, base)
+    server.ready()
+    # Python opens without sharing deletion, as many programs do.
+    with open(snapshot, "rb"):
+        failed = server.wait("failed to save|saved compilation", 30)
+    since = len(server.log)
+    retried = server.saved(15, since)
+    left = server.stop()
+    changed = snapshot.read_bytes() != before
+    server = Server("C", root, base)
+    ready = server.ready()
+    verified = server.wait("verified", 20)
+    server.stop()
+    say("3.3", "the snapshot held for a moment is saved later", changed, f"{failed} | once it was let go: {retried} | exit {left} | next start: {ready} {verified}")
+
+
 def killed():
     """The process dies in the middle of writing, again and again."""
     rounds = int(os.environ.get("KILLS", "200"))
@@ -452,9 +485,9 @@ def zeros():
         early = count(server)
         verified = server.wait("verified", 20)
         late = count(server)
-        put(root / "Pawn.cs", "public class Pawn { public void Hurt(int by) { } public int More; }\n")
+        put(root / "Extra.cs", "public class Extra { public int More; }\n")
         since = len(server.log)
-        server.save(root / "Pawn.cs")
+        server.watched((root / "Extra.cs", 1))
         edited = server.wait("(?i)compile", 20, since)
         server.saved(20, since)
         third = count(server)
@@ -465,7 +498,7 @@ def zeros():
         fourth = count(server)
         renamed = rename(server, root)
         server.stop()
-        put(root / "Pawn.cs", "public class Pawn { public void Hurt(int by) { } }\n")
+        (root / "Extra.cs").unlink()
         say("3.2", f"{version}: a page of zeros in the text of a file", early == late == third == fourth == right, f"{right} uses; after the damage {early} ({ready}); after the files were checked {late} ({verified}); after an edit {third} ({edited}); after a restart {fourth} ({again}); renamed: {renamed}")
 
 
@@ -502,7 +535,7 @@ def paths():
             left = server.stop()
             target = found[0] if isinstance(found, list) and found else found
             where = str((target or {}).get("uri") or (target or {}).get("targetUri")) if isinstance(target, dict) else str(target)
-            same = where.lower() == uri(plain / "Pawn.cs").lower()
+            same = urllib.parse.unquote(where).lower() == urllib.parse.unquote(uri(plain / "Pawn.cs")).lower()
             ok = same and len(wrong) == 1 and "CS0103" in wrong[0] and left == 0 and (start == "cold" or ("loaded warm" in str(ready) and "unchanged=true" in str(verified)))
             say("3.7", f"path: {name}, {start} ({len(str(plain))} characters)", ok, f"{ready} | {where} | {wrong} | {verified} | exit {left}")
     # Another spelling of the same folder.
@@ -523,14 +556,14 @@ def paths():
             subprocess.run(["subst", drive + ":", str(root.parent)], capture_output=True)
             spellings.append(("a subst drive", pathlib.Path(drive + ":\\") / root.name))
     try:
-        for name, spelled in spellings * 2:
-            server = Server("C", spelled, base)
+        for name, spelled, version in [(*one, version) for version in "BCC" for one in spellings]:
+            server = Server(version, spelled, base)
             ready = server.ready()
             ok, detail = asks(server, spelled)
             verified = server.wait("verified", 15) if "loaded warm" in str(ready) else server.saved(30)
             again, _ = asks(server, spelled)
             server.stop()
-            say("3.7", f"spelling: {name}", ok and again, f"{ready} | {verified} | {detail}")
+            say("3.7", f"{version}, spelling: {name}", ok and again, f"{ready} | {verified} | {detail}")
     finally:
         if drive:
             subprocess.run(["subst", drive + ":", "/d"], capture_output=True)
@@ -656,7 +689,7 @@ def races():
             server.open(root / "Use0.cs", text)
             found = str(server.ask("definition", root / "Use0.cs", server.at(text, "Total")))
             wrong = server.diagnostics(root / "Use0.cs")
-            if "Store0.cs" not in found or not any("Missing0" in one for one in wrong) or len(wrong) != 3:
+            if "Store0.cs" not in found or [str(one)[:6] for one in wrong] != ["CS0029", "CS0103", "CS0618", "IDE000"]:
                 odd.append((ready, found[:200], wrong))
         for server in servers:
             server.wait("saved compilation|unchanged=true|failed to save", 12)
@@ -667,12 +700,12 @@ def races():
                 odd.append((left, failures))
     said = [child.communicate()[0].strip() for child in children]
     last = lab("C", "check", root, cache)
-    say("3.4", "four sessions and two servers", all(child.returncode == 0 for child in children) and field(last, "digest") == good, f"{[one[-400:] for one in said]} | servers started {starts}, odd {len(odd)}: {odd[:4]} | {last}")
+    say("3.4", "four sessions and two servers", not odd and all(child.returncode == 0 for child in children) and field(last, "digest") == good, f"{[one[-400:] for one in said]} | servers started {starts}, odd {len(odd)}: {odd[:4]} | {last}")
     alone = lab("C", "threads", root, fresh("races-threads"), max(10, rounds // 3), 4, timeout=1500)
-    say("3.4", "four sessions of one process", "WRONG" not in alone and "saveFailed=0" in alone and "[exit" not in alone, alone[-1500:])
+    say("3.4", "four sessions of one process", "WRONG" not in alone and not re.search("(saveFailed|refused)=[1-9]", alone) and "[exit" not in alone, alone[-1500:])
 
 
-ALL = [races, place, options, copied, nested, sdk_build, locked_down, held, killed, full, zeros, paths, texts, same_stamp, changing]
+ALL = [races, place, options, copied, nested, sdk_build, locked_down, held, held_for_a_moment, killed, full, zeros, paths, texts, same_stamp, changing]
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")

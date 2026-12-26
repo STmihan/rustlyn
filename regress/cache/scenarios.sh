@@ -23,5 +23,7 @@ for mb in 2 5 8 12 16 24; do
 done
 export FULL
 py=python3; command -v python3 >/dev/null || py=python
+$py "$here/planted.py" 2>&1 | tee "$OUT/planted.txt" || true
+$py "$here/crafted.py" 2>&1 | tee "$OUT/crafted.txt" || true
 $py "$here/scenarios.py" 2>&1 | tee "$OUT/scenarios.txt" || true
 $py "$here/generated.py" 2>&1 | tee "$OUT/generated.txt" || true

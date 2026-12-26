@@ -16,7 +16,7 @@ export XDG_CACHE_HOME=$LAB/xdg
 sudo apt-get install -y -q xfsprogs btrfs-progs > /dev/null 2>&1 || true
 for fs in ext4 xfs btrfs; do
   for older in yes no; do
-    for wait in 0 1 3 6 12 32; do
+    for wait in 0 2 4 5 6 8 12 32; do
       image=$t/$fs.img; mount=$t/mnt; copy=$t/copy.img; after=$t/after
       sudo umount "$mount" "$after" 2> /dev/null || true
       rm -f "$image" "$copy"; mkdir -p "$mount" "$after"
@@ -47,7 +47,7 @@ for fs in ext4 xfs btrfs; do
       else
         what="DAMAGED: $(stat -c %s "$found") of $(stat -c %s "$t/new.bin") bytes, $(tr -d '\0' < "$found" | wc -c) of them not zero"
         rm -rf "$t/taken"; mkdir "$t/taken"; cp "$found" "$t/taken/"
-        what="$what; $("$lab" check "$t/p" "$t/taken" | head -1)"
+        "$lab" check "$t/p" "$t/taken" > "$t/said" 2>&1 || true; what="$what; $(sed -n 1p "$t/said")"
       fi
       echo "$fs older=$older after ${wait}s: $what"
       sudo umount "$after"; sudo umount "$mount" 2> /dev/null || true

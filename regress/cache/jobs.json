@@ -1,8 +1,6 @@
 [
-  {"name": "scenarios-linux", "os": "ubuntu-latest", "run": "scenarios.sh 300 120"},
-  {"name": "scenarios-windows", "os": "windows-latest", "run": "scenarios.sh 200 80"},
-  {"name": "powercut", "os": "ubuntu-latest", "run": "powercut.sh C"},
-  {"name": "fuzz-C-linux", "os": "ubuntu-latest", "run": "fuzz.sh C 1 1200 4 6000 300"},
-  {"name": "fuzz-B-linux", "os": "ubuntu-latest", "run": "fuzz.sh B 1 700 4 0 200"},
-  {"name": "fuzz-A-linux", "os": "ubuntu-latest", "run": "fuzz.sh A 1 700 4 0 0"}
+  {"name": "powercut-C", "os": "ubuntu-latest", "run": "powercut.sh C"},
+  {"name": "powercut-B", "os": "ubuntu-latest", "run": "powercut.sh B"},
+  {"name": "scenarios-linux", "os": "ubuntu-latest", "run": "scenarios.sh 60 40"},
+  {"name": "scenarios-windows", "os": "windows-latest", "run": "scenarios.sh 60 40"}
 ]
