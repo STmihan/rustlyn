@@ -680,8 +680,12 @@ fn race(root: &Path, cache: &Path, rounds: usize, tag: &str) -> usize {
                 println!("save {tag} round {round}: {error}");
             }
         }
-        let third = Session::new(root, Some(cache.to_path_buf()), vec![format!("T{tag}")]);
+        // Symbols of its own: what it saves is not what the others save.
+        let own = format!("T{tag}_{}", tag.repeat(100 + round % 37));
+        let third = Session::new(root, Some(cache.to_path_buf()), vec![own]);
         third.reindex(&files);
+        third.compile(&files);
+        failed += usize::from(third.save_compilation().is_err());
     }
     println!("{tag}: rounds={rounds} loads={loads} refused={refused} saveFailed={failed} wrong={wrong}");
     wrong

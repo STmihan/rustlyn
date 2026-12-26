@@ -3,7 +3,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 v=$1 seed=$2 each=$3 shards=$4 outlines=$5 generated=$6
-"$here/build.sh" "$v"
+bash "$here/build.sh" "$v"
 lab=$LAB/bin-$v/cachelab
 t=$LAB/t; mkdir -p "$t" "$OUT"
 export LOCALAPPDATA=$LAB/lad XDG_CACHE_HOME=$LAB/xdg
