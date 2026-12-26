@@ -232,6 +232,15 @@ fn namespace_of(node: &SyntaxNode) -> String {
     parts.join(".")
 }
 
+/// The shortest of a few files: what a long one declared leaves so many empty
+/// records that the project is soon compiled whole, and the chain ends.
+fn short(rng: &mut Rng, paths: &[&PathBuf], texts: &Texts) -> Option<PathBuf> {
+    (0..4)
+        .filter_map(|_| rng.pick(paths))
+        .min_by_key(|path| texts[**path].len())
+        .map(|path| (*path).clone())
+}
+
 impl Editor {
     pub fn new(seed: u64, texts: &Texts) -> Self {
         let mut rng = Rng::new(seed);
@@ -251,7 +260,7 @@ impl Editor {
             list.dedup();
         }
         let focus = (0..FOCUS)
-            .filter_map(|_| rng.pick(&paths).map(|path| (*path).clone()))
+            .filter_map(|_| short(&mut rng, &paths, texts))
             .collect();
         let mut editor = Self {
             rng,
@@ -288,15 +297,24 @@ impl Editor {
             self.focus.remove(at);
         }
         while self.focus.len() < FOCUS.min(paths.len()) {
-            let Some(path) = self.rng.pick(&paths) else {
+            let Some(path) = short(&mut self.rng, &paths, texts) else {
                 break;
             };
-            if self.focus.contains(path) && paths.len() > FOCUS {
+            if self.focus.contains(&path) && paths.len() > FOCUS {
                 continue;
             }
-            self.focus.push((*path).clone());
+            self.focus.push(path);
         }
         self.look_near(texts);
+    }
+
+    /// Turns from a file, now and then.
+    pub fn leave(&mut self, path: Option<&PathBuf>) {
+        if let Some(path) = path
+            && self.rng.chance(40)
+        {
+            self.focus.retain(|kept| kept != path);
+        }
     }
 
     fn name(&mut self) -> String {
@@ -344,7 +362,8 @@ impl Editor {
             7 => format!("typeof({ty})"),
             8 => format!("{name}(1)"),
             9 => format!("\"zq\".{name}()"),
-            10 => format!("new {{ A = 1, {name} = \"x\" }}"),
+            10 if self.rng.chance(10) => format!("new {{ A = 1, {name} = \"x\" }}"),
+            10 => "new { X = 1, Y = 2, Z = \"x\" }".into(),
             11 => "new { X = 1, Y = 2 }".into(),
             12 => format!("this.{name}"),
             13 => format!("base.{name}"),

@@ -52,12 +52,20 @@ impl Rng {
     }
 }
 
+/// How many threads compare: each has the bodies of a file at a time.
+fn most_threads() -> usize {
+    std::env::var("REBUILD_THREADS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(8)
+}
+
 /// `f` of each of `items`, side by side, in order.
 pub fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let threads = std::thread::available_parallelism()
         .map_or(4, |count| count.get())
         .min(items.len().max(1))
-        .min(8);
+        .min(most_threads());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut found: Vec<(usize, R)> = std::thread::scope(|scope| {
         let running: Vec<_> = (0..threads)

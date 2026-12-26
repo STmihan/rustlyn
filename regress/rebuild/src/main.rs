@@ -37,9 +37,11 @@ pub static LAST_PANIC: Mutex<String> = Mutex::new(String::new());
 const MOST_AFFECTED: usize = 24;
 /// How often the same kind of failure is cut down.
 const CUT_DOWN: usize = 2;
+/// How often a question is asked again to see whether its answer varies.
+const SAME_AGAIN: usize = 12;
 /// An edit that has the project compiled whole is taken back so many times in
 /// a row before one is left in, which ends the chain.
-const TAKEN_BACK: usize = 6;
+const TAKEN_BACK: usize = 12;
 
 pub struct Arguments(HashMap<String, String>);
 
@@ -86,17 +88,21 @@ fn main() {
         }
     }));
     let (command, arguments) = Arguments::read();
-    let failed = match command.as_str() {
+    let failed = caught(|| match command.as_str() {
         "chain" => chain(&arguments),
         "replay" => replay(&arguments),
         "count" => count(&arguments),
         "bounds" => bounds::run(),
         "live" => live::run(&arguments),
         _ => {
-            eprintln!("chain, replay, bounds or live");
+            eprintln!("chain, replay, count, bounds or live");
             std::process::exit(2);
         }
-    };
+    });
+    let failed = failed.unwrap_or_else(|message| {
+        println!("panicked: {message}");
+        1
+    });
     println!("{}", if failed == 0 { "PASSED" } else { "FAILED" });
     std::process::exit(i32::from(failed != 0));
 }
@@ -209,7 +215,19 @@ impl Run<'_> {
         let world = self.world;
         let twice = caught(|| {
             let (first, second) = (world.build(&texts, None), world.build(&texts, None));
-            compare(world, &first, &second, &case.look)
+            let mut found = compare(world, &first, &second, &case.look);
+            // Some lists are in the order of a hash map, which is another
+            // each time: one more question shows it as well as one more
+            // compile.
+            if one.what == "answers" {
+                let mut look = case.look.clone();
+                look.only = Some("answers");
+                look.asked = one.paths.clone();
+                for _ in 0..SAME_AGAIN {
+                    found.extend(compare(world, &first, &second, &look));
+                }
+            }
+            found
         });
         if twice.is_ok_and(|found| found.iter().any(|other| other.what == one.what)) {
             *self.flaky.entry(sign.clone()).or_default() += 1;
@@ -397,13 +415,20 @@ fn chain(arguments: &Arguments) -> usize {
         let before = made.compilation().symbols().len();
         let next = caught(|| {
             let next = world.build(&now, Some(&made));
-            if reread_it { reread(&next).ok_or(edited_files(&next)) } else { Ok(next) }
+            // What was read back does not say how it was made. One compiled
+            // whole starts a chain, and is kept as it is.
+            let taken = edited_files(&next);
+            if reread_it && taken.is_some() {
+                reread(&next).map(|read| (read, taken))
+            } else {
+                Some((next, taken))
+            }
         });
         let took = started.elapsed();
         in_edits += took;
-        let next = match next {
-            Ok(Ok(next)) => next,
-            Ok(Err(_)) => {
+        let (next, taken) = match next {
+            Ok(Some(next)) => next,
+            Ok(None) => {
                 tally.differed += 1;
                 run.failed(&case, &panicked("snapshot does not read back"), at, kind);
                 continue;
@@ -419,24 +444,23 @@ fn chain(arguments: &Arguments) -> usize {
                 continue;
             }
         };
-        // What was read back does not say it: the table does.
         let count = next.compilation().symbols().len();
-        let whole_again = if reread_it {
-            edited_files(&next).is_none() && count < before
-        } else {
-            edited_files(&next).is_none()
-        };
+        let whole_again = taken.is_none();
         run.say(&format!(
             "{at} {kind}: {} files, {}, {count} symbols, {} ms{}",
             case.steps.last().map_or(0, |step| step.changes.len()),
-            if whole_again { "whole".to_owned() } else { format!("{:?}", edited_files(&next)) },
+            if whole_again { "whole".to_owned() } else { format!("{taken:?}") },
             took.as_millis(),
             if reread_it { ", read back" } else { "" },
         ));
         if whole_again {
             tally.whole += 1;
-            if taken_back < TAKEN_BACK && rng.chance(85) {
+            if taken_back < TAKEN_BACK {
                 taken_back += 1;
+                // A file with what takes the whole is worth no more edits.
+                if case.steps.last().is_some_and(|step| step.changes.len() == 1) {
+                    editor.leave(case.steps.last().and_then(|step| step.changes.keys().next()));
+                }
                 continue;
             }
             taken_back = 0;
@@ -449,6 +473,7 @@ fn chain(arguments: &Arguments) -> usize {
             derived = false;
             continue;
         }
+        taken_back = 0;
         if count == before {
             tally.moved += 1;
         } else {
