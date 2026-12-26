@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import queue
 import subprocess
 import threading
 import time
@@ -99,6 +100,11 @@ class Server:
             stderr=subprocess.PIPE,
             env=full_env,
         )
+        # Written by a thread of its own: a client that writes where it reads stops both sides
+        # as soon as both pipes are full.
+        self.outgoing = queue.Queue()
+        self.writer = threading.Thread(target=self._write, daemon=True)
+        self.writer.start()
         self.reader = threading.Thread(target=self._read, daemon=True)
         self.reader.start()
         self.errors = threading.Thread(target=self._read_log, daemon=True)
@@ -200,17 +206,30 @@ class Server:
 
     def _send(self, message):
         body = json.dumps(message, ensure_ascii=False).encode("utf-8")
-        frame = b"Content-Length: %d\r\n\r\n" % len(body) + body
-        try:
-            with self.lock:
+        self.outgoing.put(b"Content-Length: %d\r\n\r\n" % len(body) + body)
+
+    def _write(self):
+        while True:
+            frame = self.outgoing.get()
+            if frame is None:
+                break
+            try:
                 self.process.stdin.write(frame)
                 self.process.stdin.flush()
-            return True
-        except (OSError, ValueError):
-            return False
+            except (OSError, ValueError):
+                break
+        try:
+            self.process.stdin.close()
+        except OSError:
+            pass
+
+    def close_input(self):
+        """Closes the server's input after what is waiting to be written."""
+        self.outgoing.put(None)
+        self.writer.join(30)
 
     def notify(self, method, params):
-        return self._send({"jsonrpc": "2.0", "method": method, "params": params})
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
 
     def start_request(self, method, params):
         item = Pending(method)
@@ -278,6 +297,7 @@ class Server:
         if self.process.poll() is None:
             self.process.kill()
             self.process.wait()
+        self.outgoing.put(None)
 
     def panics(self):
         with self.lock:
