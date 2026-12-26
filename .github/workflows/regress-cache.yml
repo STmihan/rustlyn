@@ -1,0 +1,61 @@
+name: Regress cache
+
+on:
+  push:
+    branches: [regress]
+    paths:
+      - regress/cache/jobs.json
+      - .github/workflows/regress-cache.yml
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.read.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: echo "jobs=$(jq -c . regress/cache/jobs.json)" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: list
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        job: ${{ fromJSON(needs.list.outputs.jobs) }}
+    name: ${{ matrix.job.name }}
+    runs-on: ${{ matrix.job.os }}
+    timeout-minutes: 170
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - run: |
+          lab="$RUNNER_TEMP/lab"
+          [[ "$RUNNER_OS" == Windows ]] && lab=$(cygpath -m "$lab")
+          mkdir -p "$lab/out"
+          echo "LAB=$lab" >> "$GITHUB_ENV"
+          echo "OUT=$lab/out" >> "$GITHUB_ENV"
+          df -h . | tail -1
+      - run: bash regress/cache/${{ matrix.job.run }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.job.name }}
+          path: ${{ env.OUT }}
+          retention-days: 14
