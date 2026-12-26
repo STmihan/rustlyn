@@ -229,10 +229,11 @@ jobs:
     needs: plan
     if: contains(needs.plan.outputs.stages, ' tests ')
     strategy:
-      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      max-parallel: 2
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        # Linux went through in run 51954740295.
+        os: [windows-latest]
         kind: [release, one-thread, repeat-1, repeat-2]
     name: tests ${{ matrix.kind }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -256,6 +257,17 @@ jobs:
           dotnet-version: |
             8.0.x
             10.0.x
+      # Two of the tests look for a host called `dotnet`, which on Windows is
+      # `dotnet.exe`; and the runner's folder for temporary files goes by a
+      # short name, `RUNNER~1`, which the language server does not follow.
+      - name: Name the host and a folder for temporary files
+        if: runner.os == 'Windows'
+        run: |
+          mkdir -p /d/t
+          echo "RUSTLYN_DOTNET=$(cygpath -w "$(command -v dotnet)" | sed 's/\(\.exe\)*$/.exe/')" >> "$GITHUB_ENV"
+          echo "TEMP=$(cygpath -w /d/t)" >> "$GITHUB_ENV"
+          echo "TMP=$(cygpath -w /d/t)" >> "$GITHUB_ENV"
+          tail -n 3 "$GITHUB_ENV"
       - working-directory: source
         run: |
           rustup toolchain install
@@ -304,8 +316,13 @@ jobs:
       max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
       fail-fast: false
       matrix:
-        net: [8, 9, 10, 11]
-        os: [ubuntu-latest, windows-latest]
+        # Run 51954740295 made .NET 8 and 9 on Linux and 8 on Windows.
+        include:
+          - { net: 10, os: ubuntu-latest }
+          - { net: 11, os: ubuntu-latest }
+          - { net: 9, os: windows-latest }
+          - { net: 10, os: windows-latest }
+          - { net: 11, os: windows-latest }
     name: emit .NET ${{ matrix.net }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240

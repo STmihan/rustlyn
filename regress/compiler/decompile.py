@@ -140,7 +140,8 @@ with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
         print(name, "A", a["code"], a.get("errors", "-"), "C", c["code"], c.get("errors", "-"), *note, flush=True)
 
 times = []
-if not pathlib.Path("/usr/bin/time").exists():
+# One version of .NET is enough to time.
+if net != "10" or not pathlib.Path("/usr/bin/time").exists():
     TIMES = 0
 largest = sorted(everything, key=lambda entry: -entry[1].stat().st_size)
 seen = set()
