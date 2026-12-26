@@ -140,6 +140,22 @@ bounded:
   | exit right after a save | 50 s | **0.7 s** |
 
   A saved body is recompiled in the time it was, 3 s.
+* **An edit takes in the files edited (`rustlyn-semantics`, `rustlyn-ide`):** see
+  [editor.md](editor.md#the-compilation) for how. The symbol table and the list of what
+  each file declares are shared between the compilations before and after, a snapshot is
+  read on every core, generators run side by side over files without bodies, and the
+  trees of a large project are dropped on every core. Measured on a process that loads
+  the snapshot, compiles with four in-process generators and asks about the edited files,
+  on a 37,000-file Unity project (25,000 more files generated, 370 MB snapshot, Windows
+  x64). The time is of loading and compiling, the memory of the whole process:
+
+  | | before | after |
+  |---|---|---|
+  | load the snapshot | 1.4 s | **0.45 s** |
+  | nothing changed | 2.4 s, 1.4 GiB | **1.3 s, 1.4 GiB** |
+  | an edit inside a method | 12.2 s, 5.1 GiB | **2.9 s, 1.9 GiB** |
+  | a new method or field | 14.6 s, 5.0 GiB | **4.3 s, 2.8 GiB** |
+  | a new file | 14.6 s, 5.0 GiB | **4.3 s, 2.8 GiB** |
 * **Is the generated code fresh (`rustlyn_ide::generated_code`):** every file 80 assemblies
   are made of is looked at once, with the scan that finds the project's scripts anyway:
   some **0.35 s** of a start without a server.

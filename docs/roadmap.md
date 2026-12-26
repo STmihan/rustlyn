@@ -47,9 +47,10 @@ on demand.
 
 **Editor layer.** Body-only edits already update the compilation incrementally without
 redeclaring untouched files (`Compilation::with_trees_replaced`, including on lazy and
-snapshot-reloaded compilations), while edits that change declarations still run a
-declaration pass over the project (per-file declarations followed by a merge would make
-declaration edits proportional to the edit too). Tuple element names in positional
+snapshot-reloaded compilations), and edits that change declarations declare the edited
+files again (`Compilation::with_files_edited`). Files with records, primary constructors,
+extension blocks or top-level statements still take a declaration pass over the project.
+Tuple element names in positional
 patterns (`(checked: true, _)`) and `nameof` inside attributes are not bound.
 
 **Analyzers.** `rustlyn-analyzer` ([analyzer.md](analyzer.md)): the value graph and

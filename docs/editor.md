@@ -167,8 +167,13 @@ session.set_generators(
 **One compilation per project**, declarations without bodies, built in the background.
 Edits inside method bodies reuse the compilation incrementally via
 `Compilation::with_trees_replaced` (even on lazy or snapshot-reloaded compilations,
-without parsing untouched files); declaration changes rebuild with unchanged trees
-reused. On large projects (> 64 files without in-process source generators), cold
+without parsing untouched files). An edit that changes declarations, or a file added or
+gone, takes the declarations of those files — and of every file with another part of
+their partial types — out of the symbol table and declares them again
+(`Compilation::with_files_edited`); the table is in chunks the two compilations share,
+so only what the edit touches is copied. What a file alone does not decide compiles the
+project whole: records, classes with a primary constructor, extension blocks, top-level
+statements, a new shape of `new { ... }`. On large projects (> 64 files), cold
 parsing streams through a bounded 128-tree window and releases parsed syntax trees into
 an on-demand lazy cache (a sharded LRU of 16 × 32 = 512 trees in `Trees`) to keep peak
 RAM bounded. Bodies are bound on demand, one at a time, and kept in a bounded cache
@@ -224,18 +229,25 @@ not in the sources. To run it yourself:
 find src -name '*.cs' | cargo run --release -p rustlyn-ide --example semantic -- <project root>
 ```
 
-**The compilation survives the process.** `rln_save_compilation` streams it to disk
-through a 1 MiB buffer: the symbol table, indexes, file texts, `source_stamps`, source
+**Generators that read only declarations** (`SourceGenerator::reads_bodies` is `false`)
+are shown each file without its method bodies and comments: far less to parse, and after
+an edit inside a method there is nothing for them to do — the output of the last run is
+kept, and so are these skeletons, in the snapshot too. One that reads bodies has every
+file parsed and kept while it runs.
+
+**The compilation survives the process.** `rln_save_compilation` writes it to disk
+section by section, each a part of one of its tables: the symbol table, indexes, file texts, `source_stamps`, source
 `[Obsolete]` / `[OverloadResolutionPriority]` / derivation maps, extension-block
 metadata references, and what it was built against (the project, assembly stamps, the
-Rustlyn build itself). `rln_load_compilation` streams it back without parsing trees:
+Rustlyn build itself). `rln_load_compilation` reads the sections back on every core,
+without parsing trees:
 declarations and derivation/obsolete/priority tables are already populated, and a file's
 tree is parsed on demand into the bounded LRU cache under the same symbols, hence with
 the same offsets. Who derives from whom is found by parsing only the headers of types, cut
 out of each file, and not every file once more. The first `rln_compile` after loading validates files in batched
 per-directory metadata checks (`batch_stamps`) and, if nothing changed, returns
-`unchanged` and keeps what was loaded; subsequent body edits can update the reloaded
-compilation incrementally via `with_trees_replaced`. On Roslyn: a 57 MB snapshot, 0.7 s
+`unchanged` and keeps what was loaded; edits update the reloaded compilation as they do
+one made in the process. On Roslyn: a 57 MB snapshot, 0.7 s
 to write, 0.8 s to read instead of 4 s to compile, 8 ms to check. A snapshot from a
 different Rustlyn build is not read: the symbol table format is not stable between
 builds.
