@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::formats::json::Json;
 use crate::formats::xml::{Reader as Xml, Tag as Element};
-use crate::msbuild::intermediate_folder;
+use crate::msbuild::intermediate_folders;
 use crate::wire::{Reader as WireReader, Writer as WireWriter};
 
 /// A path with the length and modification time it was seen at.
@@ -1597,6 +1597,12 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         references.add(path, &built);
         references.named.insert(path.clone());
     }
+    let sdk_projects: Vec<&Path> = files
+        .iter()
+        .filter(|file| file.sdk.is_some())
+        .map(|file| file.path.as_path())
+        .collect();
+    let mut folders = intermediate_folders(&sdk_projects).into_iter();
     for file in &files {
         for symbol in file.defines.iter().cloned().chain(file.implicit_defines()) {
             if seen_symbols.insert(symbol.clone()) {
@@ -1605,7 +1611,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         }
         if file.sdk.is_some() {
             roots.push(file.directory.clone());
-            let intermediate = intermediate_folder(&file.path);
+            let intermediate = folders.next().expect("one for each SDK project");
             for path in assets_references(&intermediate) {
                 references.add_newer(&path, &built);
             }
@@ -1826,7 +1832,7 @@ fn assembly_version(path: &Path) -> Option<[u32; 4]> {
 // MARK: - packages
 
 /// The package assemblies a restore resolved for a project, transitively,
-/// from the project's folder for such things ([`intermediate_folder`]).
+/// from the project's folder for such things ([`intermediate_folders`]).
 ///
 /// `project.assets.json` is what the build itself reads for this, so it is
 /// exactly right, and it exists whenever the project has been restored —

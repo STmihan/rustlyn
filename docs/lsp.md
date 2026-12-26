@@ -121,7 +121,7 @@ read-only virtual URI schemes served via `workspace/textDocumentContent`:
 
 When a workspace uses Roslyn source generators, `rustlyn-lsp` runs them out-of-process
 through [`tools/genhost`](../tools/genhost/README.md) so generated types and members
-appear in diagnostics, completion, hover, and navigation without invoking MSBuild or
+appear in diagnostics, completion, hover, and navigation without a build by MSBuild or
 Unity:
 
 1. **Binary discovery order:** `--genhost <path>` → `RUSTLYN_GENHOST` environment

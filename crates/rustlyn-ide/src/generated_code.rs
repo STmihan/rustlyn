@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::formats::json::Json;
-use crate::msbuild::{built_assembly, intermediate_folder};
+use crate::msbuild::{built_assembly, intermediate_folder, intermediate_folders};
 use crate::project::{
     ProjectFile, UnityScan, in_ignored_folder, parallel_io, project_files, read_dir_kinds,
     unity_root,
@@ -486,6 +486,8 @@ fn without_alias(reference: &str) -> &str {
 /// brought by a package, or built by another project of the solution.
 fn sdk_assemblies(root: &Path) -> Vec<AssemblyInputs> {
     let projects = project_files(root);
+    // Of all at once, and each then finds its answer.
+    let _ = intermediate_folders(&projects.iter().map(PathBuf::as_path).collect::<Vec<_>>());
     parallel_io(projects.len(), |index| sdk_assembly(root, &projects[index]))
         .into_iter()
         .flatten()

@@ -67,7 +67,11 @@ compared with the project's framework; anything not understood counts as false. 
 project without project files is assembled from the editor it was opened with
 (`Library/EditorInstance.json`), its packages and plugins. All of this takes
 milliseconds; a miss is possible only where MSBuild would have computed something, and
-it costs an unresolved name, not a broken project.
+it costs an unresolved name, not a broken project. One thing is asked of MSBuild itself:
+where `obj` is, when it is not in a project's folder and its files say that they move it
+(`BaseIntermediateOutputPath`, `UseArtifactsOutput`), since all of a project's packages
+are found through it. Of projects moved by the files they share one is asked, half a
+second for all of them.
 
 ### Unity projects
 
