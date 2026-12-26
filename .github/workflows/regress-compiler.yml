@@ -1,0 +1,217 @@
+name: Regress compiler
+
+# Compares three commits of the compiler, the decompiler and the fuzzer.
+# Which stages run is in regress/compiler/stages.txt: one a line, and
+# `build-run <id>`, the run to take the builds from when `build` is not listed.
+on:
+  push:
+    branches: [regress]
+    paths:
+      - regress/compiler/**
+      - .github/workflows/regress-compiler.yml
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  DOTNET_NOLOGO: "1"
+  ROSLYN: a216a446471e87dcc44318fbe7b7bb60aeee9421
+  FUZZ_SEED: "20261226"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      stages: ${{ steps.read.outputs.stages }}
+      build_run: ${{ steps.read.outputs.build_run }}
+      extract_run: ${{ steps.read.outputs.extract_run }}
+      bundle_run: ${{ steps.read.outputs.bundle_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: |
+          file=regress/compiler/stages.txt
+          echo "stages= $(grep -v ' ' $file | grep -v '^$' | tr '\n' ' ') " >> "$GITHUB_OUTPUT"
+          for name in build extract bundle; do
+            run=$(sed -n "s/^$name-run //p" $file)
+            echo "${name}_run=${run:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+          done
+          cat "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: contains(needs.plan.outputs.stages, ' build ')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { version: A, commit: 3bb25fb, os: ubuntu-latest }
+          - { version: B, commit: 8a4abf8, os: ubuntu-latest }
+          - { version: C, commit: 4b9718a, os: ubuntu-latest }
+          - { version: C, commit: 4b9718a, os: windows-latest }
+    name: build ${{ matrix.version }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, path: harness }
+      - run: git -C harness worktree add --detach ../source ${{ matrix.commit }}
+      # The examples of A pass over what they do not know; these read the same
+      # command line as those of C. Nothing of the compiler itself is changed.
+      - name: Replace the command line of the examples of A
+        if: matrix.version == 'A'
+        run: |
+          mkdir -p source/crates/rustlyn-semantics/examples/arguments
+          cp harness/regress/compiler/examples-A/arguments/mod.rs source/crates/rustlyn-semantics/examples/arguments/
+          cp harness/regress/compiler/examples-A/bind.rs source/crates/rustlyn-semantics/examples/
+          cp harness/regress/compiler/examples-A/assemble.rs source/crates/rustlyn-emit/examples/
+      - working-directory: source
+        run: |
+          rustup toolchain install
+          cargo build --release -p rustlyn-semantics --example bind --example diagnose --example resx \
+            -p rustlyn-emit --example assemble --example build -p rustlyn-ide --example fuzz
+          cargo build --release -p rustlyn-decompile --bins
+          mkdir -p ../bin/target/release/examples
+          suffix=; [ "$RUNNER_OS" = Windows ] && suffix=.exe
+          for name in bind diagnose resx assemble build fuzz; do cp target/release/examples/$name$suffix ../bin/target/release/examples/; done
+          cp target/release/decompile$suffix ../bin/target/release/
+          git status --short; git rev-parse HEAD
+          sha256sum ../bin/target/release/decompile$suffix ../bin/target/release/examples/*
+          tar -czf ../bin.tar.gz -C ../bin .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.version }}-${{ matrix.os }}
+          path: bin.tar.gz
+
+  extract:
+    needs: plan
+    if: contains(needs.plan.outputs.stages, ' extract ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: dotnet/roslyn
+          ref: ${{ env.ROSLYN }}
+          path: roslyn
+          sparse-checkout: src/Compilers
+      - name: Extract the tests once for every version
+        run: |
+          export CAV_ROSLYN=$PWD/roslyn ROSLYN=$PWD/roslyn
+          mkdir -p tests/cav tests/fp tests/diag
+          CAV_TESTS=$PWD/tests/cav python3 tools/cav/extract.py > cav.txt 2>&1 &
+          CAV_TESTS=$PWD/tests/fp CAV_CALL='CompileAndVerifyFunctionPointers(?:WithIl)?' python3 tools/cav/extract.py > fp.txt 2>&1 &
+          DIAG_TESTS=$PWD/tests/diag python3 tools/diag/extract.py > diag.txt 2>&1 &
+          wait
+          tail -n 30 cav.txt fp.txt diag.txt
+          for path in tests/fp/*; do mv "$path" "tests/cav/FP_$(basename "$path")"; done
+          ls tests/cav | grep '\.cs$' | grep -Evc '\.(ref|part)[0-9]*\.cs$'
+          ls tests/diag | grep -c '\.cs$'
+          cp cav.txt fp.txt diag.txt tests/
+          tar -czf tests.tar.gz -C tests .
+      - uses: actions/upload-artifact@v4
+        with: { name: tests, path: tests.tar.gz }
+
+  fuzz:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && contains(needs.plan.outputs.stages, ' fuzz ') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [A, C]
+        mode: [syntax, semantic]
+    name: fuzz ${{ matrix.version }} ${{ matrix.mode }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 160
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bin-${{ matrix.version }}-ubuntu-latest
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/checkout@v4
+        with:
+          repository: dotnet/roslyn
+          ref: ${{ env.ROSLYN }}
+          path: corpus
+          sparse-checkout: |
+            src/Compilers/CSharp/Portable/Binder
+            src/Compilers/Core/Portable/Collections
+            src/Workspaces/SharedUtilitiesAndExtensions/Compiler/Core
+      - name: Fuzz
+        run: |
+          mkdir bin && tar -xzf bin.tar.gz -C bin
+          bin/target/release/examples/fuzz --corpus corpus/src --out fuzz-out --jobs 4 --minutes 120 \
+            --seed "$FUZZ_SEED" ${{ matrix.mode == 'semantic' && '--semantic' || '' }} > fuzz.log 2>&1
+          grep -v ' questions (' fuzz.log; tail -n 3 fuzz.log
+      - if: always()
+        run: tar -czf findings.tar.gz fuzz.log $(ls -d fuzz-out/findings)
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "fuzz-${{ matrix.version }}-${{ matrix.mode }}", path: findings.tar.gz }
+
+  cav:
+    needs: [plan, build, extract]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && needs.extract.result != 'failure' && contains(needs.plan.outputs.stages, ' cav ') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    name: cav ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests
+          path: got
+          run-id: ${{ needs.plan.outputs.extract_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/cav.sh ${{ matrix.shard }} 3
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "cav-${{ matrix.shard }}", path: cav.tar.gz }
+
+  diag:
+    needs: [plan, build, extract]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && needs.extract.result != 'failure' && contains(needs.plan.outputs.stages, ' diag ') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests
+          path: got
+          run-id: ${{ needs.plan.outputs.extract_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/diag.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: diag, path: diag.tar.gz }
