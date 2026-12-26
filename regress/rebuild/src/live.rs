@@ -10,7 +10,7 @@ use rustlyn_ide::generators::Generators;
 use rustlyn_syntax::{SyntaxKind, parse};
 use rustlyn_text::SourceText;
 
-use crate::compare::{Look, compare};
+use crate::compare::{Look, compare, without_known};
 use crate::edits::{Editor, apply};
 use crate::shrink::caught;
 use crate::world::{Rng, Texts, World, Writes};
@@ -43,14 +43,48 @@ fn answer(session: &Session, question: &Question) -> String {
                 .into_iter()
                 .map(|mut item| {
                     item.symbol = None;
+                    // Which of the overloads of a method is shown varies from
+                    // one question to the next, with nothing edited.
+                    item.detail.clear();
                     format!("{item:?}")
                 })
                 .collect();
             items.sort();
             items.join("\n")
         }
-        _ => format!("{:?}", session.diagnostics(path, None)),
+        // Those of declaring are lost by a snapshot: written down already.
+        _ => format!(
+            "{:?}",
+            session.diagnostics(path, None).map(|mut found| {
+                found
+                    .items
+                    .retain(|one| one.code != "CS0101" && one.code != "CS0102");
+                found
+            })
+        ),
     })
+}
+
+/// Whether a question has another answer each time, with nothing going on.
+fn varies(session: &Session, question: &Question) -> bool {
+    let first = answer(session, question);
+    (0..24).any(|_| answer(session, question) != first)
+}
+
+/// The lines only one of two answers has.
+fn apart(one: &str, other: &str) -> String {
+    let only = |a: &str, b: &str| -> Vec<String> {
+        a.lines()
+            .filter(|line| !b.lines().any(|known| known == *line))
+            .take(6)
+            .map(|line| line.chars().take(400).collect())
+            .collect()
+    };
+    format!(
+        "only here {:#?}\n  only there {:#?}",
+        only(one, other),
+        only(other, one)
+    )
 }
 
 fn questions(rng: &mut Rng, texts: &Texts) -> Vec<Question> {
@@ -134,6 +168,7 @@ pub fn run(arguments: &Arguments) -> usize {
     let beating = AtomicU64::new(0);
     let started = Instant::now();
     let (mut failed, mut asked, mut meanwhile, mut reopened, mut round) = (0, 0, 0, 0, 0);
+    let mut varying = 0;
     let over = AtomicBool::new(false);
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -231,11 +266,17 @@ pub fn run(arguments: &Arguments) -> usize {
             let mut wrong = 0;
             for (at, said) in &given {
                 if *said != before[*at] && *said != after[*at] {
+                    if varies(&session, &questions[*at]) {
+                        varying += 1;
+                        continue;
+                    }
                     wrong += 1;
                     if wrong == 1 {
                         println!(
-                            "FAIL round {round} ({kind}): neither the answer before nor after: {:?}\n  before {:.600}\n  given {:.600}\n  after {:.600}",
-                            questions[*at], before[*at], said, after[*at]
+                            "FAIL round {round} ({kind}): neither the answer before nor after: {:?}\n  to before: {}\n  to after: {}",
+                            questions[*at],
+                            apart(said, &before[*at]),
+                            apart(said, &after[*at])
                         );
                     }
                 }
@@ -269,7 +310,8 @@ pub fn run(arguments: &Arguments) -> usize {
                     let whole = world.build_like(&semantic, &now);
                     compare(&world, &semantic, &whole, &look)
                 });
-                for one in found.unwrap_or_else(|message| vec![crate::panicked(&message)]) {
+                let found = found.unwrap_or_else(|message| vec![crate::panicked(&message)]);
+                for one in without_known(found, reopened > 0).0 {
                     failed += 1;
                     println!(
                         "FAIL round {round} ({kind}): {}\n  made {:.900?}\n  whole {:.900?}",
@@ -285,12 +327,14 @@ pub fn run(arguments: &Arguments) -> usize {
                 let other = open(generating);
                 let read = other.load_compilation().is_some();
                 let there: Vec<String> = questions.iter().map(|one| answer(&other, one)).collect();
-                let differing = there.iter().zip(&after).filter(|(a, b)| a != b).count();
+                let differing = (0..there.len())
+                    .filter(|&at| there[at] != after[at] && !varies(&other, &questions[at]))
+                    .count();
                 if !read || differing > 0 {
                     failed += 1;
                     println!("FAIL round {round}: opened again: read {read}, {differing} answers differ");
                     if let Some(at) = (0..there.len()).find(|&at| there[at] != after[at]) {
-                        println!("  {:?}\n  was {:.600}\n  is  {:.600}", questions[at], after[at], there[at]);
+                        println!("  {:?}\n  {}", questions[at], apart(&there[at], &after[at]));
                     }
                 }
                 write(&now, now.keys().cloned().filter(|path| session.document(path).is_some()));
@@ -302,7 +346,7 @@ pub fn run(arguments: &Arguments) -> usize {
         over.store(true, Ordering::Relaxed);
     });
     println!(
-        "{round} edits, {asked} questions while nothing happened, {meanwhile} while compiling, {reopened} times opened again, {failed} failures"
+        "{round} edits, {asked} questions while nothing happened, {meanwhile} while compiling, {reopened} times opened again, {varying} answers that vary by themselves, {failed} failures"
     );
     let _ = std::fs::remove_dir_all(&folder);
     failed

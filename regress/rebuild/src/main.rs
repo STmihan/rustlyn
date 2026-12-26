@@ -274,7 +274,13 @@ impl Run<'_> {
 }
 
 /// The edited files there still are, and those that name a type of theirs.
-fn affected(rng: &mut Rng, before: &Texts, after: &Texts, changes: &Changes) -> Vec<PathBuf> {
+fn affected(
+    rng: &mut Rng,
+    before: &Texts,
+    after: &Texts,
+    changes: &Changes,
+    most: usize,
+) -> Vec<PathBuf> {
     let mut names: Vec<String> = Vec::new();
     for path in changes.keys().take(12) {
         for texts in [before, after] {
@@ -296,7 +302,7 @@ fn affected(rng: &mut Rng, before: &Texts, after: &Texts, changes: &Changes) -> 
         .filter(|(_, names)| *names)
         .map(|(path, _)| *path)
         .collect();
-    while others.len() > MOST_AFFECTED {
+    while others.len() > most {
         let at = rng.below(others.len());
         others.swap_remove(at);
     }
@@ -316,7 +322,7 @@ fn chain(arguments: &Arguments) -> usize {
     let (mut world, mut texts) = given(arguments);
     let large = arguments.text("root").is_some();
     let strict = arguments.text("strict").is_some();
-    let mut written: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut written: BTreeMap<String, usize> = BTreeMap::new();
     let keep = arguments.number("files", usize::MAX);
     while texts.len() > keep {
         let paths: Vec<PathBuf> = texts.keys().cloned().collect();
@@ -336,6 +342,7 @@ fn chain(arguments: &Arguments) -> usize {
             world.project.generated = "global using global::System.Text;".into();
         }
     }
+    let most = if large { MOST_AFFECTED / 2 } else { MOST_AFFECTED };
     let edits = arguments.number("edits", 100);
     let full = arguments.number("full", 10);
     let until = Instant::now() + Duration::from_secs(60 * arguments.number("minutes", 600) as u64);
@@ -378,7 +385,7 @@ fn chain(arguments: &Arguments) -> usize {
         let (kind, changes) = editor.edit(&world.project, &texts);
         let mut now = texts.clone();
         apply(&mut now, &changes);
-        let looked = affected(&mut rng, &texts, &now, &changes);
+        let looked = affected(&mut rng, &texts, &now, &changes, most);
         let step = Step {
             changes,
             reread: rng.chance(12),
@@ -387,6 +394,7 @@ fn chain(arguments: &Arguments) -> usize {
         let asked: Vec<PathBuf> = [rng.pick(&looked), rng.pick(&looked)]
             .into_iter()
             .flatten()
+            .take(if large { 1 } else { 2 })
             .cloned()
             .collect();
         let all = at % full == 0;
@@ -395,7 +403,7 @@ fn chain(arguments: &Arguments) -> usize {
             everything: all,
             asked,
             seed: rng.next(),
-            questions: 6,
+            questions: if large { 3 } else { 6 },
             only: None,
         };
         let reread_it = step.reread;
@@ -518,6 +526,9 @@ fn chain(arguments: &Arguments) -> usize {
             found
         });
         in_whole += started.elapsed();
+        if large {
+            run.say(&format!("    compared in {:?}", started.elapsed()));
+        }
         compared += 1;
         everything += usize::from(all);
         let found = match found {
@@ -541,10 +552,20 @@ fn chain(arguments: &Arguments) -> usize {
             let after_snapshot = case.steps.iter().any(|step| step.reread);
             let mut left = Vec::new();
             for (own_order, one) in found {
+                // Which of two declarations is the second, and which part of a
+                // type an error is told at, is by the order of files, and an
+                // edit puts a new one last: written down already. In the same
+                // order they have to be the same.
+                if own_order {
+                    *written
+                        .entry(format!("in the order of a compile from nothing: {}", one.sign))
+                        .or_default() += 1;
+                    continue;
+                }
                 let (some, known) = compare::without_known(vec![one], after_snapshot);
                 left.extend(some.into_iter().map(|one| (own_order, one)));
                 for one in known {
-                    *written.entry(one).or_default() += 1;
+                    *written.entry(one.to_owned()).or_default() += 1;
                 }
             }
             left

@@ -203,6 +203,19 @@ pub fn symbols(world: &World, semantic: &Semantic, only: Option<&[PathBuf]>) -> 
             ));
         } else {
             out.push(namer.named(&format!("{symbol:?}")));
+            // The types of its name there are in its namespace, in the order
+            // a lookup meets them.
+            if let Some(container) = symbol.container
+                && table.get(container).kind == SymbolKind::Namespace
+            {
+                let found: Vec<String> = table
+                    .lookup(container, &symbol.name)
+                    .iter()
+                    .filter(|&&id| written(id))
+                    .map(|&id| namer.symbol(id))
+                    .collect();
+                out.push(format!("{} by name with {found:?}", namer.symbol(symbol.id)));
+            }
         }
         let names: BTreeSet<&str> = own.iter().map(|&id| table.get(id).name.as_str()).collect();
         for name in names {
@@ -414,15 +427,25 @@ pub struct Look {
     pub only: Option<&'static str>,
 }
 
+/// The same asked of two compilations, side by side.
+fn both<R: Send>(made: &Semantic, whole: &Semantic, ask: impl Fn(&Semantic) -> R + Sync) -> (R, R) {
+    let mut asked = parallel(&[made, whole], |semantic| ask(semantic));
+    let whole = asked.pop().expect("two");
+    (asked.pop().expect("two"), whole)
+}
+
 /// How `made` differs from `whole`, which has the same files.
 pub fn compare(world: &World, made: &Semantic, whole: &Semantic, look: &Look) -> Vec<Difference> {
     let mut out = Vec::new();
+    let started = std::time::Instant::now();
+    let told = |what: &str| {
+        if std::env::var_os("REBUILD_TIMES").is_some() {
+            println!("      {what} done at {:?}", started.elapsed());
+        }
+    };
     let wanted = |what: &str| look.only.is_none_or(|only| only == what);
     let read: &[PathBuf] = if wanted("diagnostics") { &look.paths } else { &[] };
-    let (one, other) = (
-        diagnostics(world, made, read),
-        diagnostics(world, whole, read),
-    );
+    let (one, other) = both(made, whole, |semantic| diagnostics(world, semantic, read));
     let differing: Vec<PathBuf> = one
         .iter()
         .zip(&other)
@@ -438,36 +461,29 @@ pub fn compare(world: &World, made: &Semantic, whole: &Semantic, look: &Look) ->
         &flat(other),
         &differing,
     ));
+    told("diagnostics");
     let only = (!look.everything).then_some(look.paths.as_slice());
     if wanted("symbols") {
-        out.extend(difference(
-            "symbols",
-            &symbols(world, made, only),
-            &symbols(world, whole, only),
-            &look.paths,
-        ));
+        let (one, other) = both(made, whole, |semantic| symbols(world, semantic, only));
+        out.extend(difference("symbols", &one, &other, &look.paths));
     }
+    told("symbols");
     if look.everything && wanted("derivation") {
-        out.extend(difference(
-            "derivation",
-            &derivation(world, made),
-            &derivation(world, whole),
-            &look.paths,
-        ));
+        let (one, other) = both(made, whole, |semantic| derivation(world, semantic));
+        out.extend(difference("derivation", &one, &other, &look.paths));
     }
     for path in look.asked.iter().filter(|_| wanted("answers")) {
-        let mut asked = parallel(&[made, whole], |semantic| {
+        let (one, other) = both(made, whole, |semantic| {
             answers(world, semantic, path, look.seed, look.questions)
         });
-        let whole = asked.pop().expect("two");
-        let made = asked.pop().expect("two");
         out.extend(difference(
             "answers",
-            &made,
-            &whole,
+            &one,
+            &other,
             std::slice::from_ref(path),
         ));
     }
+    told("answers");
     out
 }
 
@@ -478,10 +494,10 @@ pub fn without_known(found: Vec<Difference>, reread: bool) -> (Vec<Difference>, 
     let mut known: BTreeSet<&'static str> = BTreeSet::new();
     let mut left = Vec::new();
     for one in found {
-        let mut lost = |line: &String| -> bool {
+        let mut lost = |line: &String, only_whole: bool| -> bool {
             // A snapshot has no diagnostics of declaring.
             let duplicate = line.starts_with("CS0101 ") || line.starts_with("CS0102 ");
-            if one.what == "diagnostics" && reread && duplicate {
+            if one.what == "diagnostics" && reread && duplicate && only_whole {
                 known.insert("CS0101 and CS0102 lost by a snapshot");
                 return false;
             }
@@ -495,8 +511,18 @@ pub fn without_known(found: Vec<Difference>, reread: bool) -> (Vec<Difference>, 
             }
             true
         };
-        let mut made: Vec<String> = one.made.iter().filter(|line| lost(line)).cloned().collect();
-        let mut whole: Vec<String> = one.whole.iter().filter(|line| lost(line)).cloned().collect();
+        let mut made: Vec<String> = one
+            .made
+            .iter()
+            .filter(|line| lost(line, false))
+            .cloned()
+            .collect();
+        let mut whole: Vec<String> = one
+            .whole
+            .iter()
+            .filter(|line| lost(line, true))
+            .cloned()
+            .collect();
         // A namespace that came with an assembly is not found in the source.
         if one.what == "answers" {
             let place = |line: &str| line.split(" Some(").next().unwrap_or("").to_owned();
@@ -514,6 +540,26 @@ pub fn without_known(found: Vec<Difference>, reread: bool) -> (Vec<Difference>, 
                 known.insert("the definition of a namespace of an assembly");
                 made.retain(|line| !there.contains(&place(line)));
                 whole.retain(|line| !there.contains(&place(line)));
+            }
+            // Of two of one name, a list shows the one met first, and an edit
+            // changes which that is.
+            let bare = |line: &str| match (line.find(", detail: "), line.find(", rank: ")) {
+                (Some(from), Some(to)) if from < to => format!("{}{}", &line[..from], &line[to..]),
+                _ => line.to_owned(),
+            };
+            let listed = |lines: &[String]| -> Vec<String> {
+                let mut listed: Vec<String> = lines
+                    .iter()
+                    .filter(|line| line.starts_with("completion "))
+                    .map(|line| bare(line))
+                    .collect();
+                listed.sort();
+                listed
+            };
+            if !listed(&made).is_empty() && listed(&made) == listed(&whole) {
+                known.insert("a completion list describes another of the same name");
+                made.retain(|line| !line.starts_with("completion "));
+                whole.retain(|line| !line.starts_with("completion "));
             }
         }
         if matches!(one.what, "panic" | "files") {

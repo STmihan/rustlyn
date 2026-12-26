@@ -23,11 +23,11 @@ jobs:
       max-parallel: 5
       matrix:
         include:
-          - { os: ubuntu-latest, profile: modern, libraries: "Newtonsoft.Json,Polly", first: 1000 }
-          - { os: ubuntu-latest, profile: modern, libraries: "Humanizer,Markdig", first: 2000 }
-          - { os: ubuntu-latest, profile: unity, libraries: "UniTask,Scriban", first: 3000 }
-          - { os: windows-latest, profile: modern, libraries: "FluentValidation,YamlDotNet", first: 4000 }
-          - { os: windows-latest, profile: modern, libraries: "Serilog,LiteDB", first: 5000 }
+          - { os: ubuntu-latest, profile: modern, libraries: "Newtonsoft.Json,Polly", first: 11000 }
+          - { os: ubuntu-latest, profile: modern, libraries: "Humanizer,Markdig", first: 12000 }
+          - { os: ubuntu-latest, profile: unity, libraries: "UniTask,Scriban", first: 13000 }
+          - { os: windows-latest, profile: modern, libraries: "FluentValidation,YamlDotNet", first: 14000 }
+          - { os: windows-latest, profile: modern, libraries: "Serilog,LiteDB", first: 15000 }
     name: ${{ matrix.libraries }} (${{ matrix.os }}, ${{ matrix.profile }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
@@ -72,6 +72,19 @@ jobs:
           "$PYTHON" corpus.py run --net 10 --profile ${{ matrix.profile }} --only "${{ matrix.libraries }}" || true
           find out -name '*.rsp' -path '*csc*' | grep -v program
 
+      - name: Limits and a live session
+        run: |
+          mkdir -p found
+          rebuild=regress/rebuild/target/release/rebuild
+          "$rebuild" bounds > found/bounds.txt 2>&1 || echo "exit code $?"
+          tail -3 found/bounds.txt
+          first=${{ matrix.libraries }}; first=${first%%,*}
+          for seed in 1 2 3 4; do
+            "$rebuild" live --rsp "corpus/out/net10/${{ matrix.profile }}/$first/csc/$first.rsp" \
+              --seed $((${{ matrix.first }} + ${{ github.run_attempt }} * 100000 + seed)) --edits 80 --minutes 8 --folder live > found/live-$seed.txt 2>&1 || echo "exit code $?"
+            tail -2 found/live-$seed.txt
+          done
+
       - name: Edit
         env:
           LIBRARIES: ${{ matrix.libraries }}
@@ -94,18 +107,6 @@ jobs:
                 && echo passed || echo "exit code $?"
               grep -E "^(edit |[0-9]+ edits, |[0-9]+ chains)" "$out.txt" | tail -12 || true
             done
-          done
-
-      - name: Limits and a live session
-        run: |
-          rebuild=regress/rebuild/target/release/rebuild
-          "$rebuild" bounds > found/bounds.txt 2>&1 || echo "exit code $?"
-          tail -3 found/bounds.txt
-          first=${{ matrix.libraries }}; first=${first%%,*}
-          for seed in 1 2 3 4; do
-            "$rebuild" live --rsp "corpus/out/net10/${{ matrix.profile }}/$first/csc/$first.rsp" \
-              --seed $((${{ matrix.first }} + ${{ github.run_attempt }} * 100000 + seed)) --edits 80 --minutes 8 --folder live > found/live-$seed.txt 2>&1 || echo "exit code $?"
-            tail -2 found/live-$seed.txt
           done
 
       - name: What was found
