@@ -310,7 +310,7 @@ fn chain(arguments: &Arguments) -> usize {
         }
         world.writes = match rng.below(20) {
             0..=8 => Writes::Nothing,
-            9..=16 => Writes::Declarations,
+            9..=18 => Writes::Declarations,
             _ if large => Writes::Declarations,
             _ => Writes::Bodies,
         };
