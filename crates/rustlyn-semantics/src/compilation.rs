@@ -12,6 +12,7 @@ use rustlyn_text::{SourceText, TextSpan};
 use crate::binder::Import;
 use crate::bound::ConstantValue;
 use crate::corlib::{CORLIB_SOURCE, SpecialType};
+use crate::declarations::{Declarations, DeclaringNodes};
 use crate::declare::{Declared, Declarer, TreeFacts, TreeSource};
 use crate::headers::Headers;
 use crate::metadata::{Loaded, Reference};
@@ -83,8 +84,8 @@ pub struct Compilation {
     /// every step of every inheritance walk — and from every thread at
     /// once, which a cache behind a lock turns into a queue.
     pub(crate) well_known: [Option<SymbolId>; WELL_KNOWN.len()],
-    pub(crate) declarations: HashMap<(usize, TextSpan), SymbolId>,
-    pub(crate) declaration_nodes: HashMap<SymbolId, Vec<(usize, TextSpan)>>,
+    pub(crate) declarations: Declarations,
+    pub(crate) declaration_nodes: DeclaringNodes,
     /// The class declared for each anonymous object shape, by property names.
     pub(crate) anonymous_types: HashMap<Vec<String>, SymbolId>,
     /// How many of the trees are the synthesised core library, which come
@@ -99,6 +100,9 @@ pub struct Compilation {
     /// The first symbol a referenced assembly contributed. Everything from
     /// here up came out of metadata, which is the cheapest way to ask.
     pub(crate) metadata_floor: usize,
+    /// The first symbol past those: from here on they are the source's
+    /// again, declared since by the files edited ([`crate::splice`]).
+    pub(crate) metadata_end: usize,
     /// What each type extends and implements, worked out once.
     ///
     /// This is a property of the compilation and not of whoever asked, so it
@@ -414,7 +418,7 @@ impl Compilation {
         Self::assemble_trees(trees, 0, references, &[], declared, names)
     }
 
-    fn build(
+    pub(crate) fn build(
         trees: Vec<SyntaxTree>,
         corlib_trees: usize,
         references: &[&[u8]],
@@ -512,6 +516,8 @@ impl Compilation {
             &trees,
         );
         drop(settling);
+        let metadata_end = symbols.len();
+        let declarations = Declarations::new(trees.len(), declarations);
 
         let indexing = crate::timing::phase("derive indexes");
         let mut compilation = Self {
@@ -524,11 +530,12 @@ impl Compilation {
             special_types: [None; SpecialType::ALL.len()],
             well_known: [None; WELL_KNOWN.len()],
             declarations,
-            declaration_nodes: HashMap::new(),
+            declaration_nodes: DeclaringNodes::default(),
             anonymous_types,
             corlib_trees,
             loaded,
             metadata_floor,
+            metadata_end,
             base_types: SymbolCache::new(metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
@@ -563,35 +570,33 @@ impl Compilation {
         compilation
     }
 
+    /// The symbols the source declares: those it was first declared with, and
+    /// those declared since by the files edited.
+    pub(crate) fn declared_symbols(&self) -> impl Iterator<Item = &crate::symbol::Symbol> + Clone {
+        let all = &self.symbols.symbols;
+        all.range(0..self.metadata_floor)
+            .chain(all.range(self.metadata_end..all.len()))
+    }
+
     /// The indexes worked out from the symbols and declarations rather than
     /// kept: which nodes declare each symbol, every extension method by name,
     /// and where the special types are.
     pub(crate) fn derive_indexes(&mut self) {
-        let mut declaration_nodes: HashMap<SymbolId, Vec<(usize, TextSpan)>> =
-            HashMap::with_capacity(self.declarations.len());
-        for ((tree, span), symbol) in &self.declarations {
-            declaration_nodes
-                .entry(*symbol)
-                .or_default()
-                .push((*tree, *span));
-        }
-        // Several files may declare one partial type; keep them in file order.
-        for nodes in declaration_nodes.values_mut() {
-            nodes.sort_unstable();
-        }
-        self.declaration_nodes = declaration_nodes;
+        self.declaration_nodes = DeclaringNodes::new(self.symbols.len(), &self.declarations);
+        // The source's before those of assemblies, wherever they are numbered.
+        let loaded = self.metadata_floor..self.metadata_end;
+        let in_order = self
+            .declared_symbols()
+            .chain(self.symbols.symbols.range(loaded));
         let mut extensions: HashMap<String, Vec<SymbolId>> = HashMap::new();
-        for symbol in self.symbols.iter() {
+        let mut members: HashMap<String, Vec<SymbolId>> = HashMap::new();
+        for symbol in in_order {
             if symbol.as_method().is_some_and(|detail| detail.is_extension) {
                 extensions
                     .entry(symbol.name.clone())
                     .or_default()
                     .push(symbol.id);
             }
-        }
-        self.extensions = extensions;
-        let mut members: HashMap<String, Vec<SymbolId>> = HashMap::new();
-        for symbol in self.symbols.iter() {
             let extended = match &symbol.detail {
                 crate::symbol::Detail::Property(detail) => detail.extended.is_some(),
                 crate::symbol::Detail::Method(detail) => {
@@ -606,6 +611,7 @@ impl Compilation {
                     .push(symbol.id);
             }
         }
+        self.extensions = extensions;
         self.extension_members = members;
         self.well_known = [None; WELL_KNOWN.len()];
         let well_known = WELL_KNOWN.map(|name| self.type_by_metadata_name_uncached(name));
@@ -946,7 +952,7 @@ impl Compilation {
 
         let mut map: HashMap<SymbolId, Vec<SymbolId>> = HashMap::new();
         let mut by_tree: HashMap<usize, Vec<(SymbolId, TextSpan)>> = HashMap::new();
-        for symbol in &self.symbols.symbols[..self.metadata_floor] {
+        for symbol in self.declared_symbols() {
             if symbol.kind != SymbolKind::NamedType || symbol.locations.is_empty() {
                 continue;
             }
@@ -1295,7 +1301,14 @@ impl Compilation {
     /// syntax tree.
     #[must_use]
     pub fn is_from_metadata(&self, symbol: SymbolId) -> bool {
-        symbol.index() >= self.metadata_floor && !symbol.is_late()
+        (self.metadata_floor..self.metadata_end).contains(&symbol.index())
+    }
+
+    /// Which assembly tree `tree` goes into, by its number in
+    /// [`Compilation::set_tree_assemblies`]; `None` where nothing says.
+    #[must_use]
+    pub fn assembly_of_tree(&self, tree: usize) -> Option<u16> {
+        self.tree_assemblies.get(tree).copied()
     }
 
     /// Whether `symbol` is declared in trees of two assemblies of those the
@@ -1850,7 +1863,7 @@ impl Compilation {
     /// gets from a piece of syntax back to what it means.
     #[must_use]
     pub fn declared_symbol(&self, tree: usize, span: TextSpan) -> Option<SymbolId> {
-        self.declarations.get(&(tree, span)).copied()
+        self.declarations.get(tree, span)
     }
 
     /// Where a symbol was declared, as syntax rather than as a name.
@@ -1859,9 +1872,7 @@ impl Compilation {
     /// interpreter or a code generator needs.
     #[must_use]
     pub fn declaration_nodes(&self, symbol: SymbolId) -> &[(usize, TextSpan)] {
-        self.declaration_nodes
-            .get(&symbol)
-            .map_or(&[], Vec::as_slice)
+        self.declaration_nodes.of(symbol)
     }
 
     /// The syntax of a symbol's first declaration.

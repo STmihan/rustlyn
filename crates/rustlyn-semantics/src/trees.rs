@@ -80,7 +80,7 @@ impl Drop for KeptTrees<'_> {
             let beyond = shard.entries.len().saturating_sub(TREES_PER_SHARD);
             evicted.extend(shard.entries.drain(..beyond).map(|(_, tree)| tree));
         }
-        drop_trees_parallel(evicted);
+        crate::parallel::drop_all(evicted);
     }
 }
 
@@ -161,7 +161,7 @@ impl Trees {
             })
             .collect();
         drop(option_sets);
-        drop_trees_parallel(trees);
+        crate::parallel::drop_all(trees);
         Self {
             slots,
             cache: empty_cache(),
@@ -384,26 +384,6 @@ fn intern_options(
     options
 }
 
-/// Drops a large batch of syntax trees across worker threads so tearing down
-/// millions of CST nodes does not stall compilation on a single core.
-fn drop_trees_parallel(mut trees: Vec<SyntaxTree>) {
-    let workers = crate::parallel::threads().min(trees.len());
-    if workers <= 1 {
-        return;
-    }
-    let chunk_size = trees.len().div_ceil(workers);
-    let mut chunks = Vec::with_capacity(workers);
-    while !trees.is_empty() {
-        let split = trees.len().saturating_sub(chunk_size);
-        chunks.push(trees.split_off(split));
-    }
-    std::thread::scope(|scope| {
-        for chunk in chunks {
-            let _ = scope.spawn(move || drop(chunk));
-        }
-    });
-}
-
 impl Trees {
     /// The same trees with file `index` given by `tree`: the others are
     /// shared, pinned or cached as they were. On lazy compilations the
@@ -470,6 +450,55 @@ impl Trees {
             cache,
             keeping: AtomicUsize::new(0),
         }
+    }
+
+    /// The same trees with those of `fresh` in their places, or after the
+    /// others where they are past them.
+    pub(crate) fn with_edited(
+        &self,
+        fresh: &std::collections::BTreeMap<usize, SyntaxTree>,
+    ) -> Self {
+        let pinned = self.slots.iter().any(|slot| slot.pinned.is_some());
+        let of = |tree: &SyntaxTree| Slot {
+            pinned: pinned.then(|| tree.clone()),
+            source: tree.source().clone(),
+            options: Arc::new(
+                ParseOptions::with_symbols(tree.defined().iter().cloned())
+                    .with_language_version(tree.language_version()),
+            ),
+            headers: None,
+        };
+        let mut slots: Vec<Slot> = self
+            .slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| match fresh.get(&index) {
+                Some(tree) => of(tree),
+                None => Slot {
+                    pinned: slot.pinned.clone(),
+                    source: slot.source.clone(),
+                    options: slot.options.clone(),
+                    headers: slot.headers.clone(),
+                },
+            })
+            .collect();
+        slots.extend(fresh.range(self.slots.len()..).map(|(_, tree)| of(tree)));
+        let trees = Self {
+            slots,
+            cache: empty_cache(),
+            keeping: AtomicUsize::new(0),
+        };
+        if !pinned {
+            for (index, tree) in fresh {
+                let mut shard = trees.cache[index % CACHE_SHARDS]
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if shard.entries.len() < TREES_PER_SHARD {
+                    shard.entries.push((*index, tree.clone()));
+                }
+            }
+        }
+        trees
     }
 
     /// Every tree, parsing each that is not pinned or cached.
