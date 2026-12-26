@@ -1,5 +1,5 @@
 [
-  {"name": "fuzz-C-linux", "os": "ubuntu-latest", "run": "fuzz.sh C 1 1200 4 6000 400"},
+  {"name": "fuzz-C-linux", "os": "ubuntu-latest", "run": "fuzz.sh C 1 1200 4 6000 300"},
   {"name": "fuzz-C-windows", "os": "windows-latest", "run": "fuzz.sh C 2 1000 4 6000 400"},
   {"name": "fuzz-B-linux", "os": "ubuntu-latest", "run": "fuzz.sh B 1 700 4 0 200"},
   {"name": "fuzz-A-linux", "os": "ubuntu-latest", "run": "fuzz.sh A 1 700 4 0 0"}
