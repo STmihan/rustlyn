@@ -235,6 +235,19 @@ pub fn written_stamp(folder: &Path) -> Option<String> {
         .map(|stamp| stamp.trim().to_string())
 }
 
+/// What a compilation makes of the generated code on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OnDisk {
+    /// It reads what is of the sources as they are: see the [module](self).
+    #[default]
+    Checked,
+    /// It reads what is there, whatever the stamps say
+    /// ([`crate::Session::trust_generated_code`]).
+    Trusted,
+    /// It reads none ([`crate::Session::ignore_generated_code`]).
+    Ignored,
+}
+
 /// The folders of assemblies that are not to be read, of those under
 /// [`folder`] and under Unity's `Temp/GeneratedCode`. See the
 /// [module](self) for the rule, and for what `trusted` leaves out of it.
@@ -683,7 +696,16 @@ mod tests {
         /// The generated files a compilation of the project reads, by where
         /// they are in it.
         fn read(&self, trusted: bool) -> Vec<String> {
-            let (project, places) = Project::discover_in(&self.0, &[], None, trusted);
+            let (project, places) = Project::discover_in(
+                &self.0,
+                &[],
+                None,
+                if trusted {
+                    OnDisk::Trusted
+                } else {
+                    OnDisk::Checked
+                },
+            );
             let mut found: Vec<String> = project
                 .files
                 .iter()

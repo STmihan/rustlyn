@@ -30,6 +30,7 @@ use crate::cache::{Cache, Key, Layer, Lookup, Statistics};
 use crate::decompile::{AssemblySurface, Failure, MethodBody};
 use crate::document::Document;
 use crate::fingerprint::Fingerprint;
+use crate::generated_code::OnDisk;
 use crate::highlight::{Class, Highlighter};
 use crate::index::{BuildReport, ProjectIndex};
 use crate::navigate::{Miss, definition_at};
@@ -217,8 +218,8 @@ pub struct Session {
     /// Bumped by `cancel_code_lens`: a count begun under an older value
     /// stops at the next file it would search.
     lens_epoch: std::sync::atomic::AtomicU64,
-    /// Set by [`Self::trust_generated_code`].
-    trusts_generated: std::sync::atomic::AtomicBool,
+    /// What a compile makes of the generated code on disk.
+    generated_on_disk: RwLock<OnDisk>,
 }
 
 /// An assembly's bytes, with the length and modification time they were
@@ -370,7 +371,7 @@ impl Session {
             hot_generated: RwLock::new(None),
             generators: RwLock::new(crate::generators::Generators::builtin()),
             lens_epoch: std::sync::atomic::AtomicU64::new(0),
-            trusts_generated: std::sync::atomic::AtomicBool::new(false),
+            generated_on_disk: RwLock::new(OnDisk::default()),
         }
     }
 
@@ -408,8 +409,21 @@ impl Session {
     /// again when they are done. Without this, code that is not of the
     /// sources as they are is not read ([`crate::generated_code`]).
     pub fn trust_generated_code(&self) {
-        self.trusts_generated
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.read_generated_code(OnDisk::Trusted);
+    }
+
+    /// Reads no generated code from disk from now on: the session's own
+    /// generators write for every assembly. For a host that wants the same
+    /// compilation whoever ran generators in the project before, and when.
+    pub fn ignore_generated_code(&self) {
+        self.read_generated_code(OnDisk::Ignored);
+    }
+
+    fn read_generated_code(&self, on_disk: OnDisk) {
+        *self
+            .generated_on_disk
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = on_disk;
     }
 
     /// Where the project's source generators write (see `generated`).
@@ -887,8 +901,10 @@ impl Session {
             &self.root,
             &self.options.preprocessor_symbols,
             self.cache.directory(),
-            self.trusts_generated
-                .load(std::sync::atomic::Ordering::Relaxed),
+            *self
+                .generated_on_disk
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
         );
         self.install_generated_folders(unity_folders.clone());
         // Hot reload compiles what its generators write, which the build
@@ -1047,7 +1063,9 @@ impl Session {
                 unchanged: true,
             };
         }
+        let reading = rustlyn_semantics::timing::phase("read references");
         let references = self.read_references(&project.references);
+        drop(reading);
         let compiled = Compiled {
             kind: project.kind,
             projects: project.projects,
@@ -1063,6 +1081,7 @@ impl Session {
             previous.as_deref(),
             &generation,
         );
+        let installing = rustlyn_semantics::timing::phase("install");
         semantic.set_source_stamps(source_stamps);
         let references = semantic.reference_count();
         *self
@@ -1075,6 +1094,7 @@ impl Session {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+        drop(installing);
         self.unsaved
             .store(true, std::sync::atomic::Ordering::Release);
         Compiled {

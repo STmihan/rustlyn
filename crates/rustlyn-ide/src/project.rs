@@ -32,6 +32,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::formats::json::Json;
 use crate::formats::xml::{Reader as Xml, Tag as Element};
+use crate::generated_code::OnDisk;
 use crate::msbuild::intermediate_folders;
 use crate::wire::{Reader as WireReader, Writer as WireWriter};
 
@@ -172,7 +173,7 @@ impl Project {
     /// for instance — and are kept alongside whatever the project files add.
     #[must_use]
     pub fn discover(root: &Path, symbols: &[String]) -> Self {
-        Self::discover_in(root, symbols, None, false).0
+        Self::discover_in(root, symbols, None, OnDisk::Checked).0
     }
 
     /// Works out the project in `root`, optionally reusing on-disk discovery
@@ -184,8 +185,10 @@ impl Project {
         root: &Path,
         symbols: &[String],
         cache_dir: Option<&Path>,
-        trusted: bool,
+        on_disk: OnDisk,
     ) -> (Self, Vec<PathBuf>) {
+        // The scan finds the scripts of each assembly only to check stamps.
+        let checked = on_disk == OnDisk::Checked;
         // Unity writes its project files beside `Assets/`. A Unity project
         // without them there is described by the editor, not by whatever
         // `.csproj` a tool in a subfolder brought: a source generator's
@@ -202,7 +205,7 @@ impl Project {
         let mut unity_scan: Option<UnityScan> = None;
         let mut project = if paths.is_empty() {
             if let Some(unity) = unity.as_deref() {
-                let scan = UnityScan::run(unity, true, !trusted);
+                let scan = UnityScan::run(unity, true, checked);
                 let project = unity_project(unity, &scan);
                 unity_scan = Some(scan);
                 project
@@ -230,7 +233,7 @@ impl Project {
         }
         let mut generated_folders = Vec::new();
         if let Some(unity) = unity.as_deref() {
-            let scan = &*unity_scan.get_or_insert_with(|| UnityScan::run(unity, false, !trusted));
+            let scan = &*unity_scan.get_or_insert_with(|| UnityScan::run(unity, false, checked));
             // Every assembly definition is an assembly, project file or not:
             // Unity writes the files only when an editor asks it to.
             let mut assembly_set: HashSet<String> = project.assemblies.iter().cloned().collect();
@@ -376,16 +379,20 @@ impl Project {
                     .filter_map(|reference| index_of.get(reference.as_str()).copied())
                     .collect();
             }
-            generated_folders = unity_generated_folders(unity);
+            if on_disk != OnDisk::Ignored {
+                generated_folders = unity_generated_folders(unity);
+            }
         }
-        project.add_generated(
-            root,
-            unity.as_deref(),
-            &mut generated_folders,
-            cache_dir,
-            unity_scan.as_ref().filter(|_| !trusted),
-            trusted,
-        );
+        if on_disk != OnDisk::Ignored {
+            project.add_generated(
+                root,
+                unity.as_deref(),
+                &mut generated_folders,
+                cache_dir,
+                unity_scan.as_ref().filter(|_| checked),
+                on_disk == OnDisk::Trusted,
+            );
+        }
         drop(generating);
         project.override_symbols(symbols);
         (project, generated_folders)
@@ -4213,7 +4220,7 @@ mod tests {
         let g1 = dir.write("Temp/GeneratedCode/A/Shared.g.cs", shared);
         let g2 = dir.write("Temp/GeneratedCode/B/Shared.g.cs", shared);
 
-        let (first, _) = Project::discover_in(&dir.0, &[], Some(&cache), false);
+        let (first, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert!(generated_cache_path(&cache).is_file());
         assert_eq!(
             first
@@ -4227,13 +4234,13 @@ mod tests {
         assert!(!first.files.contains(&g2));
 
         // Second discovery reads back cleanly from the disk cache.
-        let (second, _) = Project::discover_in(&dir.0, &[], Some(&cache), false);
+        let (second, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert_eq!(first.files, second.files);
         assert_eq!(first.shared_files, second.shared_files);
 
         // Corrupting the disk cache falls back to recomputing.
         std::fs::write(generated_cache_path(&cache), b"corrupt").expect("write");
-        let (recovered, _) = Project::discover_in(&dir.0, &[], Some(&cache), false);
+        let (recovered, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert_eq!(first.files, recovered.files);
 
         // Overwriting `g2` in place with different length/content invalidates
@@ -4244,7 +4251,7 @@ mod tests {
             "public static class SharedB { public static int Y = 2; }\n",
         )
         .expect("rewrite");
-        let (updated, _) = Project::discover_in(&dir.0, &[], Some(&cache), false);
+        let (updated, _) = Project::discover_in(&dir.0, &[], Some(&cache), OnDisk::Checked);
         assert!(updated.files.contains(&g1));
         assert!(updated.files.contains(&g2));
     }
