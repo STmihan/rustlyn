@@ -318,12 +318,16 @@ jobs:
       matrix:
         # Run 51954740295 made .NET 8 and 9 on Linux and 8 on Windows.
         include:
-          - { net: 10, os: ubuntu-latest }
-          - { net: 11, os: ubuntu-latest }
-          - { net: 9, os: windows-latest }
-          - { net: 10, os: windows-latest }
-          - { net: 11, os: windows-latest }
-    name: emit .NET ${{ matrix.net }} (${{ matrix.os }})
+          - { net: 10, os: ubuntu-latest, part: emit }
+          - { net: 11, os: ubuntu-latest, part: emit }
+          - { net: 9, os: windows-latest, part: emit }
+          - { net: 10, os: windows-latest, part: emit }
+          - { net: 11, os: windows-latest, part: emit }
+          - { net: 10, os: ubuntu-latest, part: decompile-0 }
+          - { net: 10, os: ubuntu-latest, part: decompile-1 }
+          - { net: 11, os: ubuntu-latest, part: decompile-0 }
+          - { net: 11, os: ubuntu-latest, part: decompile-1 }
+    name: ${{ matrix.part }} .NET ${{ matrix.net }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
     defaults:
@@ -351,10 +355,10 @@ jobs:
           path: got
           run-id: ${{ needs.plan.outputs.bundle_run }}
           github-token: ${{ github.token }}
-      - run: bash regress/compiler/emit.sh ${{ matrix.net }}
+      - run: bash regress/compiler/emit.sh ${{ matrix.net }} ${{ matrix.part }}
       - if: always()
         uses: actions/upload-artifact@v4
-        with: { name: "emit-${{ matrix.net }}-${{ matrix.os }}", path: emitted }
+        with: { name: "${{ matrix.part }}-${{ matrix.net }}-${{ matrix.os }}", path: emitted }
 
   roundtrip:
     needs: [plan, build, extract]
@@ -363,7 +367,8 @@ jobs:
       max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
       fail-fast: false
       matrix:
-        shard: [0, 1, 2]
+        # Shards 1 and 2 went through in run 51961905276.
+        shard: [0]
     name: roundtrip ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
@@ -416,3 +421,23 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: selfhost, path: selfhost }
+
+  cases:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && contains(needs.plan.outputs.stages, ' cases ') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/cases.sh 2>&1 | tee cases.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: cases, path: cases.log }

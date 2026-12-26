@@ -31,6 +31,8 @@ def run(command: list, timeout: int) -> tuple[int, str]:
         return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
         return 124, "no answer"
+    except ValueError as error:  # A test may have a zero byte in its options.
+        return 125, str(error)
 
 
 def lines_of(path: pathlib.Path) -> list[str]:

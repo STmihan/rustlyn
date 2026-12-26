@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""decompile.py <net> <builds> <result folder>
+"""decompile.py <net> <builds> <result folder> [<shard> <shards>]
 
 Run in the folder of a bundle. Decompiles every assembly of this .NET, and of the corpus as csc and
 as C made it, with A, B and C. B and C have to write the same text. The texts of A and C are compiled
@@ -22,6 +22,7 @@ TIMES = 5
 LARGEST = 10
 
 net, builds, result = sys.argv[1], pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3])
+shard, shards = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) > 4 else (0, 1)
 result.mkdir(parents=True, exist_ok=True)
 HOME = pathlib.Path(os.environ["DOTNET"]).parent
 FRAMEWORK = pathlib.Path("refs/framework").resolve()
@@ -129,7 +130,8 @@ def timed(version: str, assembly: pathlib.Path, references: pathlib.Path) -> tup
 everything = inputs()
 rows = {}
 with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
-    for name, row in pool.map(one, everything):
+    # The large ones are spread evenly.
+    for name, row in pool.map(one, sorted(everything, key=lambda entry: -entry[1].stat().st_size)[shard::shards]):
         rows[name] = row
         a, c = row["A"], row["C"]
         note = [] if row["same"] else ["B AND C DIFFER"]
@@ -141,7 +143,7 @@ with concurrent.futures.ThreadPoolExecutor(JOBS) as pool:
 
 times = []
 # One version of .NET is enough to time.
-if net != "10" or not pathlib.Path("/usr/bin/time").exists():
+if net != "10" or shard or not pathlib.Path("/usr/bin/time").exists():
     TIMES = 0
 largest = sorted(everything, key=lambda entry: -entry[1].stat().st_size)
 seen = set()
