@@ -1,4 +1,4 @@
 [
-  {"name": "powercut-linux", "os": "ubuntu-latest", "run": "powercut.sh C"},
-  {"name": "powercut-windows", "os": "windows-latest", "run": "powercut.sh C"}
+  {"name": "powercut-windows-big", "os": "windows-latest", "run": "powercut.sh C big"},
+  {"name": "powercut-windows-big-2", "os": "windows-latest", "run": "powercut.sh C big"}
 ]

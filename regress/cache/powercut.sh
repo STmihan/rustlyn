@@ -12,7 +12,7 @@ v=${1:-C}
 bash "$here/build.sh" "$v"
 export LOCALAPPDATA=$LAB/lad XDG_CACHE_HOME=$LAB/xdg PYTHONUTF8=1
 if [[ "${RUNNER_OS:-}" == Windows ]]; then
-  python "$here/powercut_windows.py" "$v" 2>&1 | tee "$OUT/powercut-windows-$v.txt"
+  python "$here/powercut_windows.py" "$v" ${2:-} 2>&1 | tee "$OUT/powercut-windows-$v${2:-}.txt"
   exit
 fi
 lab=$LAB/bin-$v/cachelab

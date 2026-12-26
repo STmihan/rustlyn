@@ -16,7 +16,23 @@ from lab import LAB, field, fresh, lab, remove
 
 VERSION = sys.argv[1] if len(sys.argv) > 1 else "C"
 PLACE = LAB / "cut"
-SIZE = 160
+# With `big` the project has as much text as a real one: 60 MB of it.
+BIG = "big" in sys.argv
+SIZE = 500 if BIG else 160
+
+
+def layout(data):
+    """The runs of whole pages of zeros, as `first-last` in pages."""
+    runs, start = [], None
+    pages = len(data) // 4096
+    for page in range(pages + 1):
+        empty = page < pages and not any(data[page * 4096:page * 4096 + 4096])
+        if empty and start is None:
+            start = page
+        elif not empty and start is not None:
+            runs.append(f"{start}-{page - 1}")
+            start = None
+    return runs
 
 
 def diskpart(*lines):
@@ -101,7 +117,7 @@ def cut(older, wait, root, at):
             shutil.copy(found, taken / "compilation.bin")
             answer = lab(VERSION, "check", root, taken)
             verdict = "refused" if field(answer, "loaded") == "false" else "TAKEN, answers " + ("right" if field(answer, "digest") == field(good, "digest") else "WRONG")
-            what = f"DAMAGED: {len(data)} of {len(new)} bytes, {pages} pages of zeros of {len(data) // 4096}; {verdict}"
+            what = f"DAMAGED: {len(data)} of {len(new)} bytes, {pages} pages of zeros of {len(data) // 4096}, runs {layout(data)[:12]}; {verdict}"
             if "WRONG" in verdict:
                 shutil.copy(found, pathlib.Path(os.environ["OUT"]) / f"cut-{at}.bin")
     print(f"older={'yes' if older else 'no'} after {wait}s (read in {took:.1f}s): {what} {partial or ''}", flush=True)
@@ -114,10 +130,14 @@ def main():
     root = LAB / "t" / "cut-project"
     remove(root)
     lab(VERSION, "project", root, "sdk", 4)
+    if BIG:
+        digits = "".join(f"// {n:09} {n * 7919 % 1000003:09} {n * 104729 % 15485863:09}\n" for n in range(50_000))
+        for n in range(30):
+            (root / f"Long{n}.cs").write_text(f"public class Long{n} {{ }}\n{digits}", newline="\n")
     at = 0
-    for _ in range(2):
-        for older in (True, False):
-            for wait in (0, 0.5, 1, 2, 3, 4, 6, 10):
+    for _ in range(5 if BIG else 2):
+        for older in (True,) if BIG else (True, False):
+            for wait in (0.5, 1, 1.5, 2, 3, 4, 5, 7) if BIG else (0, 0.5, 1, 2, 3, 4, 6, 10):
                 at += 1
                 try:
                     cut(older, wait, root, at)
