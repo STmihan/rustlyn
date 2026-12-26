@@ -1,0 +1,124 @@
+name: Regress rebuild
+
+# Random edits taken in by file, each compared with the same files compiled
+# from nothing. See regress/rebuild.
+on:
+  push:
+    branches: [regress]
+    paths:
+      - regress/rebuild/**
+      - .github/workflows/regress-rebuild.yml
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  edits:
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include:
+          - { os: ubuntu-latest, profile: modern, libraries: "Newtonsoft.Json,Polly", first: 1000 }
+          - { os: ubuntu-latest, profile: modern, libraries: "Humanizer,Markdig", first: 2000 }
+          - { os: ubuntu-latest, profile: unity, libraries: "UniTask,Scriban", first: 3000 }
+          - { os: windows-latest, profile: modern, libraries: "FluentValidation,YamlDotNet", first: 4000 }
+          - { os: windows-latest, profile: modern, libraries: "Serilog,LiteDB", first: 5000 }
+    name: ${{ matrix.libraries }} (${{ matrix.os }}, ${{ matrix.profile }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: STmihan/csharp-compiler-corpus
+          ref: 0b5fdaa2dd40fc72cd9f2047376709991dbed53e
+          path: corpus
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # The crates of the commit under test, with the tester beside them.
+      - name: Lay out
+        run: |
+          git diff --stat 4b9718a HEAD -- crates Cargo.toml Cargo.lock | tee changed.txt
+          test ! -s changed.txt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: regress/rebuild
+
+      - name: Build the tester
+        working-directory: regress/rebuild
+        run: cargo build --release
+
+      # Runs csc, and leaves a response file for each library.
+      - name: Prepare the libraries
+        working-directory: corpus
+        run: |
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" setup.py --only "${{ matrix.libraries }}"
+          "$PYTHON" corpus.py run --net 10 --profile ${{ matrix.profile }} --only "${{ matrix.libraries }}" || true
+          find out -name '*.rsp' -path '*csc*' | grep -v program
+
+      - name: Edit
+        env:
+          LIBRARIES: ${{ matrix.libraries }}
+        run: |
+          rebuild=regress/rebuild/target/release/rebuild
+          started=$SECONDS
+          . regress/rebuild/run.env
+          # Another attempt is another set of edits.
+          seed=$(( ${{ matrix.first }} + ${{ github.run_attempt }} * 100000 ))
+          mkdir -p found
+          # Each seed is a run of its own: one that brings the process down
+          # leaves the others.
+          while [ $((SECONDS - started)) -lt $((MINUTES * 60)) ]; do
+            for library in ${LIBRARIES//,/ }; do
+              seed=$((seed + 1))
+              out=found/$library-$seed
+              echo "== $library, seed $seed"
+              "$rebuild" chain --rsp "corpus/out/net10/${{ matrix.profile }}/$library/csc/$library.rsp" \
+                --seed $seed --edits $EDITS --minutes 25 --shrink $SHRINK --out "$out" > "$out.txt" 2>&1 \
+                && echo passed || echo "exit code $?"
+              grep -E "^(edit |[0-9]+ edits, |[0-9]+ chains)" "$out.txt" | tail -12 || true
+            done
+          done
+
+      - name: Limits and a live session
+        run: |
+          rebuild=regress/rebuild/target/release/rebuild
+          "$rebuild" bounds > found/bounds.txt 2>&1 || echo "exit code $?"
+          tail -3 found/bounds.txt
+          first=${{ matrix.libraries }}; first=${first%%,*}
+          for seed in 1 2 3 4; do
+            "$rebuild" live --rsp "corpus/out/net10/${{ matrix.profile }}/$first/csc/$first.rsp" \
+              --seed $((${{ matrix.first }} + ${{ github.run_attempt }} * 100000 + seed)) --edits 80 --minutes 8 --folder live > found/live-$seed.txt 2>&1 || echo "exit code $?"
+            tail -2 found/live-$seed.txt
+          done
+
+      - name: What was found
+        if: always()
+        run: |
+          grep -h "edits, [0-9]* compared with" found/*.txt | awk '{ edits += $1; compared += $3 } END { print edits " edits, " compared " compared" }'
+          grep -hE "^ +[0-9]+  (order: )?(diagnostics|symbols|answers|files|panic|generated|derivation)" found/*.txt | sort | uniq -c | sort -rn | head -60 || true
+          # One that says neither came down.
+          if grep -L "^PASSED" found/*.txt | grep .; then exit 1; fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: found-${{ matrix.os }}-${{ matrix.first }}
+          path: found
+          retention-days: 7
