@@ -1,8 +1,9 @@
 #!/bin/bash
-# diag.sh: every VerifyDiagnostics test with every version.
+# diag.sh <shard> <shards>: the VerifyDiagnostics tests of one shard with every version.
 . regress/compiler/common.sh
-mkdir -p tests diag fw && tar -xzf got/tests.tar.gz -C tests
-export DIAG_TESTS=$ROOT/tests/diag FW=$ROOT/fw
+mkdir -p tests diag fw shard && tar -xzf got/tests.tar.gz -C tests
+ls tests/diag | sed -n 's/\.diag$//p' | sort | awk -v s="$1" -v n="$2" 'NR % n == s'   | while read -r name; do mv tests/diag/$name.* shard/; done
+export DIAG_TESTS=$ROOT/shard FW=$ROOT/fw
 shared=$(framework 10)
 echo "$shared"
 # The assemblies tools/diag/run.sh takes.

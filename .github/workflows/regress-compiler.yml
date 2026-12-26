@@ -3,6 +3,7 @@ name: Regress compiler
 # Compares three commits of the compiler, the decompiler and the fuzzer.
 # Which stages run is in regress/compiler/stages.txt: one a line, and
 # `build-run <id>`, the run to take the builds from when `build` is not listed.
+# `parallel <n>` is how many jobs of a stage run side by side.
 on:
   push:
     branches: [regress]
@@ -31,6 +32,7 @@ jobs:
       build_run: ${{ steps.read.outputs.build_run }}
       extract_run: ${{ steps.read.outputs.extract_run }}
       bundle_run: ${{ steps.read.outputs.bundle_run }}
+      parallel: ${{ steps.read.outputs.parallel }}
     steps:
       - uses: actions/checkout@v4
       - id: read
@@ -41,6 +43,7 @@ jobs:
             run=$(sed -n "s/^$name-run //p" $file)
             echo "${name}_run=${run:-$GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
           done
+          echo "parallel=$(sed -n 's/^parallel //p' $file)" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
   build:
@@ -193,6 +196,12 @@ jobs:
   diag:
     needs: [plan, build, extract]
     if: ${{ !cancelled() && needs.build.result != 'failure' && needs.extract.result != 'failure' && contains(needs.plan.outputs.stages, ' diag ') }}
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      matrix:
+        shard: [0, 1, 2]
+    name: diag ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -211,7 +220,182 @@ jobs:
           path: got
           run-id: ${{ needs.plan.outputs.extract_run }}
           github-token: ${{ github.token }}
-      - run: bash regress/compiler/diag.sh
+      - run: bash regress/compiler/diag.sh ${{ matrix.shard }} 3
       - if: always()
         uses: actions/upload-artifact@v4
-        with: { name: diag, path: diag.tar.gz }
+        with: { name: "diag-${{ matrix.shard }}", path: diag.tar.gz }
+
+  tests:
+    needs: plan
+    if: contains(needs.plan.outputs.stages, ' tests ')
+    strategy:
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        kind: [release, one-thread, repeat-1, repeat-2]
+    name: tests ${{ matrix.kind }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
+      RUSTLYN_REQUIRE_DOTNET: "1"
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with: { path: harness }
+      - run: |
+          git clone -q https://github.com/${{ github.repository }} source
+          git -C source checkout -q 4b9718a
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+      - working-directory: source
+        run: |
+          rustup toolchain install
+          bash ../harness/regress/compiler/tests.sh ${{ matrix.kind }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "tests-${{ matrix.kind }}-${{ matrix.os }}", path: source/test-logs }
+
+  corpus:
+    needs: [plan, build]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && contains(needs.plan.outputs.stages, ' corpus ') }}
+    strategy:
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      fail-fast: false
+      matrix:
+        net: [8, 9, 10, 11]
+    name: corpus with A (.NET ${{ matrix.net }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "${{ matrix.net }}.0.x" }
+      - uses: actions/checkout@v4
+        with:
+          repository: STmihan/csharp-compiler-corpus
+          ref: 0b5fdaa2dd40fc72cd9f2047376709991dbed53e
+          path: corpus
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/corpus.sh ${{ matrix.net }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "corpus-reports-${{ matrix.net }}", path: corpus/kept }
+      - uses: actions/upload-artifact@v4
+        with: { name: "bundle-${{ matrix.net }}", path: bundle.tar.gz }
+
+  emit:
+    needs: [plan, build, corpus]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && needs.corpus.result != 'failure' && contains(needs.plan.outputs.stages, ' emit ') }}
+    strategy:
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      fail-fast: false
+      matrix:
+        net: [8, 9, 10, 11]
+        os: [ubuntu-latest, windows-latest]
+    name: emit .NET ${{ matrix.net }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: "${{ matrix.net }}.0.x" }
+      - uses: actions/checkout@v4
+        with:
+          repository: STmihan/csharp-compiler-corpus
+          ref: 0b5fdaa2dd40fc72cd9f2047376709991dbed53e
+          path: corpus
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-${{ matrix.os }}
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-${{ matrix.net }}
+          path: got
+          run-id: ${{ needs.plan.outputs.bundle_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/emit.sh ${{ matrix.net }}
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "emit-${{ matrix.net }}-${{ matrix.os }}", path: emitted }
+
+  roundtrip:
+    needs: [plan, build, extract]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && needs.extract.result != 'failure' && contains(needs.plan.outputs.stages, ' roundtrip ') }}
+    strategy:
+      max-parallel: ${{ fromJSON(needs.plan.outputs.parallel) }}
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2]
+    name: roundtrip ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 10.0.x }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: tests
+          path: got
+          run-id: ${{ needs.plan.outputs.extract_run }}
+          github-token: ${{ github.token }}
+      - run: |
+          . regress/compiler/common.sh
+          mkdir -p tests && tar -xzf got/tests.tar.gz -C tests
+          python3 regress/compiler/roundtrip.py tests/cav bin "$(framework 10)" roundtrip/rows.json ${{ matrix.shard }} 3
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: "roundtrip-${{ matrix.shard }}", path: roundtrip }
+
+  selfhost:
+    needs: [plan, build, corpus]
+    if: ${{ !cancelled() && needs.build.result != 'failure' && needs.corpus.result != 'failure' && contains(needs.plan.outputs.stages, ' selfhost ') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 11.0.x }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*-ubuntu-latest
+          path: got
+          run-id: ${{ needs.plan.outputs.build_run }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundle-11
+          path: got
+          run-id: ${{ needs.plan.outputs.bundle_run }}
+          github-token: ${{ github.token }}
+      - run: bash regress/compiler/selfhost.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: selfhost, path: selfhost }
