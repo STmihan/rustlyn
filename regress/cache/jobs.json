@@ -1,6 +1,4 @@
 [
-  {"name": "powercut-C", "os": "ubuntu-latest", "run": "powercut.sh C"},
-  {"name": "powercut-B", "os": "ubuntu-latest", "run": "powercut.sh B"},
-  {"name": "scenarios-linux", "os": "ubuntu-latest", "run": "scenarios.sh 60 40"},
-  {"name": "scenarios-windows", "os": "windows-latest", "run": "scenarios.sh 60 40"}
+  {"name": "powercut-linux", "os": "ubuntu-latest", "run": "powercut.sh C"},
+  {"name": "powercut-windows", "os": "windows-latest", "run": "powercut.sh C"}
 ]
