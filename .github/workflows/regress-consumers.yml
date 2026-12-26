@@ -154,3 +154,67 @@ jobs:
           name: oldtests-${{ matrix.os }}
           path: out
           retention-days: 14
+
+  # Scripted sessions, B against C.
+  session:
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'session')
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        projects:
+          - generators serilog Polly
+          - Newtonsoft.Json FluentValidation UniTask markdig
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+      - run: |
+          tar -xzf dist.tar.gz
+          seed=$(jq .seed regress/consumers/run.json | tr -dc 0-9)
+          bash regress/consumers/run_sessions.sh "$PWD/dist" "$RUNNER_TEMP/s" "$PWD/out" "$seed" ${{ matrix.projects }}
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: session-${{ matrix.os }}-${{ strategy.job-index }}
+          path: out
+          retention-days: 14
+
+  # The public Rust API of A and of C.
+  api:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'api')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-public-api,cargo-semver-checks
+      - run: bash regress/consumers/api.sh "$A" "$C" out
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: api
+          path: out
+          retention-days: 14

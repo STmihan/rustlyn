@@ -1,3 +1,4 @@
 {
-  "jobs": ["soak", "oldtests"]
+  "jobs": ["session", "api"],
+  "seed": 1
 }

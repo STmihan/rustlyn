@@ -31,7 +31,7 @@ REINDEXED = ("deferred reindex:",)
 IDENT = re.compile(r"[A-Za-z_]\w*")
 SKIP = {"obj", "bin", ".git"}
 # A request that has no answer for this long is a hang.
-HANG_SECONDS = 180
+HANG_SECONDS = float(os.environ.get("SOAK_HANG_SECONDS", "180"))
 OPEN_AT_ONCE = 8
 
 

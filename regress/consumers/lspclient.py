@@ -94,7 +94,7 @@ class Server:
         full_env = dict(os.environ)
         full_env.update(env or {})
         self.process = subprocess.Popen(
-            [str(exe), "--stdio", *map(str, args)],
+            [*str(exe).split("|"), "--stdio", *map(str, args)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
