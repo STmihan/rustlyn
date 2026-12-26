@@ -146,7 +146,8 @@ when it quits. There are two ways to cover those assemblies:
 Code kept in the project outlives the server that wrote it, so a session asks before it
 compiles any: an assembly's code is read while its `.rustlyn-stamp` is the hash of what
 the generators would be given now. Otherwise `Temp/GeneratedCode` is asked — with a stamp,
-the same question; without one it is Unity's own and is read — and where nothing fits, the
+the same question; without one it is Unity's own, and with a `.pilot-stamp` that of an
+editor that runs the generators itself, and is read — and where nothing fits, the
 session's generators run for the assembly. One place is read for each assembly, never two.
 A host that runs the real generators itself says so with `Session::trust_generated_code`,
 and gets the code on disk as it is: between a save and the generators' answer no stamp

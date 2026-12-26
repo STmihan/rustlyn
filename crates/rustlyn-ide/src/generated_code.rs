@@ -14,7 +14,8 @@
 //! 1. the folder here, with a stamp that matches;
 //! 2. Unity's `Temp/GeneratedCode`, where earlier versions of the server
 //!    wrote, with a stamp that matches;
-//! 3. `Temp/GeneratedCode` without a stamp, which Unity wrote.
+//! 3. `Temp/GeneratedCode` without a stamp, which Unity wrote, or with that
+//!    of an editor that runs the generators itself.
 //!
 //! Where none does, the assembly has no generated code on disk, and the
 //! session's own generators run for it (see [`crate::generators`]). A host
@@ -35,6 +36,11 @@ use crate::project::{
 
 /// Beside the code of each assembly: what [`stamp`] said when it was written.
 pub const STAMP_FILE: &str = ".rustlyn-stamp";
+
+/// Beside code in Unity's `Temp/GeneratedCode` that the Pilot editor keeps: it
+/// runs the generators itself after a save, and a [`STAMP_FILE`] there is of
+/// a server that wrote before it.
+const EDITOR_STAMP_FILE: &str = ".pilot-stamp";
 
 /// Raised when the same inputs are to be generated for again.
 const STAMP_VERSION: &str = "rustlyn-generated-2";
@@ -256,7 +262,11 @@ pub(crate) fn refused(root: &Path, scan: Option<&UnityScan>, trusted: bool) -> H
     let checking = rustlyn_semantics::timing::phase("check generated code");
     let written: HashMap<&PathBuf, String> = ours
         .iter()
-        .chain(&units)
+        .chain(
+            units
+                .iter()
+                .filter(|folder| !folder.join(EDITOR_STAMP_FILE).is_file()),
+        )
         .filter_map(|folder| Some((folder, written_stamp(folder)?)))
         .collect();
     let stamped: HashSet<String> = written.keys().map(|folder| name(folder)).collect();
@@ -820,6 +830,24 @@ mod tests {
         assert_eq!(dir.read(false), at(UNITYS));
         dir.write("Assets/Game/Player.cs", "class Player { int added; }\n");
         assert_eq!(dir.read(false), Vec::<String>::new());
+    }
+
+    #[test]
+    fn code_an_editor_keeps_is_read_whatever_a_server_left_beside_it() {
+        // A server wrote to `Temp`, then the editor did and does after each
+        // save: the server's stamp says nothing about what is there now.
+        let dir = unity("editors");
+        dir.generate(UNITYS);
+        dir.write("Assets/Game/Player.cs", "class Player { int added; }\n");
+        dir.write(&format!("{UNITYS}/Game/{EDITOR_STAMP_FILE}"), "its own");
+        assert_eq!(dir.read(false), at(UNITYS));
+        assert_eq!(dir.read(true), at(UNITYS));
+
+        // Ours gives way to it like to Unity's.
+        dir.generate(OURS);
+        assert_eq!(dir.read(false), at(OURS));
+        dir.write("Assets/Game/Enemy.cs", "class Enemy { int added; }\n");
+        assert_eq!(dir.read(false), at(UNITYS));
     }
 
     #[test]
