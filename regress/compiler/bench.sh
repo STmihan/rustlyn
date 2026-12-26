@@ -25,7 +25,7 @@ for order in 'A B C P' 'C A B P' 'B C A P'; do
   round=$((round + 1))
   for v in $order; do
     echo "=== round $round, $v"
-    python3 side/$v/tools/bench/run.py --dotnet $ROOT/dn --roslyn $ROOT/roslyn --repeat 3 \
+    python3 side/$v/tools/bench/run.py --dotnet $ROOT/dn --roslyn $ROOT/roslyn --repeat 3 --framework $ROOT/framework \
       --work $ROOT/side/$v/work --json bench/$round-$v.json
   done
 done
