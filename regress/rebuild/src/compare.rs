@@ -562,6 +562,52 @@ pub fn without_known(found: Vec<Difference>, reread: bool) -> (Vec<Difference>, 
                 whole.retain(|line| !line.starts_with("completion "));
             }
         }
+        // The rest is told by what makes the two sides the same: only that is
+        // taken for the defect, and a line is left where anything else is.
+        let ways: [(&str, &'static str, fn(&str) -> Option<String>); 5] = [
+            (
+                "diagnostics",
+                "an anonymous type keeps its number",
+                unnumbered,
+            ),
+            (
+                "symbols",
+                "an anonymous type keeps its number",
+                |line| (!line.contains("<>f__AnonymousType")).then(|| line.to_owned()),
+            ),
+            (
+                "symbols",
+                "a namespace is met before a type of its name, or after",
+                in_order,
+            ),
+            (
+                "symbols",
+                "a namespace of an assembly keeps its place",
+                without_places,
+            ),
+            (
+                "derivation",
+                "a base is found by what was asked before",
+                by_last_name,
+            ),
+        ];
+        for (what, name, same) in ways {
+            if one.what != what || made.is_empty() && whole.is_empty() {
+                continue;
+            }
+            let of = |lines: &[String]| -> Vec<String> {
+                let mut of: Vec<String> = lines.iter().filter_map(|line| same(line)).collect();
+                of.sort();
+                of
+            };
+            let (first, second) = (of(&made), of(&whole));
+            let (left_made, left_whole) = (without(&first, &second), without(&second, &first));
+            if left_made.len() + left_whole.len() < made.len() + whole.len() {
+                known.insert(name);
+                made.retain(|line| same(line).is_some_and(|line| left_made.contains(&line)));
+                whole.retain(|line| same(line).is_some_and(|line| left_whole.contains(&line)));
+            }
+        }
         if matches!(one.what, "panic" | "files") {
             left.push(one);
         } else {
@@ -569,4 +615,63 @@ pub fn without_known(found: Vec<Difference>, reread: bool) -> (Vec<Difference>, 
         }
     }
     (left, known.into_iter().collect())
+}
+
+/// A line with the numbers of anonymous types gone.
+fn unnumbered(line: &str) -> Option<String> {
+    const NAME: &str = "<>f__AnonymousType";
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find(NAME) {
+        out.push_str(&rest[..at + NAME.len()]);
+        rest = rest[at + NAME.len()..].trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    Some(out + rest)
+}
+
+/// What a name finds in a namespace, with a namespace of that name put first:
+/// where it is among the types is not kept. The types are, among themselves.
+fn in_order(line: &str) -> Option<String> {
+    let Some((name, list)) = line
+        .split_once(" by name with ")
+        .or_else(|| line.split_once(" by name "))
+        .filter(|(_, list)| list.starts_with('['))
+    else {
+        return Some(line.to_owned());
+    };
+    let mut names: Vec<&str> = list.trim_matches(['[', ']']).split(", \"<").collect();
+    for one in &mut names {
+        *one = one.trim_start_matches("\"<").trim_end_matches('"');
+    }
+    names.sort_by_key(|one| !one.starts_with("Namespace"));
+    Some(format!("{name} finds {names:?}"))
+}
+
+/// A line without the places of the namespaces in it.
+fn without_places(line: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("<Namespace ") {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let end = rest.find('>').map_or(rest.len(), |end| end + 1);
+        out.push_str(rest[..end].split('@').next().unwrap_or(""));
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    if out.starts_with("namespace ") {
+        while let Some(at) = out.find("span: [") {
+            let end = out[at..].find(')').map_or(out.len(), |end| at + end + 1);
+            out.replace_range(at..end, "");
+        }
+    }
+    Some(out)
+}
+
+/// Who derives from whom, by the last part of the base's name.
+fn by_last_name(line: &str) -> Option<String> {
+    let (base, derived) = line.split_once(" is the base of ")?;
+    let name = base.split('@').next().unwrap_or("");
+    let last = name.rsplit(['.', ' ']).next().unwrap_or("");
+    Some(format!("{last} is the base of {derived}"))
 }

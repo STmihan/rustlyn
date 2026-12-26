@@ -569,7 +569,7 @@ impl Editor {
             &project.parse_options(owner),
         );
         let nodes = Nodes::of(&tree, text.clone());
-        let roll = self.rng.below(230);
+        let roll = self.rng.below(258);
         let here = |text: String| one(path.clone(), Some(text));
         Some(match roll {
             0..=14 => {
@@ -692,6 +692,10 @@ impl Editor {
                 };
                 ("line ends", here(end))
             }
+            230..=239 => self.same_name(&nodes, texts, &path)?,
+            240..=245 => self.twice(&nodes, texts, &path)?,
+            246..=252 => self.primary(&nodes, texts, &path)?,
+            253..=257 => self.records(&path),
             224..=226 => ("comment", here(format!("// zq {}\n{text}", self.rng.below(1000)))),
             _ => {
                 let ty = self.declared_type();
@@ -1020,6 +1024,154 @@ impl Editor {
                 ))
             }
         }
+    }
+
+    /// Another file an edit puts something in, there already or new, which
+    /// is edited more from now on.
+    fn beside(&mut self, texts: &Texts, path: &Path) -> PathBuf {
+        let letter = char::from(b'A' + self.rng.below(26) as u8);
+        let other = if self.rng.chance(40) {
+            self.file(texts).unwrap_or_else(|| path.to_owned())
+        } else {
+            path.with_file_name(format!("{letter}_zq{}.cs", self.rng.below(200)))
+        };
+        for path in [path, other.as_path()] {
+            if !self.focus.iter().any(|kept| kept == path) {
+                self.focus.push(path.to_owned());
+            }
+        }
+        other
+    }
+
+    /// A type of the name of another in its namespace, with more or fewer
+    /// type parameters: a lookup meets them in the order they are written.
+    fn same_name(
+        &mut self,
+        nodes: &Nodes,
+        texts: &Texts,
+        path: &Path,
+    ) -> Option<(&'static str, Changes)> {
+        let ty = nodes.some(&mut self.rng, |node| {
+            is_type(node.kind()) && node.parent().is_some_and(|above| !is_type(above.kind()))
+        })?;
+        let name = name_of(&ty)?;
+        let parameters = if ty.child_of_kind(SyntaxKind::TypeParameterList).is_some() {
+            *self.rng.pick(&["", "<T1, T2, T3>"])?
+        } else {
+            *self.rng.pick(&["<T1>", "<T1, T2>"])?
+        };
+        let member = self.member();
+        let mut text = format!("public class {name}{parameters} {{ {member} }}");
+        let namespace = namespace_of(&ty);
+        if !namespace.is_empty() {
+            text = format!("namespace {namespace} {{ {text} }}");
+        }
+        let other = self.beside(texts, path);
+        if other == path {
+            return None;
+        }
+        let before = texts.get(&other).map_or("", |text| &**text);
+        Some((
+            "same name, other arity",
+            one(other, Some(format!("{before}\n{text}\n"))),
+        ))
+    }
+
+    /// A type declared once more, in another file.
+    fn twice(
+        &mut self,
+        nodes: &Nodes,
+        texts: &Texts,
+        path: &Path,
+    ) -> Option<(&'static str, Changes)> {
+        let ty = nodes.some(&mut self.rng, |node| {
+            is_type(node.kind()) && node.parent().is_some_and(|above| !is_type(above.kind()))
+        })?;
+        let mut text = ty.text();
+        let namespace = namespace_of(&ty);
+        if !namespace.is_empty() {
+            text = format!("namespace {namespace} {{ {text} }}");
+        }
+        let other = self.beside(texts, path);
+        if other == path {
+            return None;
+        }
+        let before = texts.get(&other).map_or("", |text| &**text);
+        Some((
+            "type declared twice",
+            one(other, Some(format!("{before}\n{text}\n"))),
+        ))
+    }
+
+    /// A class with a constructor in its header, whose parameters are read by
+    /// members of it, here or in another part.
+    fn primary(
+        &mut self,
+        nodes: &Nodes,
+        texts: &Texts,
+        path: &Path,
+    ) -> Option<(&'static str, Changes)> {
+        let there = nodes.some(&mut self.rng, |node| {
+            node.kind() == SyntaxKind::ClassDeclaration
+                && node.child_of_kind(SyntaxKind::ParameterList).is_some()
+        });
+        if let Some(ty) = there.filter(|_| self.rng.chance(70)) {
+            // One more member of one there is, which reads a parameter or not.
+            let at = inside(&ty, &mut self.rng)?;
+            let name = self.name();
+            let read = *self.rng.pick(&["zqa", "zqb", "zqa + zqb.Length", "1"])?;
+            let member = if self.rng.chance(30) {
+                format!("System.Func<object> {name} = () => {read};")
+            } else {
+                format!("object {name}() => {read};")
+            };
+            return Some((
+                "primary constructor",
+                one(path.to_owned(), Some(nodes.at(at, &format!(" {member} ")))),
+            ));
+        }
+        let (name, base, member) = (self.name(), self.some_type_name(), self.member());
+        let base = if self.rng.chance(40) {
+            format!(" : {base}")
+        } else {
+            String::new()
+        };
+        let text = format!(
+            "{}\npartial class {name}(int zqa, string zqb){base} {{ int F() => zqa; {member} }}\n",
+            nodes.text
+        );
+        let mut changes = one(path.to_owned(), Some(text));
+        let other = self.beside(texts, path);
+        if other != path {
+            let before = texts.get(&other).map_or("", |text| &**text);
+            let text = format!("{before}\npartial class {name} {{ object G() => zqb; }}\n");
+            changes.insert(other, Some(text.into()));
+        }
+        Some(("primary constructor", changes))
+    }
+
+    /// A record and one derived from it, in a file each.
+    fn records(&mut self, path: &Path) -> (&'static str, Changes) {
+        let (number, ty) = (self.rng.below(200), self.written_type());
+        let (of, derived) = (
+            path.with_file_name(format!("B_zq{number}.cs")),
+            path.with_file_name(format!("R_zq{number}.cs")),
+        );
+        let first = *self.rng.pick(&["int Zq1", "int Zq1, string Zq2", "long Zq1"]).expect("some");
+        let more = *self.rng.pick(&["", " public int Zq3;", " public sealed override string ToString() => null;"]).expect("some");
+        self.focus.extend([of.clone(), derived.clone()]);
+        let mut changes = one(
+            of,
+            Some(format!("public record ZqBase{number}({first}) {{{more} }}")),
+        );
+        changes.insert(
+            derived,
+            Some(
+                format!("public record ZqDerived{number}(int Zq1, {ty} Zq3) : ZqBase{number}(Zq1);")
+                    .into(),
+            ),
+        );
+        ("records", changes)
     }
 
     /// What a file alone does not decide.

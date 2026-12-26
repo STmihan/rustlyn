@@ -6,6 +6,7 @@
 //!                [--full N] [--files N] [--plain] [--strict] [--shrink SECONDS] --out DIR
 //! rebuild replay --case DIR [--rsp FILE] [--shrink SECONDS --out DIR]
 //! rebuild count  (--rsp FILE | --root DIR)
+//! rebuild asked  --case DIR
 //! rebuild bounds
 //! rebuild live   --rsp FILE --seed N [--edits N] [--minutes N] --folder DIR
 //! ```
@@ -92,6 +93,7 @@ fn main() {
         "chain" => chain(&arguments),
         "replay" => replay(&arguments),
         "count" => count(&arguments),
+        "asked" => asked(&arguments),
         "bounds" => bounds::run(),
         "live" => live::run(&arguments),
         _ => {
@@ -105,6 +107,21 @@ fn main() {
     });
     println!("{}", if failed == 0 { "PASSED" } else { "FAILED" });
     std::process::exit(i32::from(failed != 0));
+}
+
+/// Who derives from whom, asked first and asked after the diagnostics, of the
+/// files a case starts with.
+fn asked(arguments: &Arguments) -> usize {
+    let (world, case) = shrink::load(&arguments.path("case"), world::framework());
+    let paths: Vec<PathBuf> = case.base.keys().cloned().collect();
+    let (first, second) = (world.build(&case.base, None), world.build(&case.base, None));
+    let before = compare::derivation(&world, &first);
+    let errors = compare::diagnostics(&world, &second, &paths);
+    let after = compare::derivation(&world, &second);
+    println!("diagnostics: {errors:?}");
+    println!("asked first: {before:#?}");
+    println!("asked after the diagnostics: {after:#?}");
+    usize::from(before != after)
 }
 
 fn given(arguments: &Arguments) -> (World, Texts) {
@@ -463,7 +480,10 @@ fn chain(arguments: &Arguments) -> usize {
         ));
         if whole_again {
             tally.whole += 1;
-            if taken_back < TAKEN_BACK {
+            // Where it brings what takes the whole into the project, it is left
+            // in now and then: the edits after it have to live with it.
+            let brings = matches!(kind, "takes the whole" | "primary constructor" | "records");
+            if taken_back < TAKEN_BACK && !(brings && rng.chance(40)) {
                 taken_back += 1;
                 // A file with what takes the whole is worth no more edits.
                 if case.steps.last().is_some_and(|step| step.changes.len() == 1) {

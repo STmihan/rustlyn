@@ -23,11 +23,11 @@ jobs:
       max-parallel: 5
       matrix:
         include:
-          - { os: ubuntu-latest, profile: modern, libraries: "Newtonsoft.Json,Polly", first: 11000 }
-          - { os: ubuntu-latest, profile: modern, libraries: "Humanizer,Markdig", first: 12000 }
-          - { os: ubuntu-latest, profile: unity, libraries: "UniTask,Scriban", first: 13000 }
-          - { os: windows-latest, profile: modern, libraries: "FluentValidation,YamlDotNet", first: 14000 }
-          - { os: windows-latest, profile: modern, libraries: "Serilog,LiteDB", first: 15000 }
+          - { os: ubuntu-latest, profile: modern, libraries: "Newtonsoft.Json,Polly", first: 21000 }
+          - { os: ubuntu-latest, profile: modern, libraries: "Humanizer,Markdig", first: 22000 }
+          - { os: ubuntu-latest, profile: unity, libraries: "UniTask,Scriban", first: 23000 }
+          - { os: windows-latest, profile: modern, libraries: "FluentValidation,YamlDotNet", first: 24000 }
+          - { os: windows-latest, profile: modern, libraries: "Serilog,LiteDB", first: 25000 }
     name: ${{ matrix.libraries }} (${{ matrix.os }}, ${{ matrix.profile }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 240
