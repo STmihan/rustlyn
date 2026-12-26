@@ -127,22 +127,22 @@ bounded:
   in the allocator; the server exits without waiting for a compile or a
   snapshot, whose partial file the next one removes. Measured through the server on a
   56,000-file Unity project (138 projects, 344 references, Windows x64), the best of two
-  rounds or three, the last row a single one:
+  rounds, the last row a single one:
 
   | | before | after |
   |---|---|---|
-  | cold open to a compilation | 25.6 s | **13.6 s** |
-  | peak of a cold open | 4.2 GB | **2.0 GB** |
+  | cold open to a compilation | 25.6 s | **13.3 s** |
+  | peak of a cold open | 4.1 GiB | **1.9 GiB** |
   | snapshot after a cold open | 11.7 s | **2.0 s** |
-  | recompilation after a new member | 16.6 s | **8.2 s** |
+  | recompilation after a new member | 17 s | **10 s** |
   | references of a type | 5.0 s | **0.3 s** |
-  | memory after searches | 3.2 GB | **1.6 GB** |
-  | exit right after a save | 50 s | **0.6 s** |
+  | memory after searches | 3.1 GiB | **1.6 GiB** |
+  | exit right after a save | 50 s | **0.7 s** |
 
   A saved body is recompiled in the time it was, 3 s.
 * **Is the generated code fresh (`rustlyn_ide::generated_code`):** every file 80 assemblies
   are made of is looked at once, with the scan that finds the project's scripts anyway:
-  **0.3 s** of a start without a server.
+  some **0.35 s** of a start without a server.
 
 ## Editor numbers
 
