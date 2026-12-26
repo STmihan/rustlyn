@@ -1,0 +1,122 @@
+name: regress-consumers
+
+# What uses the compiler: the server (B against C) and the tests of A on the code of C.
+# `regress/consumers/run.json` says which jobs a push runs.
+on:
+  push:
+    branches: [regress]
+    paths:
+      - regress/consumers/**
+      - .github/workflows/regress-consumers.yml
+
+permissions:
+  contents: read
+
+env:
+  A: 3bb25fb
+  B: 8a4abf8
+  C: 4b9718a
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  DOTNET_NOLOGO: "1"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  PYTHONUNBUFFERED: "1"
+  PYTHONUTF8: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.read.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: echo "jobs=$(jq -c .jobs regress/consumers/run.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'soak') || contains(fromJSON(needs.plan.outputs.jobs), 'session')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: dist
+          key: consumers-dist-1-${{ runner.os }}-${{ env.B }}-${{ env.C }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install
+          mkdir -p dist
+          for v in B C; do
+            git worktree add --detach "../src-$v" "${!v}"
+            (cd "../src-$v" && cargo build --release -p rustlyn-lsp --target-dir ../target)
+            mkdir -p "dist/$v"
+            cp ../target/release/rustlyn-lsp* "dist/$v/" 2>/dev/null || true
+            rm -f "dist/$v"/*.d "dist/$v"/*.pdb
+            dotnet build "../src-$v/tools/genhost" -c Release --nologo
+            cp -r "../src-$v/tools/genhost/bin/Release/net8.0" "dist/genhost-$v"
+          done
+          ls -lR dist | head -60
+      - run: tar -czf dist.tar.gz dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist.tar.gz
+          retention-days: 3
+
+  soak:
+    needs: [plan, build]
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'soak')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, project: serilog, seed: 11 }
+          - { os: windows-latest, project: Newtonsoft.Json, seed: 12 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            10.0.x
+            11.0.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+      - run: |
+          tar -xzf dist.tar.gz
+          pip install -q psutil
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          python regress/consumers/soak.py --b "$PWD/dist/B/rustlyn-lsp$ext" --c "$PWD/dist/C/rustlyn-lsp$ext" \
+            --project ${{ matrix.project }} --seed ${{ matrix.seed }} --hours 4 --work "$RUNNER_TEMP/soak" --out out
+      - if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-${{ matrix.os }}
+          path: out
+          retention-days: 14
