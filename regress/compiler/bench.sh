@@ -7,6 +7,9 @@ mkdir -p bench
 curl -sSL https://dot.net/v1/dotnet-install.sh -o dotnet-install.sh
 # An installation of its own: run.py takes the last SDK by name, and `9` comes after `11`.
 bash dotnet-install.sh --channel 11.0 --install-dir $ROOT/dn > /dev/null
+# This Roslyn refers to an assembly that the SDK has and the framework has not.
+mkdir -p framework
+cp dn/shared/Microsoft.NETCore.App/11.*/*.dll dn/sdk/11.*/System.IO.Hashing.dll framework/
 for v in A B C P; do
   mkdir -p side/$v/tools/bench side/$v/target/release/examples
   cp -r tools/bench/* side/$v/tools/bench/
