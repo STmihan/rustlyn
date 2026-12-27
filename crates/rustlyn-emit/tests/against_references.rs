@@ -33502,3 +33502,107 @@ class View
          plain updated 2\n",
     );
 }
+
+/// What only becomes a delegate or a tuple by what stands beside it, runs as
+/// what stands beside it: a lambda that returns an `int` among `Func<long>`s
+/// gives back a `long`. The output is `csc`'s.
+#[test]
+fn an_array_is_of_what_its_elements_with_a_type_say() {
+    check(
+        "ArrayOfTheTyped",
+        r##"
+using System;
+class P
+{
+    static int H() => 5;
+    static void Main()
+    {
+        Func<string> s = () => "s"; Func<long> l = () => 3; Func<int> i = () => 4; string x = "x";
+        var a = new[] { l, () => 1 }; Console.WriteLine(a.GetType() == typeof(Func<long>[]) ? a[1]() : -1);
+        var b = new[] { i, () => throw null, H }; Console.WriteLine(b[2]());
+        var c = new[] { ("a", s), ("b", () => "c") }; Console.WriteLine(c[1].Item2());
+        var d = new[] { (x, default), (x, x) }; Console.WriteLine(d[0] + " " + (d.GetType() == typeof((string, string)[])));
+        var e = new[] { (Delegate)i, () => 1L, H }; Console.WriteLine(e[1].GetType() == typeof(Func<long>));
+        var f = new[] { (1, (2, i)), (1, (2, () => 6)) }; Console.WriteLine(f[1].Item2.Item2());
+    }
+}
+"##,
+        "1\n5\nc\n(x, ) True\nTrue\n6\n",
+    );
+}
+
+/// A type parameter constrained to another that is constrained to a class is
+/// a reference, and so is one an override or an explicit implementation says
+/// nothing of. The output is `csc`'s.
+#[test]
+fn a_reference_through_a_chain_of_constraints_is_one_at_run_time() {
+    check(
+        "ConstraintChain",
+        r##"
+using System;
+using System.Collections.Generic;
+class C { public virtual string Name => "C"; }
+class E : C { public override string Name => "E"; }
+class D<T> where T : C
+{
+    delegate T F();
+    static N Make<N>() where N : new() => new N();
+    static void Take(T t) => Console.WriteLine("took " + t.Name);
+    public static void Test<M>() where M : T, new()
+    {
+        F f = Make<M>; Console.WriteLine(f().Name);
+        Action<M> a = Take; a(new M());
+        IEnumerable<M> own = new List<M> { new M() }; IEnumerable<C> all = own;
+        foreach (var one in all) Console.WriteLine(one.Name);
+        M none = null; T t = none; Console.WriteLine(t == null); none ??= new M(); Console.WriteLine(none?.Name);
+    }
+}
+interface I { void M<T>(T t) where T : C; }
+class X : I
+{
+    static N Same<N>(N n) => n;
+    void I.M<T>(T t) { Func<T, C> f = Same<T>; Console.WriteLine(f(t).Name); T n = null; Console.WriteLine(n is null); }
+}
+class P { static void Main() { D<C>.Test<E>(); ((I)new X()).M(new E()); } }
+"##,
+        "E\ntook E\nE\nTrue\nE\nE\nTrue\n",
+    );
+}
+
+/// A static member of a generic extension block is made a delegate with the
+/// type it is named on, and a delegate is called through its method, though a
+/// type parameter has that method's name. The output is `csc`'s.
+#[test]
+fn static_extension_members_and_a_parameter_named_invoke_make_delegates() {
+    check(
+        "StaticExtensionGroups",
+        r##"
+using System;
+using System.Collections.Generic;
+delegate R G<R, Invoke>(Invoke i);
+static class E
+{
+    extension<T>(T)
+    {
+        public static void M() { Console.WriteLine("M " + typeof(T)); }
+        public static string Both<V>(V v) => typeof(T) + " " + typeof(V) + " " + v;
+    }
+    extension<T>(List<T>) { public static List<T> New() => new List<T>(); }
+}
+class P
+{
+    static string N(int i) => "n" + i;
+    static void Run(Action a) => a();
+    static R Call<T, R>(Func<T, R> f, T t) => f(t);
+    static void Main()
+    {
+        Action a = object.M; a(); Run(string.M); var b = int.M; b();
+        Func<int, string> c = object.Both; Console.WriteLine(c(3)); Console.WriteLine(Call(object.Both, 7));
+        Func<List<string>> d = List<string>.New; Console.WriteLine(d() is List<string>);
+        G<string, int> g = N; Console.WriteLine(g(1) + g.Invoke(2)); g = i => "l" + i; Console.WriteLine(g(3));
+    }
+}
+"##,
+        "M System.Object\nM System.String\nM System.Int32\nSystem.Object System.Int32 3\nSystem.Object System.Int32 7\nTrue\nn1n2\nl3\n",
+    );
+}

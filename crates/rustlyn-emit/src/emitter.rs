@@ -2306,9 +2306,7 @@ impl Emitter<'_> {
     ) -> Result<TypePlan, EmitError> {
         let symbols = self.compilation.symbols();
         let invoke = symbols
-            .lookup(symbol, "Invoke")
-            .first()
-            .copied()
+            .delegate_invoke(symbol)
             .ok_or_else(|| EmitError::new("a delegate with no `Invoke`"))?;
         let parameters = symbols
             .get(invoke)

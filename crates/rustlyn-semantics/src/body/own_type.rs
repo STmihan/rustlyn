@@ -163,6 +163,9 @@ impl BodyBinder<'_> {
     /// one of them is wrong in itself, which is then what is said.
     pub(super) fn with_a_type(&mut self, value: BoundExpression) -> BoundExpression {
         match value.kind {
+            BoundExpressionKind::UnboundSwitch(at)
+            | BoundExpressionKind::UnboundConditional(at)
+                if self.wrong_within(at) => {}
             BoundExpressionKind::UnboundSwitch(at) => {
                 self.report(
                     ErrorCode::ErrSwitchExpressionNoBestType,

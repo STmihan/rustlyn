@@ -58,7 +58,7 @@ impl BodyBinder<'_> {
         let invoke = target
             .symbol()
             .filter(|symbol| symbols.get(*symbol).type_kind() == Some(TypeKind::Delegate))
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied());
+            .and_then(|symbol| symbols.delegate_invoke(symbol));
         let Some(invoke) = invoke else {
             return BoundExpression::error(span);
         };
@@ -192,6 +192,13 @@ impl BodyBinder<'_> {
                 if !own.is_empty() {
                     let mut inferred: HashMap<SymbolId, Type> = HashMap::new();
                     if explicit.is_empty() {
+                        // `object.M` with `M` in an `extension<T>(T)`: the
+                        // type in front says what the block's `T` is.
+                        if let Some(on) = &receiver_type
+                            && let Some(settled) = self.static_block_arguments(candidate, on)
+                        {
+                            inferred.extend(settled);
+                        }
                         // An extension method closed over its receiver infers
                         // from the receiver too: `principal.RemoveDetail` is a
                         // `RemoveDetail<Principal, …>`.
@@ -1396,7 +1403,7 @@ impl BodyBinder<'_> {
         let symbols = self.binder.compilation().symbols();
         let Some(invoke) = target.symbol().and_then(|symbol| {
             (symbols.get(symbol).type_kind() == Some(TypeKind::Delegate))
-                .then(|| symbols.lookup(symbol, "Invoke").first().copied())
+                .then(|| symbols.delegate_invoke(symbol))
                 .flatten()
         }) else {
             return true;
@@ -1488,7 +1495,7 @@ impl BodyBinder<'_> {
         let invoke = target
             .symbol()
             .filter(|symbol| symbols.get(*symbol).type_kind() == Some(TypeKind::Delegate))
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())?;
+            .and_then(|symbol| symbols.delegate_invoke(symbol))?;
         let parameters = symbols.get(invoke).as_method()?.parameters.clone();
         let substitution = self.binder.type_substitution(target);
         Some(
@@ -1511,7 +1518,7 @@ impl BodyBinder<'_> {
         let invoke = target
             .symbol()
             .filter(|symbol| symbols.get(*symbol).type_kind() == Some(TypeKind::Delegate))
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())?;
+            .and_then(|symbol| symbols.delegate_invoke(symbol))?;
         let substitution = self.binder.type_substitution(target);
         let taken = symbols
             .get(invoke)
@@ -1650,6 +1657,13 @@ impl BodyBinder<'_> {
                 continue;
             }
             let mut inferred = HashMap::new();
+            // `object.M` in an `extension<T>(T)`: the type in front says what
+            // the block's `T` is.
+            if let Some(settled) =
+                receiver.and_then(|receiver| self.static_block_arguments(*method, receiver))
+            {
+                inferred.extend(settled);
+            }
             // `ma.Map` on a `K<F, A>`: the receiver an extension method is
             // closed over says what the type parameters in its type are.
             if let (1, Some(receiver), Some(first)) =
@@ -1801,7 +1815,7 @@ impl BodyBinder<'_> {
         let wanted = self
             .delegate_within(parameter)
             .symbol()
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())
+            .and_then(|symbol| symbols.delegate_invoke(symbol))
             .map(|invoke| invoke_parameters_ref_kinds(symbols, invoke));
         group.iter().any(|method| {
             symbols.get(*method).as_method().is_some_and(|detail| {
@@ -2811,7 +2825,7 @@ impl BodyBinder<'_> {
         let invoke = target
             .symbol()
             .filter(|symbol| symbols.get(*symbol).type_kind() == Some(TypeKind::Delegate))
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())?;
+            .and_then(|symbol| symbols.delegate_invoke(symbol))?;
         Some(self.member_type(invoke, target))
     }
 
@@ -2847,7 +2861,7 @@ impl BodyBinder<'_> {
         let Some(invoke) = target
             .symbol()
             .filter(|symbol| symbols.get(*symbol).type_kind() == Some(TypeKind::Delegate))
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())
+            .and_then(|symbol| symbols.delegate_invoke(symbol))
         else {
             return BoundExpression::error(span);
         };
@@ -2882,15 +2896,7 @@ impl BodyBinder<'_> {
             && !self.is_async_return(&return_type)
             && !self.mentions_foreign_type_parameter(&return_type)
         {
-            let at = node
-                .child_tokens()
-                .find(|token| {
-                    matches!(
-                        token.kind(),
-                        SyntaxKind::EqualsGreaterThanToken | SyntaxKind::DelegateKeyword
-                    )
-                })
-                .map_or(span, |token| token.span());
+            let at = function_token(node);
             let shown = self.display(target);
             let what = if node.kind() == SyntaxKind::AnonymousMethodExpression {
                 "anonymous method"
@@ -3367,9 +3373,22 @@ fn unsettled(resolved: &Resolved) -> bool {
     resolved.type_arguments.iter().any(Type::is_error)
 }
 
+/// The `=>` of a lambda or the `delegate` of an anonymous method, which the
+/// errors about the whole of it are at.
+pub(super) fn function_token(node: &SyntaxNode) -> TextSpan {
+    node.child_tokens()
+        .find(|token| {
+            matches!(
+                token.kind(),
+                SyntaxKind::EqualsGreaterThanToken | SyntaxKind::DelegateKeyword
+            )
+        })
+        .map_or(node.span(), |token| token.span())
+}
+
 /// A lambda's parameters, however they were written: `x => ...` has one and no
 /// list, `(int x, int y) => ...` has a list.
-fn lambda_parameters(node: &SyntaxNode) -> Vec<SyntaxNode> {
+pub(super) fn lambda_parameters(node: &SyntaxNode) -> Vec<SyntaxNode> {
     let mut parameters = Vec::new();
     for child in node.children() {
         match child.kind() {

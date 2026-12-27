@@ -828,6 +828,10 @@ impl BodyBinder<'_> {
                         && symbols.get(*id).modifiers.contains(Modifiers::STATIC) != wanted
                 });
             if let Some(method) = other_side {
+                // What it is called with being wrong is all that is said.
+                if self.wrong_argument(&arguments) {
+                    return BoundExpression::error(span);
+                }
                 if wanted {
                     self.report_object_required(method, callee.span());
                 } else {
@@ -1007,6 +1011,7 @@ impl BodyBinder<'_> {
                         callee.kind(),
                         SyntaxKind::IdentifierName | SyntaxKind::GenericName
                     )
+                    && !self.wrong_argument(&arguments)
                 {
                     self.check_has_this(method, &callee);
                 }
@@ -1508,45 +1513,67 @@ impl BodyBinder<'_> {
         ))
     }
 
+    /// Whether a call is given something that is wrong in itself: which
+    /// method is called is then not certain enough to say more of it. What is
+    /// wrong inside a lambda is the lambda's own.
+    fn wrong_argument(&self, arguments: &[BoundExpression]) -> bool {
+        arguments.iter().any(|argument| {
+            !matches!(argument.kind, BoundExpressionKind::UnboundLambda(_))
+                && self.wrong_within(argument.span)
+        })
+    }
+
     /// What the type a static member of an extension block (C# 14) is
     /// reached through says the block's type parameters are.
     fn settle_static_receiver(&mut self, candidates: &[SymbolId], receiver: &Type) {
-        let symbols = self.binder.compilation().symbols();
         let mut settled: HashMap<SymbolId, Type> = HashMap::new();
         for candidate in candidates {
-            let Some(detail) = symbols.get(*candidate).as_method() else {
-                continue;
-            };
-            // An instance member takes its receiver as an argument, which says
-            // what the block's type parameters are by itself.
-            let Some(extended) = detail.extended.filter(|_| !detail.is_extension) else {
-                continue;
-            };
-            let generics = self.block_generics(&detail.type_parameters);
-            if generics.is_empty() {
-                continue;
-            }
-            let pattern = self.resolve_extended(extended);
-            let mut inferred = HashMap::new();
-            self.infer_into(&pattern, receiver, &generics, &mut inferred);
-            // What was inferred has to make the type the block extends the
-            // one written: two arguments that disagree about the `T` of an
-            // invariant `I<T, T>` settle nothing, and the call is left to
-            // say it cannot tell.
-            if generics
-                .iter()
-                .all(|generic| inferred.contains_key(generic))
-                && {
-                    let extended = pattern.substitute(&inferred);
-                    *receiver == extended
-                        || (self.binder.converts_implicitly(receiver, &extended)
-                            && self.receiver_converts(receiver, &extended))
-                }
-            {
+            if let Some(inferred) = self.static_block_arguments(*candidate, receiver) {
                 settled.extend(inferred);
             }
         }
         *self.static_receiver.borrow_mut() = settled;
+    }
+
+    /// The type parameters of the extension block a static `method` is
+    /// declared in, as the type it is reached through says them; `None`
+    /// where the block has none, or that type does not say them all.
+    pub(super) fn static_block_arguments(
+        &self,
+        method: SymbolId,
+        receiver: &Type,
+    ) -> Option<HashMap<SymbolId, Type>> {
+        let symbols = self.binder.compilation().symbols();
+        let detail = symbols.get(method).as_method()?;
+        // An instance member takes its receiver as an argument, which says
+        // what the block's type parameters are by itself.
+        let extended = detail.extended.filter(|_| !detail.is_extension)?;
+        // `E.M` names the class the block is in, and says nothing of them.
+        if receiver.symbol().is_some() && receiver.symbol() == symbols.get(method).container {
+            return None;
+        }
+        let generics = self.block_generics(&detail.type_parameters);
+        if generics.is_empty() {
+            return None;
+        }
+        let pattern = self.resolve_extended(extended);
+        let mut inferred = HashMap::new();
+        self.infer_into(&pattern, receiver, &generics, &mut inferred);
+        if !generics
+            .iter()
+            .all(|generic| inferred.contains_key(generic))
+        {
+            return None;
+        }
+        // What was inferred has to make the type the block extends the one
+        // written: two arguments that disagree about the `T` of an invariant
+        // `I<T, T>` settle nothing, and the call is left to say it cannot
+        // tell.
+        let extended = pattern.substitute(&inferred);
+        (*receiver == extended
+            || (self.binder.converts_implicitly(receiver, &extended)
+                && self.receiver_converts(receiver, &extended)))
+        .then_some(inferred)
     }
 
     /// `receiver.Name()` as a call to an extension method in scope, for a
@@ -2047,7 +2074,7 @@ impl BodyBinder<'_> {
         let Some(invoke) = target
             .ty
             .symbol()
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())
+            .and_then(|symbol| symbols.delegate_invoke(symbol))
         else {
             return BoundExpression::error(span);
         };

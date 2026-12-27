@@ -635,7 +635,7 @@ impl Checker<'_> {
             let Some(declaration) = specifier.parent().and_then(|list| list.parent()) else {
                 continue;
             };
-            let Some(valid) = attribute_locations(declaration) else {
+            let Some(valid) = self.attribute_locations_of(tree, declaration) else {
                 continue;
             };
             let word = target.value_text().to_string();
@@ -656,13 +656,16 @@ impl Checker<'_> {
 
     /// CS0579: an attribute given twice to one thing, where its class does
     /// not allow that. The parts of a partial type or method, and the files
-    /// of an assembly, are looked at together.
+    /// of an assembly, are looked at together. Types of one name in two
+    /// assemblies are one symbol and still two things: every assembly may
+    /// have an `IsExternalInit` of its own.
     fn duplicate_attributes_in(&mut self, tree: usize) {
         let mut seen = std::collections::HashSet::new();
         let mut repeated = Vec::new();
         let here = self.attributes_of(tree);
         // The files before this one that say something of the same things.
         let mut earlier = std::collections::BTreeSet::new();
+        let own = self.compilation.tree_assembly(tree);
         for (owner, ..) in &here {
             match owner {
                 Attributed::Symbol(symbol) | Attributed::Part(symbol, _) => earlier.extend(
@@ -672,7 +675,7 @@ impl Checker<'_> {
                         .locations
                         .iter()
                         .map(|location| location.tree)
-                        .filter(|at| *at < tree),
+                        .filter(|at| *at < tree && self.compilation.tree_assembly(*at) == own),
                 ),
                 Attributed::Assembly(assembly) => {
                     earlier.extend((self.compilation.corlib_trees..tree).filter(|at| {
@@ -704,6 +707,88 @@ impl Checker<'_> {
         }
     }
 
+    /// Where an attribute on this declaration may be aimed, or `None` where
+    /// that is not certain enough to warn about.
+    fn attribute_locations_of(
+        &self,
+        tree: usize,
+        declaration: &SyntaxNode,
+    ) -> Option<Vec<&'static str>> {
+        if declaration.kind() != SyntaxKind::PropertyDeclaration {
+            return attribute_locations(declaration);
+        }
+        Some(if self.has_a_field(tree, declaration) {
+            vec!["field", "property"]
+        } else {
+            vec!["property"]
+        })
+    }
+
+    /// Whether a property has a field an attribute may be aimed at: one with
+    /// an accessor the compiler writes, or one that says `field`. Of the two
+    /// parts of a partial property only the implementing one can.
+    fn has_a_field(&self, tree: usize, declaration: &SyntaxNode) -> bool {
+        let symbols = self.compilation.symbols();
+        let assembly = self.compilation.tree_assembly(tree);
+        let own = self.binder.declared_symbol_at(tree, declaration);
+        // The symbol is declared by the implementing part, and found in the
+        // type under its name: the defining part has none of its own.
+        let name = declaration
+            .child_tokens()
+            .filter(|token| token.kind() == SyntaxKind::IdentifierToken)
+            .last()
+            .filter(|_| has_modifier(declaration, "partial"));
+        let kept = declaration
+            .parent()
+            .and_then(|parent| self.binder.declared_symbol_at(tree, parent))
+            .zip(name)
+            .and_then(|(container, name)| {
+                symbols
+                    .lookup(container, name.value_text())
+                    .iter()
+                    .copied()
+                    .find(|other| {
+                        let other = symbols.get(*other);
+                        other.kind == SymbolKind::Property
+                            && other.modifiers.contains(Modifiers::PARTIAL)
+                            && other.locations.iter().any(|location| {
+                                self.compilation.tree_assembly(location.tree) == assembly
+                            })
+                    })
+            });
+        let property = kept.or(own);
+        if property
+            .and_then(|property| symbols.get(property).as_property())
+            .is_some_and(|detail| detail.backing_field.is_some())
+        {
+            return true;
+        }
+        let implementing = property
+            .filter(|property| Some(*property) != own)
+            .and_then(|property| self.compilation.declaration_node(property))
+            .unwrap_or_else(|| declaration.clone());
+        let Some(accessors) = implementing.child_of_kind(SyntaxKind::AccessorList) else {
+            return false;
+        };
+        let (written, automatic): (Vec<_>, Vec<_>) = accessors.children().partition(|accessor| {
+            accessor.children().any(|part| {
+                matches!(
+                    part.kind(),
+                    SyntaxKind::Block | SyntaxKind::ArrowExpressionClause
+                )
+            })
+        });
+        let in_interface = implementing
+            .parent()
+            .is_some_and(|parent| parent.kind() == SyntaxKind::InterfaceDeclaration);
+        !automatic.is_empty()
+            && !has_modifier(&implementing, "abstract")
+            && !has_modifier(&implementing, "extern")
+            && (!written.is_empty()
+                || !(has_modifier(&implementing, "partial")
+                    || in_interface && !has_modifier(&implementing, "static")))
+    }
+
     /// Every attribute of a file whose class is known: what it is on, which
     /// part of that it is aimed at, its class and its name.
     fn attributes_of(&self, tree: usize) -> Vec<(Attributed, String, SymbolId, SyntaxNode)> {
@@ -718,7 +803,7 @@ impl Checker<'_> {
             let Some(declaration) = list.parent() else {
                 continue;
             };
-            let valid = attribute_locations(declaration);
+            let valid = self.attribute_locations_of(tree, declaration);
             let aimed = list
                 .child_of_kind(SyntaxKind::AttributeTargetSpecifier)
                 .and_then(|specifier| specifier.first_token())
@@ -2415,6 +2500,9 @@ const ATTRIBUTE_LOCATIONS: [&str; 10] = [
 
 /// Where an attribute on this declaration may be aimed, or `None` where
 /// that is not certain enough to warn about.
+///
+/// A property is not among them: whether it has a field takes more than its
+/// declaration to say, which [`Checker::attribute_locations_of`] knows.
 fn attribute_locations(declaration: &SyntaxNode) -> Option<Vec<&'static str>> {
     let has_parameters = || {
         declaration
@@ -2765,7 +2853,7 @@ pub(crate) fn member_display_by(
                 let names: Vec<_> = detail
                     .type_parameters
                     .iter()
-                    .map(|parameter| symbols.get(*parameter).name.clone())
+                    .map(|parameter| show(&Type::TypeParameter(*parameter).substitute(frame)))
                     .collect();
                 format!("<{}>", names.join(", "))
             };
@@ -2863,6 +2951,12 @@ fn modifier_tokens(declaration: &SyntaxNode) -> Vec<rustlyn_syntax::SyntaxToken>
         }
     }
     tokens
+}
+
+fn has_modifier(declaration: &SyntaxNode, word: &str) -> bool {
+    modifier_tokens(declaration)
+        .iter()
+        .any(|token| token.text() == word)
 }
 
 /// What a declaration may be written with, and where Roslyn says it when

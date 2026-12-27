@@ -5,7 +5,8 @@
 //! has one signature, the expression has a *natural* delegate type, and a
 //! conversion to `object`, `Delegate` or `Expression` goes through it.
 
-use super::{BodyBinder, Diagnostics, LambdaProbe};
+use super::lambdas::{function_token, lambda_parameters};
+use super::{BodyBinder, Diagnostics, LambdaProbe, has_its_own_type};
 use crate::bound::{BoundExpression, BoundExpressionKind, ConstantValue};
 use crate::delegates::{DelegateParameter, DelegateSignature};
 use crate::symbol::{Location, Modifiers, RefKind, SymbolId, TypeKind};
@@ -258,55 +259,44 @@ impl BodyBinder<'_> {
     }
 
     /// The best common type of a set of expressions (§12.6.3.16): of the
-    /// types they have — a lambda's and a method group's natural type among
-    /// them — the one every other converts to.
+    /// types they have, the one every other converts to. What a lambda or a
+    /// method group is on its own counts only where nothing else has a type:
+    /// beside a `Func<long>` a `() => 1` is whatever that one is.
     pub(super) fn best_common_type(&mut self, expressions: &[BoundExpression]) -> Option<Type> {
-        // Each type, and whether it is a function type: a lambda's or a
-        // method group's, which converts to any delegate of its signature
-        // and not only to the `Func` or `Action` it stands for on its own.
-        let mut candidates: Vec<(Type, bool)> = Vec::new();
-        for expression in expressions {
-            let (ty, function) = match expression.kind {
-                BoundExpressionKind::UnboundLambda(_) | BoundExpressionKind::MethodGroup { .. } => {
-                    (self.natural_function_type(expression), true)
-                }
-                _ if expression.ty.is_error() || matches!(expression.ty, Type::Null) => {
-                    (None, false)
-                }
-                _ => (Some(expression.ty.clone()), false),
-            };
-            if let Some(ty) = ty
-                && !candidates.iter().any(|(known, _)| *known == ty)
-            {
-                candidates.push((ty, function));
+        let mut candidates: Vec<Type> = Vec::new();
+        for expression in expressions.iter().filter(|one| has_its_own_type(one)) {
+            if !candidates.contains(&expression.ty) {
+                candidates.push(expression.ty.clone());
             }
         }
-        let converts = |from: &(Type, bool), to: &Type| {
-            self.binder.converts_implicitly(&from.0, to)
-                || (from.1
-                    && self.delegate_signature(to).is_some()
-                    && self.delegate_signature(&from.0) == self.delegate_signature(to))
-        };
+        if candidates.is_empty() {
+            for expression in expressions {
+                if let Some(ty) = self.natural_function_type(expression)
+                    && !candidates.contains(&ty)
+                {
+                    candidates.push(ty);
+                }
+            }
+        }
+        let converts = |from: &Type, to: &Type| self.binder.converts_implicitly(from, to);
         // `dynamic` and `object` convert to each other, so neither would win
         // on conversions alone and the first written would be the answer.
         // Every type converts to `dynamic` and `dynamic` is what the runtime
         // binder then sees, so a `dynamic` among them is the best common type.
         if let Some(dynamic) = candidates
             .iter()
-            .find(|candidate| matches!(candidate.0, Type::Dynamic))
+            .find(|candidate| matches!(candidate, Type::Dynamic))
             && candidates
                 .iter()
-                .all(|candidate| candidate.0 == dynamic.0 || converts(candidate, &dynamic.0))
+                .all(|candidate| candidate == dynamic || converts(candidate, dynamic))
         {
             return Some(Type::Dynamic);
         }
-        let mut best: Option<&(Type, bool)> = None;
+        let mut best: Option<&Type> = None;
         for candidate in &candidates {
             best = match best {
                 None => Some(candidate),
-                Some(current)
-                    if converts(current, &candidate.0) && !converts(candidate, &current.0) =>
-                {
+                Some(current) if converts(current, candidate) && !converts(candidate, current) => {
                     Some(candidate)
                 }
                 Some(current) => Some(current),
@@ -317,17 +307,14 @@ impl BodyBinder<'_> {
         candidates
             .iter()
             .all(|candidate| {
-                candidate.0 == best.0
-                    || (converts(candidate, &best.0)
-                        && (candidate.1
-                            || best.1
-                            || !converts(best, &candidate.0)
-                            || self.identical(&candidate.0, &best.0)))
+                candidate == best
+                    || (converts(candidate, best)
+                        && (!converts(best, candidate) || self.identical(candidate, best)))
             })
             .then(|| {
-                candidates.iter().fold(best.0.clone(), |ty, candidate| {
-                    if self.identical(&candidate.0, &ty) {
-                        self.with_dynamic(&ty, &candidate.0)
+                candidates.iter().fold(best.clone(), |ty, candidate| {
+                    if self.identical(candidate, &ty) {
+                        self.with_dynamic(&ty, candidate)
                     } else {
                         ty
                     }
@@ -862,7 +849,14 @@ impl BodyBinder<'_> {
                 }
                 continue;
             }
-            if detail.type_parameters.len() != explicit.len() {
+            // The type in front may say those of an extension block a static
+            // member is in.
+            let said = if explicit.is_empty() && !detail.is_extension {
+                self.block_generics(&detail.type_parameters).len()
+            } else {
+                0
+            };
+            if detail.type_parameters.len() - said != explicit.len() {
                 continue;
             }
             let is_static = self.is_static(*candidate);
@@ -923,6 +917,30 @@ impl BodyBinder<'_> {
         } else {
             members
         };
+        // `Color.M` where `Color` is a value and its type, with a block that
+        // gives the type a static `M` and an extension method `M` that the
+        // value reaches, is neither.
+        if let Some(on) = &receiver_type
+            && let Some(name) = from
+                .iter()
+                .map(|method| symbols.get(*method))
+                .find(|method| {
+                    method
+                        .as_method()
+                        .is_some_and(|detail| detail.extended.is_some() && !detail.is_extension)
+                })
+                .map(|method| method.name.clone())
+            && self
+                .syntax_at(group.span)
+                .and_then(|written| written.children().next())
+                .is_some_and(|left| self.means_a_value_and_a_type(&left))
+            && self
+                .extensions_here(&name)
+                .into_iter()
+                .any(|method| self.extension_takes(method, on))
+        {
+            return None;
+        }
         let mut found: Option<DelegateSignature> = None;
         for candidate in from {
             let arguments =
@@ -1037,11 +1055,16 @@ impl BodyBinder<'_> {
             return Some(explicit.to_vec());
         }
         let receiver = receiver?;
-        let first = detail.parameters.first()?;
-        let mut sink = Diagnostics::new();
-        let taken = self.binder.type_of(*first, &mut sink);
-        let mut inferred = std::collections::HashMap::new();
-        self.infer_into(&taken, receiver, &detail.type_parameters, &mut inferred);
+        let inferred = if detail.extended.is_some() && !detail.is_extension {
+            self.static_block_arguments(method, receiver)?
+        } else {
+            let first = detail.parameters.first()?;
+            let mut sink = Diagnostics::new();
+            let taken = self.binder.type_of(*first, &mut sink);
+            let mut inferred = std::collections::HashMap::new();
+            self.infer_into(&taken, receiver, &detail.type_parameters, &mut inferred);
+            inferred
+        };
         detail
             .type_parameters
             .iter()
@@ -1249,7 +1272,7 @@ impl BodyBinder<'_> {
         let delegate = self.delegate_within(delegate);
         let by_ref = delegate
             .symbol()
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())
+            .and_then(|symbol| symbols.delegate_invoke(symbol))
             .is_some_and(|invoke| {
                 let mut sink = Diagnostics::new();
                 matches!(self.binder.type_of(invoke, &mut sink), Type::ByRef(_))
@@ -1303,7 +1326,7 @@ impl BodyBinder<'_> {
         let Some(invoke) = target
             .symbol()
             .filter(|symbol| symbols.get(*symbol).type_kind() == Some(TypeKind::Delegate))
-            .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())
+            .and_then(|symbol| symbols.delegate_invoke(symbol))
         else {
             return true;
         };
@@ -1475,24 +1498,117 @@ impl BodyBinder<'_> {
         if written == wanted {
             return;
         }
-        let keyword = |kind: RefKind| match kind {
-            RefKind::Ref => "ref",
-            RefKind::Out => "out",
-            RefKind::In => "in",
-            RefKind::None => "",
-        };
         let number = (index + 1).to_string();
         if written == RefKind::None {
             self.report(
                 rustlyn_diagnostics::ErrorCode::ErrBadParamRef,
                 parameter.span(),
-                &[&number, keyword(wanted)],
+                &[&number, ref_keyword(wanted)],
             );
         } else {
             self.report(
                 rustlyn_diagnostics::ErrorCode::ErrBadParamExtraRef,
                 parameter.span(),
-                &[&number, keyword(written)],
+                &[&number, ref_keyword(written)],
+            );
+        }
+    }
+
+    /// Reports a lambda or a method group that is no `target` for what it is
+    /// or takes, on its own or in a tuple: `() => 1` for an `int`, and
+    /// `(string s) => 1` for a `Func<int>`. What a lambda returns, and which
+    /// method of a group is meant, is said where it is converted.
+    pub(super) fn check_function(&mut self, value: &BoundExpression, target: &Type) {
+        use rustlyn_diagnostics::ErrorCode;
+        if target.is_error() {
+            return;
+        }
+        let (what, at, lambda) = match &value.kind {
+            BoundExpressionKind::TupleCreation(values) => {
+                if let Some(wanted) = self.tuple_element_types(target)
+                    && wanted.len() == values.len()
+                {
+                    for (value, wanted) in values.iter().zip(&wanted) {
+                        self.check_function(value, wanted);
+                    }
+                }
+                return;
+            }
+            BoundExpressionKind::UnboundLambda(span) => {
+                let Some(node) = self.syntax_at(*span) else {
+                    return;
+                };
+                (self.described(value), function_token(&node), Some(node))
+            }
+            BoundExpressionKind::MethodGroup { candidates, .. } => {
+                let symbols = self.binder.compilation().symbols();
+                let name = candidates
+                    .first()
+                    .map(|method| symbols.get(*method).name.clone());
+                (name, value.span, None)
+            }
+            _ => return,
+        };
+        let Some(what) = what else {
+            return;
+        };
+        let shown = self.display(target);
+        if !self.is_function_target(target) {
+            if !self.takes_a_function_type(target, lambda.is_some()) {
+                let code = if lambda.is_some() {
+                    ErrorCode::ErrAnonMethToNonDel
+                } else {
+                    ErrorCode::ErrMethGrpToNonDel
+                };
+                self.report(code, at, &[&what, &shown]);
+            } else if self.natural_function_type(value).is_none() {
+                self.report(ErrorCode::ErrCannotInferDelegateType, at, &[]);
+            }
+            return;
+        }
+        let (Some(node), Some((wanted, _))) = (lambda, self.delegate_signature(target)) else {
+            return;
+        };
+        if let Some(count) = self.lambda_arity(node.span())
+            && count != wanted.len()
+        {
+            let delegate = self.delegate_within(target).clone();
+            let delegate = self.display(&delegate);
+            self.report(
+                ErrorCode::ErrBadDelArgCount,
+                at,
+                &[&delegate, &count.to_string()],
+            );
+            return;
+        }
+        let Some(written) = self.written_lambda_parameters(node.span()) else {
+            return;
+        };
+        let wrong: Vec<usize> = (0..written.len())
+            .filter(|index| !self.identical(written[*index].value(), wanted[*index].value()))
+            .collect();
+        if wrong.is_empty() {
+            return;
+        }
+        self.report(ErrorCode::ErrCantConvAnonMethParams, at, &[&what, &shown]);
+        let parameters = lambda_parameters(&node);
+        for index in wrong {
+            let prefix = match ref_keyword(written_ref_kind(&parameters[index])) {
+                "" => String::new(),
+                keyword => format!("{keyword} "),
+            };
+            let (own, asked) = (
+                self.display(written[index].value()),
+                self.display(wanted[index].value()),
+            );
+            let name = parameters[index]
+                .child_tokens()
+                .find(|token| token.kind() == SyntaxKind::IdentifierToken)
+                .map_or(parameters[index].span(), |token| token.span());
+            self.report(
+                ErrorCode::ErrBadParamType,
+                name,
+                &[&(index + 1).to_string(), &prefix, &own, &prefix, &asked],
             );
         }
     }
@@ -1578,6 +1694,15 @@ pub(super) fn written_ref_kind(parameter: &SyntaxNode) -> RefKind {
         }
     }
     kind
+}
+
+const fn ref_keyword(kind: RefKind) -> &'static str {
+    match kind {
+        RefKind::Ref => "ref",
+        RefKind::Out => "out",
+        RefKind::In => "in",
+        RefKind::None => "",
+    }
 }
 
 /// Whether a parameter is written `ref readonly` rather than `in`.

@@ -443,27 +443,51 @@ impl Binder<'_> {
         let Type::TypeParameter(symbol) = ty else {
             return false;
         };
-        let Some(detail) = symbols.get(*symbol).as_type_parameter() else {
+        // An override and an explicit implementation say neither `class` nor
+        // `struct`, and have what the method they stand for says.
+        let mut declared = *symbol;
+        for _ in 0..32 {
+            match self.overridden_type_parameter_mapped(declared) {
+                Some((next, _)) => declared = next,
+                None => break,
+            }
+        }
+        let Some(detail) = symbols.get(declared).as_type_parameter() else {
             return false;
         };
-        if detail.value_type {
+        !detail.value_type
+            && (detail.reference_type || self.constrained_to_a_class(*symbol, &mut Vec::new()))
+    }
+
+    /// Whether a type parameter is constrained to a class: itself, or through
+    /// the type parameters it is constrained to, whose own `class` it does
+    /// not have (§15.2.5). An interface constraint says nothing, since a
+    /// struct can implement one, and neither do the classes structs derive
+    /// from.
+    fn constrained_to_a_class(&self, parameter: SymbolId, seen: &mut Vec<SymbolId>) -> bool {
+        // A circle of constraints is an error, and is reported as one.
+        if seen.contains(&parameter) {
             return false;
         }
-        if detail.reference_type {
-            return true;
-        }
-        if let Some(overridden) = self.overridden_type_parameter(*symbol) {
-            return self.held_by_reference(&Type::TypeParameter(overridden));
-        }
-        // An interface constraint says nothing: a struct can implement one.
-        self.base_types_of(*symbol).iter().any(|base| {
-            base.symbol().is_some_and(|base| {
-                matches!(
-                    symbols.get(base).type_kind(),
-                    Some(TypeKind::Class | TypeKind::Record | TypeKind::Delegate)
-                )
+        seen.push(parameter);
+        let symbols = self.compilation().symbols();
+        self.base_types_of(parameter)
+            .iter()
+            .any(|constraint| match constraint {
+                Type::TypeParameter(inner) => self.constrained_to_a_class(*inner, seen),
+                // What an override has instead of its base's `T`.
+                Type::Array { .. } => true,
+                Type::Named { symbol, .. } => {
+                    matches!(
+                        symbols.get(*symbol).type_kind(),
+                        Some(TypeKind::Class | TypeKind::Record | TypeKind::Delegate)
+                    ) && !matches!(
+                        symbols.qualified_name(*symbol).as_str(),
+                        "System.Object" | "System.ValueType" | "System.Enum"
+                    )
+                }
+                _ => false,
             })
-        })
     }
 
     /// Whether a type parameter is constrained to be a struct, by the

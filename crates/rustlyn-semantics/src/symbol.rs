@@ -1096,6 +1096,16 @@ impl Symbols {
         })
     }
 
+    /// The method a delegate is called through, which holds its signature.
+    /// A type parameter may have its name: `delegate void F<Invoke>()`.
+    #[must_use]
+    pub fn delegate_invoke(&self, delegate: SymbolId) -> Option<SymbolId> {
+        self.lookup(delegate, "Invoke")
+            .iter()
+            .copied()
+            .find(|member| self.get(*member).kind == SymbolKind::Method)
+    }
+
     /// The child namespace of `container` called `name`.
     #[must_use]
     pub fn lookup_namespace(&self, container: SymbolId, name: &str) -> Option<SymbolId> {

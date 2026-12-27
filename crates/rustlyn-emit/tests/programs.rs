@@ -37,6 +37,11 @@ fn find_host() -> Option<PathBuf> {
         let path = PathBuf::from(path);
         return path.exists().then_some(path);
     }
+    let exe = if cfg!(windows) {
+        "dotnet.exe"
+    } else {
+        "dotnet"
+    };
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(root) = std::env::var("DOTNET_ROOT") {
         roots.push(PathBuf::from(root));
@@ -51,7 +56,7 @@ fn find_host() -> Option<PathBuf> {
     // `/opt/homebrew/bin/dotnet`), and the framework is beside the install.
     roots
         .into_iter()
-        .map(|directory| directory.join("dotnet"))
+        .map(|directory| directory.join(exe))
         .find(|candidate| candidate.is_file())
         .map(|candidate| std::fs::canonicalize(&candidate).unwrap_or(candidate))
 }

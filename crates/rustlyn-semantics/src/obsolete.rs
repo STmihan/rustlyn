@@ -934,7 +934,10 @@ fn experimental_on(binder: &Binder<'_>, tree: usize, node: &SyntaxNode) -> Optio
     let compilation = binder.compilation();
     let attribute = experimental_attribute(node)?;
     let bound = crate::body::BodyBinder::bind_attribute(binder, tree, node, &attribute)?;
-    if compilation.symbols().qualified_name(bound.ty.symbol()?) != EXPERIMENTAL_ATTRIBUTE {
+    // One of the code's own with another constructor only has the name.
+    if compilation.symbols().qualified_name(bound.ty.symbol()?) != EXPERIMENTAL_ATTRIBUTE
+        || bound.arguments.len() > 1
+    {
         return None;
     }
     let text = |value: &BoundExpression| match binder.folded(value) {

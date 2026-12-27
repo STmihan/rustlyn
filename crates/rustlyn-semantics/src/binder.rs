@@ -1877,7 +1877,7 @@ impl<'a> Binder<'a> {
     /// the override's: the base class's arguments for its type's
     /// parameters, and the override's own type parameters for the
     /// overridden method's.
-    fn overridden_type_parameter_mapped(
+    pub(crate) fn overridden_type_parameter_mapped(
         &self,
         ty: SymbolId,
     ) -> Option<(SymbolId, std::collections::HashMap<SymbolId, Type>)> {
@@ -2477,6 +2477,10 @@ impl<'a> Binder<'a> {
                     return Type::Error;
                 };
                 let underlying = self.resolve_type(&inner, context, diagnostics);
+                // What does not exist cannot be made nullable either.
+                if underlying.is_error() {
+                    return underlying;
+                }
                 // `string?` is the same type with an annotation this compiler
                 // does not track; `int?` is a different type. `T?` is the
                 // annotation unless `T` is known to be a value type, and

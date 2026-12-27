@@ -188,6 +188,11 @@ error_codes! {
     // under the id the attribute gives.
     WrnExperimental = 9204, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.";
     WrnExperimentalWithMessage = 9268, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates: '{1}'. Suppress this diagnostic to proceed.";
+    ErrMethGrpToNonDel = 428, Error, "Cannot convert method group '{0}' to non-delegate type '{1}'. Did you intend to invoke the method?";
+    ErrAnonMethToNonDel = 1660, Error, "Cannot convert {0} to type '{1}' because it is not a delegate type";
+    ErrBadDelArgCount = 1593, Error, "Delegate '{0}' does not take {1} arguments";
+    ErrCantConvAnonMethParams = 1661, Error, "Cannot convert {0} to type '{1}' because the parameter types do not match the delegate parameter types";
+    ErrBadParamType = 1678, Error, "Parameter {0} is declared as type '{1}{2}' but should be '{3}{4}'";
     ErrBadRetType = 407, Error, "'{1} {0}' has the wrong return type";
     ErrCantConvAsyncAnonFuncReturns = 4010, Error, "Cannot convert async {0} to delegate type '{1}'. An async {0} may return void, Task or Task<T>, none of which are convertible to '{1}'.";
     ErrAnonymousReturnExpected = 1643, Error, "Not all code paths return a value in lambda expression of type '{0}'";

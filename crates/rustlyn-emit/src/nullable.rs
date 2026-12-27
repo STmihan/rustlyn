@@ -1014,11 +1014,7 @@ impl Emitter<'_> {
             {
                 let returns_of_invoke = || {
                     symbols
-                        .get(ty)
-                        .members
-                        .iter()
-                        .copied()
-                        .find(|member| symbols.get(*member).name == "Invoke")
+                        .delegate_invoke(ty)
                         .map(|invoke| self.symbol_flags(invoke))
                         .unwrap_or_default()
                 };
@@ -1223,12 +1219,7 @@ impl Emitter<'_> {
             return None;
         };
         let symbols = self.compilation.symbols();
-        let invoke = symbols
-            .get(*symbol)
-            .members
-            .iter()
-            .copied()
-            .find(|member| symbols.get(*member).name == "Invoke")?;
+        let invoke = symbols.delegate_invoke(*symbol)?;
         let invoke_parameters = symbols.get(invoke).as_method()?.parameters.clone();
         if type_arguments.is_empty() {
             // Its own declaration says what its parameters are.

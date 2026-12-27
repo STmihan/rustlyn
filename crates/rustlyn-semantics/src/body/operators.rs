@@ -132,6 +132,17 @@ impl BodyBinder<'_> {
         })
     }
 
+    /// Whether an error has been reported in the code at `span`: what does
+    /// not hold of it only because of that is not said as well.
+    pub(super) fn wrong_within(&self, span: TextSpan) -> bool {
+        self.body.diagnostics.iter().any(|(tree, diagnostic)| {
+            *tree == self.tree
+                && diagnostic.is_error()
+                && span.start() <= diagnostic.span().start()
+                && diagnostic.span().end() <= span.end()
+        })
+    }
+
     /// CS0221: a constant cast to an integral type it does not fit, outside
     /// `unchecked`. Constants are checked whatever `/checked` says: only an
     /// `unchecked` around the cast lets `(int)2147483648L` wrap.
