@@ -294,15 +294,7 @@ fn simplify_inner(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>, finalize: bool) 
     drop_ref_unpins(typer, stmts);
     if finalize {
         name_clones(stmts);
-        let mut written = HashMap::new();
-        for stmt in stmts.iter() {
-            stmt.walk_exprs(&mut |e| {
-                if let Expr::Assign(target, _) = e {
-                    *written.entry(format!("{target:?}")).or_insert(0usize) += 1;
-                }
-            });
-        }
-        drop_receiver_copies(stmts, &written, &mut HashMap::new());
+        crate::receivers::settle_copies(typer, stmts);
         unwrap_nullable_news(typer.ctx.resolver, stmts);
     }
     crate::fit::fit_types(typer, stmts);
@@ -2934,7 +2926,7 @@ fn slot_of(expr: &Expr) -> Option<u32> {
     }
 }
 
-fn assignment(stmt: &Stmt) -> Option<(&Expr, &Expr)> {
+pub(crate) fn assignment(stmt: &Stmt) -> Option<(&Expr, &Expr)> {
     match stmt {
         Stmt::Expr(Expr::Assign(target, value)) => Some((target, value)),
         _ => None,
@@ -3065,79 +3057,6 @@ fn default_of(ty: &TypeSig) -> Expr {
     }
 }
 
-/// Drops the copy C# makes of the receiver of a compound assignment through a
-/// type parameter, in case it is a class: `ref T r = ref x; if (default(T) ==
-/// null) { T copy = r; r = ref copy; }`. No source can say it, the copy's
-/// scope being the `if`; and it tells nothing where `x` is set only once.
-fn drop_receiver_copies(
-    stmts: &mut Vec<Stmt>,
-    written: &HashMap<String, usize>,
-    referred: &mut HashMap<String, bool>,
-) {
-    let is_variable = |e: &Expr| matches!(e, Expr::Local(_) | Expr::Slot(_));
-    // Whether what a reference is bound to keeps the value it has.
-    let steady = |value: &Expr, referred: &HashMap<String, bool>| {
-        let place = match value {
-            Expr::Unary(UnOp::AddressOf, place) => place.as_ref(),
-            other => other,
-        };
-        let key = format!("{place:?}");
-        match referred.get(&key) {
-            Some(known) => *known,
-            None => match place {
-                Expr::Local(_) | Expr::Slot(_) => written.get(&key).copied().unwrap_or(0) <= 1,
-                Expr::Arg(_) => !written.contains_key(&key),
-                _ => false,
-            },
-        }
-    };
-    let mut index = 0;
-    while index < stmts.len() {
-        if let Some((reference, value)) = assignment(&stmts[index])
-            && is_variable(reference)
-            && (matches!(value, Expr::Unary(UnOp::AddressOf, _))
-                || referred.contains_key(&format!("{value:?}")))
-        {
-            let holds = steady(value, referred);
-            referred
-                .entry(format!("{reference:?}"))
-                .and_modify(|known| *known &= holds)
-                .or_insert(holds);
-        }
-        let dropped = if let Stmt::If {
-            condition: Expr::Compare {
-                op: Cmp::Eq, right, ..
-            },
-            then,
-            otherwise,
-        } = &stmts[index]
-            && **right == Expr::Null
-            && otherwise.is_empty()
-            && let [copy, bind] = then.as_slice()
-            && let (Some((held, read)), Some((reference, Expr::Unary(UnOp::AddressOf, bound)))) =
-                (assignment(copy), assignment(bind))
-            && is_variable(held)
-            && **bound == *held
-            && read.is_pure()
-        {
-            referred
-                .get(&format!("{reference:?}"))
-                .copied()
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if dropped {
-            stmts.remove(index);
-            continue;
-        }
-        for block in stmts[index].blocks_mut() {
-            drop_receiver_copies(block, written, referred);
-        }
-        index += 1;
-    }
-}
-
 /// A record copied with nothing changed is `r with { }`: the method that
 /// copies it has a name C# cannot say.
 fn name_clones(stmts: &mut [Stmt]) {
@@ -3206,12 +3125,7 @@ fn fold_object_initializers(typer: &Typer<'_, '_>, stmts: &mut Vec<Stmt>) -> boo
                     .iter()
                     .all(|arg| arg.count(&|e| slot_of(e) == Some(slot)) == 0)
             {
-                let element = if args.len() == 1 {
-                    args[0].clone()
-                } else {
-                    Expr::Tuple(args.clone())
-                };
-                members.push((String::new(), element));
+                members.push(crate::ir::collection_element(args.clone()));
                 at += 1;
                 continue;
             }
@@ -5495,7 +5409,7 @@ fn head_exprs_mut(stmt: &mut Stmt) -> Vec<&mut Expr> {
 
 /// Whether the first thing the statement evaluates that could have a side
 /// effect, in C# evaluation order, is the matching sub-expression.
-fn first_evaluated(stmt: &Stmt, matches: &dyn Fn(&Expr) -> bool) -> bool {
+pub(crate) fn first_evaluated(stmt: &Stmt, matches: &dyn Fn(&Expr) -> bool) -> bool {
     let Some(head) = head_exprs(stmt).into_iter().next() else {
         return false;
     };
@@ -5651,7 +5565,7 @@ fn evaluation_order<'e>(expr: &'e Expr, out: &mut Vec<&'e Expr>) {
 }
 
 /// Replaces the matching sub-expression in the statement's own expressions.
-fn replace_in_stmt_head(stmt: &mut Stmt, matches: &dyn Fn(&Expr) -> bool, with: &Expr) {
+pub(crate) fn replace_in_stmt_head(stmt: &mut Stmt, matches: &dyn Fn(&Expr) -> bool, with: &Expr) {
     for expr in head_exprs_mut(stmt) {
         expr.map(&mut |e| {
             if matches(e) {
@@ -8142,16 +8056,26 @@ fn rewrite_expr(typer: &Typer<'_, '_>, resolver: Resolver<'_>, expr: &mut Expr) 
     }
     // Trailing arguments that repeat the parameter's default were not
     // written in the source.
-    if let Expr::Call { method, args, .. } = expr
-        && !method.param_defaults.is_empty()
+    if let Expr::Call {
+        method,
+        receiver,
+        args,
+    } = expr
+        && method.param_defaults.iter().any(Option::is_some)
         // Fewer arguments could name another overload: `this()`, itself.
         && !resolver.has_overloads(method)
     {
+        let receiver = match receiver.as_deref() {
+            Some(Expr::MaybeNull(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let defaults = match receiver.and_then(|receiver| typer.type_of(receiver)) {
+            Some(ty) if !method.is_constructor() => resolver.defaults_through(&ty, method),
+            _ => method.param_defaults.clone(),
+        };
         while let (Some(last), Some(Some(default))) = (
             args.last(),
-            args.len()
-                .checked_sub(1)
-                .and_then(|at| method.param_defaults.get(at)),
+            args.len().checked_sub(1).and_then(|at| defaults.get(at)),
         ) {
             let same = match (last, default) {
                 (Expr::Int(a), crate::names::Constant::Int(b)) => a == b,

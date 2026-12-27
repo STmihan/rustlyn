@@ -31,6 +31,7 @@ pub mod machines;
 pub mod members;
 pub mod names;
 pub mod print;
+pub mod receivers;
 pub mod simplify;
 pub mod stack;
 pub mod structure;

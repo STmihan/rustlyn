@@ -146,6 +146,31 @@ fn roundtrip(source: &str, filter: Option<&str>) -> Option<String> {
     Some(text)
 }
 
+/// Compiles what the decompiler wrote, which has to be C# without errors.
+fn compiles_again(text: &str) {
+    let Some(bytes) = references() else {
+        return;
+    };
+    let images: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let compilation = Compilation::create_with_references(
+        vec![parse(SourceText::new("Program.cs", text))],
+        &images,
+    );
+    let errors: Vec<String> = compilation
+        .source_diagnostics()
+        .into_iter()
+        .chain(
+            compilation
+                .semantic_diagnostics()
+                .iter()
+                .filter(|entry| entry.diagnostic.is_error()),
+        )
+        .map(|entry| compilation.render(entry))
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}\n{text}");
+    rustlyn_emit::emit(&compilation, "Program").unwrap_or_else(|error| panic!("{error}\n{text}"));
+}
+
 /// Asserts that every snippet occurs in the text, in order.
 fn expect(text: &str, snippets: &[&str]) {
     let mut at = 0;
@@ -1398,4 +1423,339 @@ fn a_store_through_a_reference_stays_and_no_zero_is_made_up() {
         ],
     );
     assert!(!text.contains("factor = default"), "{text}");
+}
+
+/// `Changed(null)` is no `Changed()` where the parameter is
+/// `[CallerMemberName]`, and `derived.Say(1)` is no `derived.Say()` where the
+/// override has another default. A default that is one stays unwritten.
+#[test]
+fn an_argument_a_shorter_call_would_not_give_is_written() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Runtime.CompilerServices;
+
+class Model
+{
+    public void Changed([CallerMemberName] string name = null) => Console.WriteLine(name);
+    public void Line(int a = 0, [CallerLineNumber] int line = 0, int b = 0) => Console.WriteLine(line);
+    public static void Checked(object o, [CallerArgumentExpression("o")] string text = null) => Console.WriteLine(text);
+    public void Plain(int a = 0, string name = null) => Console.WriteLine(name);
+    public void All()
+    {
+        Changed(null);
+        Line(0, 0, 0);
+        Checked(this, null);
+        Plain(0, null);
+        ArgumentNullException.ThrowIfNull(this, null);
+    }
+}
+
+class Base
+{
+    public virtual void Say(int n = 1) => Console.WriteLine(n);
+    public virtual void Name(string name = null) => Console.WriteLine(name);
+}
+
+class Derived : Base
+{
+    public override void Say(int n = 2) => Console.WriteLine(n);
+    public override void Name([CallerMemberName] string name = null) => Console.WriteLine(name);
+}
+
+class Program
+{
+    static void Speak(Base b, Derived d)
+    {
+        b.Say(1);
+        b.Say(2);
+        b.Name(null);
+        d.Say(1);
+        d.Say(2);
+        d.Name(null);
+    }
+    static void Main() { }
+}"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "Changed(null);",
+            "Line(0, 0);",
+            "Checked(this, null);",
+            "Plain();",
+            "ArgumentNullException.ThrowIfNull(this, null);",
+            "b.Say();",
+            "b.Say(2);",
+            "b.Name();",
+            "d.Say(1);",
+            "d.Say();",
+            "d.Name(null);",
+        ],
+    );
+    compiles_again(&text);
+}
+
+/// A receiver of a type parameter's type is copied first, in case it is a
+/// class and something sets the variable meanwhile; where nothing does, the
+/// copy is not told of.
+#[test]
+fn a_receiver_replaced_while_it_is_assigned_to_is_kept() {
+    let Some(text) = roundtrip(
+        r"
+using System;
+
+interface IMove { int At { get; set; } int this[int i] { get; set; } void Go(int n); }
+
+class Program
+{
+    static int Swap<T>(ref T item, T other) { item = other; return 1; }
+    static void Passed<T>(T item, T other) where T : IMove { item[Swap(ref item, other)]++; }
+    static void Aliased<T>(T item, T other) where T : IMove
+    {
+        ref T alias = ref item;
+        item.At += Swap(ref alias, other);
+    }
+    static void Captured<T>(T item, T other) where T : IMove
+    {
+        Func<int> swap = () => Swap(ref item, other);
+        item.At += swap();
+    }
+    static void Referred<T>(ref T given, T other) where T : IMove { given.At += Swap(ref given, other); }
+    static void Called<T>(T item, T other) where T : IMove { item.Go(Swap(ref item, other)); }
+    static void Steady<T>(T item, int n) where T : IMove { item.At += n; }
+    static void Main() { }
+}",
+        None,
+    ) else {
+        return;
+    };
+    let copied = |place: &str| format!("= ref ((default(T) == null) ? ref val2 : ref {place});");
+    expect(
+        &text,
+        &[
+            "void Passed<T>",
+            "T val2 = item;",
+            &copied("item"),
+            "void Aliased<T>",
+            "T val3 = item;",
+            "= ref ((default(T) == null) ? ref val3 : ref item);",
+            "void Captured<T>",
+            "T val2 = item;",
+            &copied("item"),
+            "void Referred<T>",
+            "T val2 = given;",
+            &copied("given"),
+            "void Called<T>",
+            "item.Go(Swap(ref item, other));",
+            "void Steady<T>",
+            "ref T val = ref item;",
+        ],
+    );
+    compiles_again(&text);
+}
+
+/// Nothing but its name reaches a parameter of a primary constructor: a
+/// variable beside it goes by another. A field is reached through `this`.
+#[test]
+fn no_variable_takes_the_name_of_a_captured_parameter() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Collections.Generic;
+
+class Locked(object gate)
+{
+    public void Run() { lock (gate) { Console.WriteLine("in " + gate); } }
+}
+
+class Copied(string name, int num)
+{
+    public string Run() { var copy = name; name = "changed"; return copy + name; }
+    public IEnumerable<int> Each() { Func<int, int> f = num => num * 2; yield return f(num); }
+}
+
+class Plain
+{
+    string name = "p";
+    public string Run() { var copy = name; name = "changed"; return copy + name; }
+}
+
+class Program
+{
+    static void Main() { }
+}"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "object gate2 = gate;",
+            "lock (gate2)",
+            "string name2 = name;",
+            "name = \"changed\";",
+            "(int num2) => num2 * 2",
+            "string name = this.name;",
+        ],
+    );
+    assert!(!text.contains("this.gate"), "{text}");
+    compiles_again(&text);
+}
+
+/// The elements of a tuple past the seventh are in another, which only the
+/// compiler has to know; and one given to `Add` is one argument.
+#[test]
+fn a_tuple_of_more_than_seven_is_one_tuple() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Collections.Generic;
+
+class Program
+{
+    static object Boxed() => ('c', true, 3, 4, 5, 6, 7, false);
+    static object Chosen(bool b, string s) => (b ? 'x' : 'y', s == null);
+    static int Last((int, int, int, int, int, int, int, int, int) t) => t.Item9 + t.Rest.Item1;
+    static ValueTuple<int, int, int, int, int, int, int, T> Odd<T>(T rest) where T : struct
+        => new ValueTuple<int, int, int, int, int, int, int, T>(1, 2, 3, 4, 5, 6, 7, rest);
+    static (int, int, int, int, int, int, int, int) Given(ValueTuple<int> rest)
+        => new ValueTuple<int, int, int, int, int, int, int, ValueTuple<int>>(1, 2, 3, 4, 5, 6, 7, rest);
+
+    static void Main()
+    {
+        var eight = (1, 2, 3, 4, 5, 6, 7, 8);
+        eight.Item8 = 9;
+        Console.WriteLine(eight);
+        Console.WriteLine(Odd(5L).Rest);
+        var many = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, "x");
+        Console.WriteLine(many.Item15);
+        Console.WriteLine(many);
+        var pairs = new List<(int, int)> { (1, 2) };
+        var map = new Dictionary<int, (int, int)> { { 1, (2, 3) } };
+        Console.WriteLine(pairs.Count + map.Count);
+    }
+}"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "return ('c', true, 3, 4, 5, 6, 7, false);",
+            "return (b ? 'x' : 'y', s == null);",
+            "return t.Item9 + t.Item8;",
+            "return new ValueTuple<int, int, int, int, int, int, int, T>(1, 2, 3, 4, 5, 6, 7, rest);",
+            "return new System.ValueTuple<int, int, int, int, int, int, int, ValueTuple<int>>(1, 2, 3, 4, 5, 6, 7, rest);",
+            "= (1, 2, 3, 4, 5, 6, 7, 8);",
+            ".Item8 = 9;",
+            "Odd(5L).Rest",
+            "9, 10, 11, 12, 13, 14, \"x\");",
+            ".Item15);",
+            "new List<(int, int)> { (1, 2) }",
+            "new Dictionary<int, (int, int)> { { 1, (2, 3) } }",
+        ],
+    );
+    compiles_again(&text);
+}
+
+/// A lambda has no type of its own to call a member of, nor does an `object`
+/// it is given for say which delegate it was made.
+#[test]
+fn a_lambda_is_said_to_be_of_its_type_where_nothing_else_says_it() {
+    let Some(text) = roundtrip(
+        r#"
+using System;
+using System.Linq.Expressions;
+
+delegate int Step(int n);
+
+static class Extensions
+{
+    public static string Show<A, R>(this Expression<Func<A, R>> e) => e.ToString();
+    public static int Twice(this Func<int, int> f, int n) => f(f(n));
+    public static string Kind(this Delegate d) => d.GetType().Name;
+}
+
+class Program
+{
+    static void Boxed(object o) => Console.WriteLine(o);
+    static T Same<T>(T value) => value;
+    static int Call(Step step) => step(1);
+
+    static void Main()
+    {
+        Console.WriteLine(((Expression<Func<int, int>>)(a => a + 1)).Show());
+        Console.WriteLine(((Func<int, int>)(a => a + 2)).Twice(1));
+        Console.WriteLine(((Step)(a => a + 3)).Kind());
+        Console.WriteLine(((Func<int, int>)(a => a + 4)) + "!");
+        Boxed((Step)(a => a + 5));
+        Console.WriteLine(Same((Step)(a => a + 6)));
+        Console.WriteLine(Call(a => a + 7));
+        Step step = a => a + 8;
+        Console.WriteLine(step(1) + step(2));
+    }
+}"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "((Expression<Func<int, int>>)((int a) => a + 1)).Show()",
+            "((Func<int, int>)((int a) => a + 2)).Twice(1)",
+            "((Step)((int a) => a + 3)).Kind()",
+            "((Func<int, int>)((int a) => a + 4)) + \"!\"",
+            "Boxed((Step)((int a) => a + 5))",
+            "Same<Step>((int a) => a + 6)",
+            "Call((int a) => a + 7)",
+            "Step step = (int a) => a + 8;",
+        ],
+    );
+    compiles_again(&text);
+}
+
+/// The same of an assembly Roslyn made: its copy of a receiver has an `else`,
+/// and it calls a tuple's constructor on the variable the tuple goes into.
+#[test]
+fn what_roslyn_calls_members_on_can_be_compiled() {
+    let Some(references) = references() else {
+        println!("note: skipped; no .NET shared framework was found");
+        return;
+    };
+    let images: Vec<&[u8]> = references.iter().map(Vec::as_slice).collect();
+    let path = format!(
+        "{}/tests/fixtures/roslyn_receivers.dll",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let bytes = std::fs::read(path).expect("fixture");
+    let text =
+        decompile_with_references(&bytes, &images, None, &Options::default()).expect("readable");
+    expect(
+        &text,
+        &[
+            "void Replaced<T>",
+            "ref T val3 = ref item;",
+            "T val2 = val3;",
+            "ref T val = ref ((default(T) == null) ? ref val2 : ref val3);",
+            "void Kept<T>",
+            "ref T val2 = ref item;",
+            "ref T val = ref val2;",
+            // Given a shorter-lived reference than the one it starts with.
+            "void Again<T>",
+            "scoped ref T val3 = ref item;",
+            "val3 = ref ((default(T) == null) ? ref val2 : ref val);",
+            "((Func<int, int>)((int n) => n * 3)).Twice(2)",
+            "((Step)((int n) => n * 3)).Kind()",
+            "= (n, 2, 3, 4, 5, 6, 7, 8);",
+            "valueTuple.Item8 += valueTuple.Item1;",
+        ],
+    );
+    assert!(!text.contains("Unsafe.NullRef"), "{text}");
 }
