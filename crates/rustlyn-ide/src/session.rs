@@ -412,6 +412,13 @@ impl Session {
         self.read_generated_code(OnDisk::Trusted);
     }
 
+    /// Reads the generated code on disk only where it is of the sources as
+    /// they are, as a session does unless told otherwise: for a host that
+    /// can no longer run the generators.
+    pub fn check_generated_code(&self) {
+        self.read_generated_code(OnDisk::Checked);
+    }
+
     /// Reads no generated code from disk from now on: the session's own
     /// generators write for every assembly. For a host that wants the same
     /// compilation whoever ran generators in the project before, and when.
@@ -1147,9 +1154,6 @@ impl Session {
     /// it was last written or read. `Ok(false)` when there was nothing to
     /// write: no compilation, no cache directory, or no change.
     ///
-    /// The file is written beside its place and renamed into it, so a
-    /// process that dies halfway leaves the old snapshot, not half a new one.
-    ///
     /// # Errors
     ///
     /// Fails when the file cannot be written.
@@ -1163,25 +1167,30 @@ impl Session {
         {
             return Ok(false);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        remove_abandoned(&path);
-        let partial = path.with_extension(format!("{}.partial", std::process::id()));
-        let written = std::fs::File::create(&partial)
-            .and_then(|mut file| semantic.write_to(&mut file))
-            .and_then(|()| std::fs::rename(&partial, &path));
+        let written = crate::kept::write(&path, |file| {
+            std::io::Write::write_all(file, &self.snapshot_owner())?;
+            semantic.write_to(file)
+        });
         if written.is_err() {
-            let _ = std::fs::remove_file(&partial);
             self.unsaved
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         written.map(|()| true)
     }
 
+    /// What the file of the compilation starts with: the folder it is of. A
+    /// project copied or renamed with what was kept about it has the
+    /// compilation of the other folder, which knows none of its files.
+    fn snapshot_owner(&self) -> Vec<u8> {
+        let mut owner = crate::wire::Writer::new();
+        owner.str(&crate::generated_code::key(&self.root));
+        owner.finish()
+    }
+
     /// Reads the compilation the last run wrote, and installs it — unless
     /// there is a compilation already, which is newer. `None` when there is
-    /// nothing to read, or it is from another build, or damaged.
+    /// nothing to read, or it is from another build, of another folder, or
+    /// damaged.
     ///
     /// What is read may be out of date: files may have changed since. It
     /// answers straight away all the same, and the next [`Self::compile`]
@@ -1194,7 +1203,13 @@ impl Session {
         }
         let mut file = std::fs::File::open(self.snapshot_path()?).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        let semantic = Semantic::read_from(&mut file, len)?;
+        let owner = self.snapshot_owner();
+        let mut found = vec![0; owner.len()];
+        std::io::Read::read_exact(&mut file, &mut found).ok()?;
+        if found != owner {
+            return None;
+        }
+        let semantic = Semantic::read_from(&mut file, len - owner.len())?;
         let compiled = Compiled {
             kind: semantic.project().kind,
             projects: semantic.project().projects,
@@ -2185,30 +2200,6 @@ fn read_source_with_stamp(path: &Path) -> Option<((u64, u128), String)> {
     Some((stamp, crate::document::decode_source(&bytes)))
 }
 
-/// Removes what processes that ended while they wrote `file` left beside it:
-/// partial copies nothing has been written to for longer than the pauses of
-/// a process still writing one.
-fn remove_abandoned(file: &Path) {
-    const ABANDONED: std::time::Duration = std::time::Duration::from_secs(60);
-    let (Some(folder), Some(stem)) = (file.parent(), file.file_stem()) else {
-        return;
-    };
-    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let is_partial = path.extension().is_some_and(|end| end == "partial")
-            && path
-                .file_stem()
-                .is_some_and(|name| Path::new(name).file_stem() == Some(stem));
-        let is_old = || {
-            let modified = entry.metadata().and_then(|metadata| metadata.modified());
-            modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > ABANDONED))
-        };
-        if is_partial && is_old() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 /// Collects `(len, modified_ns)` stamps for `paths` in parallel by reading
 /// each shared parent directory once (on Windows NTFS, `DirEntry::metadata()`
 /// comes from `WIN32_FIND_DATAW` with no per-file `stat` syscall), falling
@@ -2718,29 +2709,6 @@ mod tests {
     }
 
     #[test]
-    fn a_partial_copy_is_removed_once_nobody_writes_it() {
-        let dir = TempDir::new("abandoned");
-        let file = dir.0.join("compilation.bin");
-        let [old, new, other] = [
-            "compilation.1.partial",
-            "compilation.2.partial",
-            "other.3.partial",
-        ]
-        .map(|name| dir.write(name, "half"));
-        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        for path in [&old, &other] {
-            std::fs::File::options()
-                .write(true)
-                .open(path)
-                .and_then(|file| file.set_modified(hour_ago))
-                .expect("the time is set");
-        }
-        remove_abandoned(&file);
-        assert!(!old.exists());
-        assert!(new.exists() && other.exists());
-    }
-
-    #[test]
     fn an_assembly_that_is_not_one_is_refused_with_a_reason() {
         let dir = TempDir::new("notdll");
         let path = dir.write("fake.dll", "this is not a PE image");
@@ -2951,6 +2919,83 @@ mod tests {
             second.load_compilation().is_none(),
             "a compilation in hand is not replaced"
         );
+    }
+
+    #[test]
+    fn a_snapshot_that_is_damaged_or_of_another_folder_is_not_read() {
+        let dir = TempDir::new("damaged");
+        let cache = dir.0.join("one/.cache");
+        let paths = vec![
+            dir.write("one/A.cs", "class A { }"),
+            dir.write("one/B.cs", "class B { }"),
+        ];
+        let one = dir.0.join("one");
+        let session =
+            |root: &Path, cache: &Path| Session::new(root, Some(cache.to_path_buf()), Vec::new());
+        let first = session(&one, &cache);
+        first.compile(&paths);
+        assert_eq!(first.save_compilation().ok(), Some(true));
+        assert!(cache.join(".gitignore").is_file());
+        assert!(session(&one, &cache).load_compilation().is_some());
+
+        let file = cache.join("compilation.bin");
+        let bytes = std::fs::read(&file).expect("there");
+        for at in (0..bytes.len()).step_by(bytes.len() / 60) {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 4;
+            std::fs::write(&file, damaged).expect("written");
+            assert!(session(&one, &cache).load_compilation().is_none(), "{at}");
+        }
+        std::fs::write(&file, &bytes).expect("written");
+        assert!(session(&one, &cache).load_compilation().is_some());
+
+        dir.write("two/A.cs", "class A { }");
+        assert!(
+            session(&dir.0.join("two"), &cache)
+                .load_compilation()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_file_added_or_moved_among_the_others_is_where_it_would_be_from_nothing() {
+        let dir = TempDir::new("order");
+        let twice = "class Twice { }";
+        let paths: Vec<PathBuf> = ["A.cs", "B.cs", "C.cs", "D.cs"]
+            .into_iter()
+            .map(|name| dir.write(name, if name == "D.cs" { "class D { }" } else { twice }))
+            .collect();
+        let of = |order: &[usize]| -> Vec<PathBuf> {
+            order.iter().map(|at| paths[*at].clone()).collect()
+        };
+        let session = Session::new(&dir.0, None, Vec::new());
+        // The file of each error, and how many files were taken in anew.
+        let compile = |session: &Session, order: &[usize]| {
+            assert!(!session.compile(&of(order)).unchanged);
+            let semantic = session.semantic().expect("compiled");
+            let wrong: Vec<PathBuf> = semantic
+                .compilation()
+                .source_diagnostics()
+                .iter()
+                .filter_map(|entry| semantic.path_of(entry.tree).map(Path::to_path_buf))
+                .collect();
+            (wrong, semantic.edited_files())
+        };
+        assert_eq!(compile(&session, &[1, 3]), (of(&[]), None));
+        assert_eq!(compile(&session, &[1, 2, 3]), (of(&[2]), Some(1)));
+        assert_eq!(compile(&session, &[0, 1, 2, 3]), (of(&[1, 2]), Some(1)));
+        // One goes behind others when another is edited: the build has it in
+        // its own list now.
+        dir.write("D.cs", "class D { int _x; }");
+        assert_eq!(compile(&session, &[1, 2, 0, 3]).0, of(&[2, 0]));
+        assert!(
+            session
+                .semantic()
+                .expect("compiled")
+                .edited_files()
+                .is_some()
+        );
+        assert_eq!(compile(&session, &[2, 3]).0, of(&[]));
     }
 
     #[test]

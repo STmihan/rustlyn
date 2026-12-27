@@ -50,7 +50,7 @@ pub fn prepare_call_hierarchy(
             serde_json::to_value(vec![lsp_item])
                 .map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },
@@ -177,7 +177,7 @@ pub fn prepare_type_hierarchy(
             serde_json::to_value(vec![lsp_item])
                 .map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },

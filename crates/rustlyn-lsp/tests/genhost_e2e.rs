@@ -312,7 +312,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         Some(&missing),
         Duration::from_secs(60),
         None,
-        || {},
+        |_| {},
     );
     assert!(
         none.is_none(),
@@ -379,7 +379,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         None,
         Duration::from_millis(250),
         None,
-        move || {
+        move |_| {
             hits_cb.fetch_add(1, Ordering::SeqCst);
         },
     )
@@ -442,7 +442,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         None,
         Duration::from_secs(60),
         None,
-        move || {
+        move |_| {
             warm_cb.fetch_add(1, Ordering::SeqCst);
         },
     )
@@ -468,7 +468,7 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
         None,
         Duration::from_secs(60),
         None,
-        || {},
+        |_| {},
     )
     .expect("supervisor");
     handle.startup_check();
@@ -485,6 +485,20 @@ fn supervisor_stamp_caching_idle_unload_and_missing_binary_fallback() {
     );
     handle.notify_files_changed(vec![baz], false);
     wait_for(|| bar.with_file_name("Baz.AutoTag.g.cs").is_file());
+
+    // Two change and one is reported: the stamp is of both.
+    dir.write(
+        "Assets/New/Bar.cs",
+        "[AutoTag]\npublic partial class Unsaid { }\n",
+    );
+    let baz = dir.write(
+        "Assets/New/Baz.cs",
+        "[AutoTag]\npublic partial class Said { }\n",
+    );
+    handle.notify_files_changed(vec![baz], false);
+    wait_for(|| bar.with_file_name("Said.AutoTag.g.cs").is_file());
+    wait_for(|| bar.with_file_name("Unsaid.AutoTag.g.cs").is_file());
+    wait_for(|| !bar.exists());
     let fresh = || {
         let assembly = &generated_code::assemblies(&dir.0)[0];
         let folder = generated_code::folder(&dir.0).join(&assembly.name);
@@ -575,7 +589,7 @@ fn a_generator_of_the_solution_runs_for_the_projects_that_reference_it() {
         None,
         Duration::from_secs(60),
         None,
-        || {},
+        |_| {},
     )
     .expect("supervisor");
     handle.startup_check();

@@ -44,6 +44,7 @@ pub mod generators;
 pub mod highlight;
 pub mod hot;
 pub mod index;
+mod kept;
 mod msbuild;
 pub mod navigate;
 pub mod outline;

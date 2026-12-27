@@ -393,7 +393,7 @@ impl Cache {
     fn read_from_disk<T: Cacheable>(&self, key: &Key, print: Fingerprint) -> Option<T> {
         let file = self.file_for(key, print, T::VERSION)?;
         let bytes = std::fs::read(file).ok()?;
-        let mut reader = Reader::new(&bytes);
+        let mut reader = Reader::new(crate::kept::whole(&bytes)?);
         // The length the entry was computed from is written first: a hash
         // collision would otherwise hand back another file's answer.
         if reader.u64()? != print.stamp.len {
@@ -406,19 +406,29 @@ impl Cache {
         let Some(file) = self.file_for(key, print, T::VERSION) else {
             return;
         };
-        let Some(parent) = file.parent() else { return };
-        if std::fs::create_dir_all(parent).is_err() {
+        let (Some(parent), Some(directory)) = (file.parent(), &self.directory) else {
+            return;
+        };
+        if !parent.is_dir()
+            && (crate::kept::make_folder(directory).is_err()
+                || std::fs::create_dir_all(parent).is_err())
+        {
             return;
         }
         let mut writer = Writer::new();
         writer.u64(print.stamp.len);
         value.encode(&mut writer);
+        let mut bytes = Vec::new();
+        let mut summed = crate::kept::Summed::new(&mut bytes);
+        if io::Write::write_all(&mut summed, &writer.finish()).is_err() || summed.finish().is_err()
+        {
+            return;
+        }
 
         // Written beside the real name and renamed over it: a reader must
         // never see half a file, and two processes may be writing at once.
         let temporary = file.with_extension(format!("tmp{}", std::process::id()));
-        if std::fs::write(&temporary, writer.finish()).is_ok()
-            && std::fs::rename(&temporary, &file).is_err()
+        if std::fs::write(&temporary, bytes).is_ok() && std::fs::rename(&temporary, &file).is_err()
         {
             let _ = std::fs::remove_file(&temporary);
         }

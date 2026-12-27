@@ -151,7 +151,7 @@ pub fn definition(
 
     match res {
         Ok(def) => serialize_locations(state, &def.targets),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },
@@ -188,7 +188,7 @@ pub fn type_definition(
 
     match res {
         Ok(def) => serialize_locations(state, &def.targets),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },
@@ -237,7 +237,7 @@ pub fn implementation(
 
     match res {
         Ok(def) => serialize_locations(state, &def.targets),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },
@@ -306,7 +306,7 @@ pub(crate) fn references(
                         batcher.flush();
                         batcher.finish()
                     }
-                    RefSink::Buffered(all) => all,
+                    RefSink::Buffered(all) => in_order(all),
                 };
                 serde_json::to_value(final_locations)
                     .map_err(|e| RpcFailure::InternalError(e.to_string()))
@@ -375,7 +375,7 @@ pub(crate) fn references(
                     batcher.flush();
                     batcher.finish()
                 }
-                RefSink::Buffered(all) => all,
+                RefSink::Buffered(all) => in_order(all),
             };
             serde_json::to_value(final_locations)
                 .map_err(|e| RpcFailure::InternalError(e.to_string()))
@@ -384,11 +384,24 @@ pub(crate) fn references(
             state.check_fresh(cancel, &uri, expected_version)?;
             Err(RpcFailure::RequestCancelled)
         }
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(serde_json::to_value(Vec::<Location>::new()).unwrap_or(Value::Null)),
         },
     }
+}
+
+/// References by file and place: they are found by several threads, each with
+/// files of its own, and come another way round each time.
+fn in_order(mut found: Vec<Location>) -> Vec<Location> {
+    found.sort_by(|a, b| {
+        let place = |at: &Location| (at.range.start, at.range.end);
+        a.uri
+            .as_str()
+            .cmp(b.uri.as_str())
+            .then_with(|| place(a).cmp(&place(b)))
+    });
+    found
 }
 
 /// `textDocument/documentHighlight`
@@ -437,7 +450,7 @@ pub fn document_highlight(
                 .collect();
             serde_json::to_value(highlights).map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },

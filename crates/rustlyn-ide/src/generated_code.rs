@@ -5,9 +5,10 @@
 //! nothing behind. A host that runs them itself — the language server does,
 //! in a process of its own — keeps each assembly's output in a folder of its
 //! name under [`folder`], with a [`STAMP_FILE`] beside it: a hash of
-//! everything the generators were given. The folder outlives the host, so a
-//! compilation made without one has to ask whether the code there is of the
-//! sources as they are, and [`refused`] says which is not.
+//! everything the generators were given, and one of what they wrote. The
+//! folder outlives the host, so a compilation made without one has to ask
+//! whether the code there is of the sources as they are, and [`refused`]
+//! says which is not.
 //!
 //! Of one assembly the code of one place is read, never of two:
 //!
@@ -34,7 +35,8 @@ use crate::project::{
     unity_root,
 };
 
-/// Beside the code of each assembly: what [`stamp`] said when it was written.
+/// Beside the code of each assembly: what [`stamp`] said when it was written,
+/// and on a line of its own what was there then.
 pub const STAMP_FILE: &str = ".rustlyn-stamp";
 
 /// Beside code in Unity's `Temp/GeneratedCode` that the Pilot editor keeps: it
@@ -43,7 +45,7 @@ pub const STAMP_FILE: &str = ".rustlyn-stamp";
 const EDITOR_STAMP_FILE: &str = ".pilot-stamp";
 
 /// Raised when the same inputs are to be generated for again.
-const STAMP_VERSION: &str = "rustlyn-generated-2";
+const STAMP_VERSION: &str = "rustlyn-generated-3";
 
 /// The folder in the project at `root` for all that Rustlyn keeps about it,
 /// which neither git nor a build looks into and which goes when the project
@@ -82,8 +84,7 @@ pub fn folder(root: &Path) -> PathBuf {
 /// Fails when the project's folder cannot be written to.
 pub fn make_home(root: &Path) -> std::io::Result<PathBuf> {
     let home = home(root);
-    std::fs::create_dir_all(&home)?;
-    std::fs::write(home.join(".gitignore"), "*\n")?;
+    crate::kept::make_folder(&home)?;
     Ok(home)
 }
 
@@ -175,26 +176,66 @@ pub fn stamp(root: &Path, assembly: &AssemblyInputs) -> String {
 /// at once.
 #[must_use]
 pub fn stamps(root: &Path, assemblies: &[&AssemblyInputs]) -> Vec<String> {
-    let mut known: HashMap<&Path, Option<String>> = assemblies
+    stamps_of(root, assemblies, &listed(assemblies))
+}
+
+/// Everything an assembly's generators are given, as it is on disk at one
+/// moment.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inputs {
+    /// What [`stamp`] says of it.
+    pub stamp: String,
+    /// The length and time of each file that is there.
+    pub files: HashMap<PathBuf, (u64, u128)>,
+}
+
+/// What `assembly` is generated from now. For a host that tells its
+/// generators only of the files that changed: which did is for it to find by
+/// comparing this with what it gave them last, since nobody else is bound to
+/// have seen every change.
+#[must_use]
+pub fn inputs(root: &Path, assembly: &AssemblyInputs) -> Inputs {
+    let files = listed(&[assembly]);
+    Inputs {
+        stamp: stamps_of(root, &[assembly], &files).remove(0),
+        files,
+    }
+}
+
+/// The length and time of every file of `assemblies` that is there.
+fn listed(assemblies: &[&AssemblyInputs]) -> HashMap<PathBuf, (u64, u128)> {
+    let paths: HashSet<&PathBuf> = assemblies
         .iter()
         .flat_map(|assembly| assembly.files())
         .flatten()
-        .map(|path| (path.as_path(), None))
         .collect();
-    let paths: Vec<PathBuf> = known.keys().map(|path| path.to_path_buf()).collect();
-    let root = key(root);
+    let paths: Vec<PathBuf> = paths.into_iter().cloned().collect();
     let found = crate::session::batch_stamps(&paths);
-    let entries = parallel_io(paths.len(), |index| {
-        let (length, modified) = found[index]?;
-        let path = key(&paths[index]);
+    paths
+        .into_iter()
+        .zip(found)
+        .filter_map(|(path, stamp)| Some((path, stamp?)))
+        .collect()
+}
+
+fn stamps_of(
+    root: &Path,
+    assemblies: &[&AssemblyInputs],
+    listed: &HashMap<PathBuf, (u64, u128)>,
+) -> Vec<String> {
+    let root = key(root);
+    let listed: Vec<(&PathBuf, &(u64, u128))> = listed.iter().collect();
+    let entries = parallel_io(listed.len(), |index| {
+        let (path, (length, modified)) = listed[index];
+        let path = key(path);
         let path = path.strip_prefix(&root).unwrap_or(&path);
-        Some(format!("{path}={length}:{modified}|"))
+        format!("{path}={length}:{modified}|")
     });
-    for (path, entry) in paths.iter().zip(entries) {
-        if let Some(known) = known.get_mut(path.as_path()) {
-            *known = entry;
-        }
-    }
+    let known: HashMap<&Path, String> = listed
+        .iter()
+        .zip(entries)
+        .map(|((path, _), entry)| (path.as_path(), entry))
+        .collect();
     parallel_io(assemblies.len(), |index| {
         let assembly = assemblies[index];
         let mut text = format!(
@@ -214,25 +255,73 @@ pub fn stamps(root: &Path, assemblies: &[&AssemblyInputs]) -> Vec<String> {
             text.push('\n');
             let mut files: Vec<&str> = list
                 .iter()
-                .filter_map(|path| known.get(path.as_path())?.as_deref())
+                .filter_map(|path| known.get(path.as_path()).map(String::as_str))
                 .collect();
             files.sort_unstable();
             files.dedup();
             text.extend(files);
         }
-        let first = crate::fingerprint::hash(text.as_bytes());
-        text.push('#');
-        let second = crate::fingerprint::hash(text.as_bytes());
-        format!("{first:016x}{second:016x}")
+        long_hash(text)
     })
 }
 
-/// The stamp beside the code in `folder`, the folder of one assembly.
+/// Of 128 bits: this one decides what is compiled.
+fn long_hash(mut text: String) -> String {
+    let first = crate::fingerprint::hash(text.as_bytes());
+    text.push('#');
+    let second = crate::fingerprint::hash(text.as_bytes());
+    format!("{first:016x}{second:016x}")
+}
+
+/// The stamp beside the code in `folder`, the folder of one assembly: `None`
+/// without one, and one that matches nothing where the code is not what it
+/// was put beside. Files deleted since, or left empty by a computer that
+/// lost its power, would be missed by nobody.
 #[must_use]
 pub fn written_stamp(folder: &Path) -> Option<String> {
-    std::fs::read_to_string(folder.join(STAMP_FILE))
-        .ok()
-        .map(|stamp| stamp.trim().to_string())
+    let written = std::fs::read_to_string(folder.join(STAMP_FILE)).ok()?;
+    let mut lines = written.lines();
+    let stamp = lines.next().unwrap_or_default();
+    let is_whole = lines.next() == Some(&output_hash(folder));
+    Some(if is_whole { stamp } else { "" }.to_string())
+}
+
+/// Puts `stamp` beside the code in `folder`, once all of it is there.
+///
+/// # Errors
+///
+/// Fails when the file cannot be written.
+pub fn write_stamp(folder: &Path, stamp: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let written = output_hash(folder);
+    std::fs::write(folder.join(STAMP_FILE), format!("{stamp}\n{written}\n"))
+}
+
+/// A hash of what is in `folder`: of each file its length and time.
+fn output_hash(folder: &Path) -> String {
+    let mut files = Vec::new();
+    written_under(folder, &mut files);
+    files.sort();
+    let mut text = String::new();
+    for (path, (length, modified)) in files {
+        let path = path.strip_prefix(folder).unwrap_or(&path);
+        text.push_str(&format!("{}={length}:{modified}|", path.to_string_lossy()));
+    }
+    long_hash(text)
+}
+
+/// The C# files under `folder`, with what listing them says of each.
+fn written_under(folder: &Path, found: &mut Vec<(PathBuf, (u64, u128))>) {
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => written_under(&path, found),
+            Ok(kind) if has_extension(&path, "cs") => {
+                found.push((path, crate::project::entry_stamp(&entry, kind.is_file())));
+            }
+            _ => {}
+        }
+    }
 }
 
 /// What a compilation makes of the generated code on disk.
@@ -273,14 +362,19 @@ pub(crate) fn refused(root: &Path, scan: Option<&UnityScan>, trusted: bool) -> H
     }
 
     let checking = rustlyn_semantics::timing::phase("check generated code");
-    let written: HashMap<&PathBuf, String> = ours
+    let stamped: Vec<&PathBuf> = ours
         .iter()
         .chain(
             units
                 .iter()
                 .filter(|folder| !folder.join(EDITOR_STAMP_FILE).is_file()),
         )
-        .filter_map(|folder| Some((folder, written_stamp(folder)?)))
+        .collect();
+    let stamps_written = parallel_io(stamped.len(), |index| written_stamp(stamped[index]));
+    let written: HashMap<&PathBuf, String> = stamped
+        .into_iter()
+        .zip(stamps_written)
+        .filter_map(|(folder, stamp)| Some((folder, stamp?)))
         .collect();
     let stamped: HashSet<String> = written.keys().map(|folder| name(folder)).collect();
     let expected: HashMap<String, String> = if stamped.is_empty() {
@@ -310,7 +404,7 @@ pub(crate) fn refused(root: &Path, scan: Option<&UnityScan>, trusted: bool) -> H
 }
 
 /// A path as it is compared: one spelling for each file.
-fn key(path: &Path) -> String {
+pub(crate) fn key(path: &Path) -> String {
     let path = crate::project::normalized(path);
     let path = path.to_string_lossy();
     if cfg!(windows) {
@@ -624,7 +718,26 @@ fn files_with(
     }
 }
 
+/// The version of Roslyn the host runs generators with: the package
+/// `tools/genhost` references.
+const HOST_ROSLYN: (u32, u32) = (4, 14);
+
+/// The version of Roslyn a package has an analyzer for, where its folder
+/// names one: `analyzers/dotnet/roslyn4.0/cs/Generator.dll`.
+fn roslyn_of(file: &str) -> Option<(u32, u32)> {
+    let version = file
+        .split('/')
+        .find_map(|part| part.strip_prefix("roslyn"))?;
+    let (major, minor) = version.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
 /// The C# analyzers of the packages a restore resolved.
+///
+/// A package may have one generator several times, built for one version of
+/// Roslyn after another. A build runs the newest its compiler can and none
+/// of the others: together they write the same types over again, and the
+/// oldest what the language had for them then.
 fn package_analyzers(assets: &Json) -> Vec<PathBuf> {
     let folders: Vec<&str> = assets
         .get("packageFolders")
@@ -642,18 +755,27 @@ fn package_analyzers(assets: &Json) -> Vec<PathBuf> {
         let Some(relative) = library.get("path").and_then(Json::as_str) else {
             continue;
         };
-        for file in library
+        let analyzers: Vec<(&str, Option<(u32, u32)>)> = library
             .get("files")
             .and_then(Json::as_array)
             .unwrap_or_default()
             .iter()
             .filter_map(Json::as_str)
-        {
-            let lowered = file.to_ascii_lowercase();
-            let is_csharp = lowered.ends_with(".dll")
-                && lowered.starts_with("analyzers/dotnet/")
-                && !lowered.contains("/vb/");
-            if is_csharp
+            .filter_map(|file| {
+                let lowered = file.to_ascii_lowercase();
+                let is_csharp = lowered.ends_with(".dll")
+                    && lowered.starts_with("analyzers/dotnet/")
+                    && !lowered.contains("/vb/");
+                is_csharp.then(|| (file, roslyn_of(&lowered)))
+            })
+            .collect();
+        let newest = analyzers
+            .iter()
+            .filter_map(|(_, version)| *version)
+            .filter(|version| *version <= HOST_ROSLYN)
+            .max();
+        for (file, version) in analyzers {
+            if (version.is_none() || version == newest)
                 && let Some(path) = folders
                     .iter()
                     .map(|folder| resolved(&Path::new(folder).join(relative), file))
@@ -725,7 +847,7 @@ mod tests {
                 .find(|assembly| assembly.name == "Game")
                 .expect("an assembly with a generator");
             let stamp = stamp(&self.0, &assembly);
-            self.write(&format!("{place}/Game/{STAMP_FILE}"), &stamp);
+            write_stamp(&self.0.join(place).join("Game"), &stamp).expect("written");
         }
     }
 
@@ -882,6 +1004,89 @@ mod tests {
     }
 
     #[test]
+    fn code_that_is_not_what_was_written_is_not_read() {
+        type Change = fn(&Path);
+        let changes: [(&str, Change); 4] = [
+            ("deleted", |file| {
+                std::fs::remove_file(file).expect("removed");
+            }),
+            ("emptied", |file| {
+                std::fs::write(file, "").expect("written");
+            }),
+            ("another", |file| {
+                std::fs::write(file.with_file_name("More.g.cs"), "class M { }").expect("written");
+            }),
+            ("of an earlier version", |file| {
+                let folder = file.ancestors().nth(2).expect("the assembly's");
+                let stamp = written_stamp(folder).expect("there");
+                std::fs::write(folder.join(STAMP_FILE), stamp).expect("written");
+            }),
+        ];
+        for place in [OURS, UNITYS] {
+            for (name, change) in changes {
+                let dir = unity("damaged-output");
+                dir.generate(place);
+                dir.write(&format!("{place}/Game/Gen/Enemy.g.cs"), "class E { }");
+                dir.generate(place);
+                assert_eq!(dir.read(false).len(), 2, "{place} {name}");
+                change(&dir.0.join(&at(place)[0]));
+                assert_eq!(dir.read(false), Vec::<String>::new(), "{place} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn of_a_package_the_newest_generator_the_host_can_run_is_taken() {
+        let dir = TempDir::new("versions");
+        let files = [
+            "analyzers/dotnet/roslyn3.11/cs/Gen.dll",
+            "analyzers/dotnet/roslyn4.0/cs/Gen.dll",
+            "analyzers/dotnet/roslyn4.4/cs/Gen.dll",
+            "analyzers/dotnet/roslyn4.4/vb/Gen.dll",
+            "analyzers/dotnet/roslyn99.0/cs/Gen.dll",
+            "analyzers/dotnet/cs/Always.dll",
+            "lib/net8.0/Gen.dll",
+        ];
+        for file in files {
+            dir.write(&format!("gen/1.0.0/{file}"), "");
+        }
+        let taken = |files: &[&str]| -> Vec<String> {
+            let assets = format!(
+                r#"{{ "packageFolders": {{ "{}": {{}} }}, "libraries": {{ "Gen/1.0.0": {{
+                    "path": "gen/1.0.0", "files": [{}] }} }} }}"#,
+                dir.0.to_string_lossy().replace('\\', "/"),
+                files
+                    .iter()
+                    .map(|file| format!("{file:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            package_analyzers(&Json::parse(assets.as_bytes()).expect("json"))
+                .iter()
+                .map(|path| {
+                    let path = path.to_string_lossy().replace('\\', "/");
+                    let at = path.find("analyzers/dotnet/").expect("an analyzer");
+                    path[at + "analyzers/dotnet/".len()..].to_string()
+                })
+                .collect()
+        };
+        assert_eq!(taken(&files), ["roslyn4.4/cs/Gen.dll", "cs/Always.dll"]);
+        assert_eq!(taken(&files[..2]), ["roslyn4.0/cs/Gen.dll"]);
+        assert!(taken(&files[4..5]).is_empty());
+
+        let host = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tools/genhost/rustlyn-genhost.csproj");
+        let host = std::fs::read_to_string(host).expect("the host's project");
+        let (major, minor) = HOST_ROSLYN;
+        assert!(
+            host.contains(&format!(
+                "\"Microsoft.CodeAnalysis.CSharp\" Version=\"{major}.{minor}."
+            )),
+            "the host has another version of Roslyn"
+        );
+    }
+
+    #[test]
     fn generators_of_the_session_run_where_no_code_is_read() {
         struct Marks;
         impl crate::generators::SourceGenerator for Marks {
@@ -971,10 +1176,7 @@ mod tests {
         dir.write("App/Game.csproj", &APP.replace("Analyzer\"", "Analyzer\" "));
         let ours = "obj/.rustlyn/generated";
         dir.write(&format!("{ours}/Game/Gen/Player.g.cs"), "class G { }\n");
-        dir.write(
-            &format!("{ours}/Game/{STAMP_FILE}"),
-            &stamp(&dir.0, &game(&dir)),
-        );
+        write_stamp(&dir.0.join(ours).join("Game"), &stamp(&dir.0, &game(&dir))).expect("written");
         assert_eq!(dir.read(false), at(ours));
         dir.write("App/Added.cs", "class Added { }\n");
         assert_eq!(dir.read(false), Vec::<String>::new());

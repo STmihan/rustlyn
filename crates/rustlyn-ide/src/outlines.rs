@@ -13,18 +13,18 @@
 //! [`crate::fingerprint`].
 
 use std::collections::HashMap;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::cache::Cacheable;
 use crate::fingerprint::Fingerprint;
+use crate::kept::{Summed, whole};
 use crate::outline::FileOutline;
 use crate::wire::{Reader, Writer};
 
 const MAGIC: &[u8] = b"rln-outlines";
 /// Of this file; the outlines in it have their own, [`FileOutline::VERSION`].
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// Where the outlines are kept.
 #[derive(Debug)]
@@ -104,22 +104,7 @@ impl Outlines {
             }
             return;
         };
-        if let Some(parent) = file.parent()
-            && std::fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
-        // Beside its place and renamed into it: a reader never sees half.
-        let partial = file.with_extension(format!("{}.partial", std::process::id()));
-        let written = std::fs::File::create(&partial)
-            .and_then(|out| {
-                let mut out = std::io::BufWriter::with_capacity(1 << 20, out);
-                write_to(&mut out, salt, outlines)?;
-                out.flush()
-            })
-            .and_then(|()| std::fs::rename(&partial, file));
-        if written.is_err() {
-            let _ = std::fs::remove_file(&partial);
+        if crate::kept::write(file, |out| write_to(out, salt, outlines)).is_err() {
             return;
         }
         // What an earlier version kept them in: a file for each, and for
@@ -136,6 +121,9 @@ fn write_to(
     salt: u64,
     outlines: &[(&Path, Fingerprint, Keep<'_>)],
 ) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut out = Summed::new(out);
     let mut head = Writer::new();
     head.bytes(MAGIC);
     head.u32(VERSION);
@@ -154,7 +142,7 @@ fn write_to(
         out.write_all(&entry.finish())?;
         out.write_all(bytes)?;
     }
-    Ok(())
+    out.finish()
 }
 
 /// What `bytes` keep, by path: nothing when they are of another version,
@@ -164,6 +152,7 @@ pub(crate) fn entries(bytes: &[u8], salt: u64) -> HashMap<&str, Kept<'_>> {
 }
 
 fn read_entries(bytes: &[u8], salt: u64) -> Option<HashMap<&str, Kept<'_>>> {
+    let bytes = whole(bytes)?;
     let mut reader = Reader::new(bytes);
     if reader.bytes()? != MAGIC
         || reader.u32()? != VERSION
@@ -229,6 +218,9 @@ mod tests {
         assert!(entries(&bytes, 8).is_empty());
         for cut in 0..bytes.len() {
             assert!(entries(&bytes[..cut], 7).is_empty(), "{cut}");
+            let mut damaged = bytes.clone();
+            damaged[cut] ^= 1 << (cut % 8);
+            assert!(entries(&damaged, 7).is_empty(), "byte {cut}");
         }
     }
 }

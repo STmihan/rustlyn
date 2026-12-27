@@ -89,7 +89,7 @@ pub fn inlay_hint(
                 .collect();
             serde_json::to_value(hints).map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(serde_json::to_value(Vec::<InlayHint>::new()).unwrap_or(Value::Null)),
         },

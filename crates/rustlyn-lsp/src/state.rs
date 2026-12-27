@@ -1,10 +1,10 @@
 //! Shared server state, cancellation tokens, RPC error codes, and conversion helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use lsp_server::ResponseError;
 use lsp_types::{
@@ -23,7 +23,7 @@ use crate::position::{
 use crate::uri::{
     VirtualDocs, VirtualTarget, WorkspacePaths, is_decompiled_uri, is_generated_uri,
     is_virtual_uri, normalize_windows_path, parse_decompiled_uri_name,
-    parse_generated_uri_relative, parse_uri_or_fallback, path_lookup_key, path_to_file_uri,
+    parse_generated_uri_relative, parse_uri_or_fallback, path_lookup_key,
 };
 
 /// LSP JSON-RPC error codes.
@@ -107,6 +107,9 @@ pub struct ServerState {
     /// Where generated code is, a folder for each assembly: see
     /// [`rustlyn_ide::generated_code::places`].
     pub generated_places: Vec<PathBuf>,
+    /// The files found for the last compilation, by [`path_lookup_key`];
+    /// `None` until one was made of the files as they are.
+    scanned: RwLock<Option<HashSet<String>>>,
 }
 
 impl ServerState {
@@ -128,6 +131,7 @@ impl ServerState {
             client_caps,
             legend,
             compile_gen: AtomicU64::new(0),
+            scanned: RwLock::new(None),
         }
     }
 
@@ -527,7 +531,52 @@ impl ServerState {
             );
         }
 
-        path_to_file_uri(&abs)
+        self.paths.to_file_uri(&abs)
+    }
+
+    /// Remembers which files the last compilation was made from, of those it
+    /// took and those it left out.
+    pub fn remember_scan(&self, files: &[PathBuf]) {
+        *self
+            .scanned
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(files.iter().map(|path| path_lookup_key(path)).collect());
+    }
+
+    /// Whether `path` is of no project, as far as the last compilation can
+    /// tell: it was looked at and not taken, or is where nothing is looked
+    /// for. A file made since is not: the next compilation says what it is.
+    fn is_left_out(&self, path: &Path) -> bool {
+        let is_compiled = self
+            .session
+            .semantic()
+            .map(|semantic| semantic.tree_index(path).is_some());
+        if is_compiled != Some(false) {
+            return false;
+        }
+        let scanned = self
+            .scanned
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scanned.as_ref().is_some_and(|scanned| {
+            scanned.contains(&path_lookup_key(path))
+                || self
+                    .paths
+                    .relative_to_root(path)
+                    .is_none_or(|inside| crate::workspace_scan::is_skipped(&inside))
+        })
+    }
+
+    /// [`Self::refusal_to_retryable`] for a question about the file `path`:
+    /// asking again does not help where it is of no project.
+    #[must_use]
+    pub fn retryable_for(&self, path: &Path, refusal: &Refusal) -> Option<RpcFailure> {
+        let is_early = matches!(refusal, Refusal::NotCompiled | Refusal::NotIndexed);
+        if is_early && self.is_left_out(path) {
+            return None;
+        }
+        Self::refusal_to_retryable(refusal)
     }
 
     /// Maps a `Refusal` to an `RpcFailure` when a request requires compilation/indexing.
@@ -569,9 +618,10 @@ impl ServerState {
         for abs in sorted_paths {
             let list = &by_file[&abs];
             let open_doc = self.docs.get_by_path(&abs);
-            let uri = open_doc
-                .as_ref()
-                .map_or_else(|| path_to_file_uri(&abs), |d| parse_uri_or_fallback(&d.uri));
+            let uri = open_doc.as_ref().map_or_else(
+                || self.paths.to_file_uri(&abs),
+                |d| parse_uri_or_fallback(&d.uri),
+            );
             let is_new = !abs.exists()
                 && open_doc.is_none()
                 && semantic.as_ref().is_none_or(|s| s.text(&abs).is_none());
@@ -632,8 +682,12 @@ impl ServerState {
             }
             if self.client_caps.workspace_edit_rename_resource {
                 for (from, to) in &changes.renames {
-                    let old_uri = path_to_file_uri(&self.paths.normalize_session_path(from));
-                    let new_uri = path_to_file_uri(&self.paths.normalize_session_path(to));
+                    let old_uri = self
+                        .paths
+                        .to_file_uri(&self.paths.normalize_session_path(from));
+                    let new_uri = self
+                        .paths
+                        .to_file_uri(&self.paths.normalize_session_path(to));
                     ops.push(DocumentChangeOperation::Op(ResourceOp::Rename(
                         RenameFile {
                             old_uri,
@@ -696,6 +750,7 @@ fn is_within_allowed_root(candidate: &Path, allowed_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uri::path_to_file_uri;
     use rustlyn_ide::session::Change;
 
     fn temp_workspace(tag: &str) -> PathBuf {

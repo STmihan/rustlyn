@@ -328,6 +328,10 @@ pub struct WorkspacePaths {
     root: PathBuf,
     root_uri: String,
     root_key: String,
+    /// The root as the client spells it, and its key, where that is through a
+    /// link or a substituted drive: what it asks about is spelled so, and so
+    /// has to be what it is told, or it opens every file a second time.
+    asked: Option<(PathBuf, String)>,
     /// Maps normalized lowercase absolute paths -> exact `PathBuf` stored in
     /// `Semantic::trees` / `ProjectIndex`, so Windows casing differences from
     /// LSP clients never miss in `Session`.
@@ -339,12 +343,16 @@ impl WorkspacePaths {
     #[must_use]
     pub fn new(root: &Path) -> Self {
         let canonical = canonicalize_root(root);
-        let root_uri = path_to_file_uri_string(&canonical);
         let root_key = path_lookup_key(&canonical);
+        let asked = normalize_windows_path(root);
+        let asked_key = path_lookup_key(&asked);
+        let asked = (asked.is_absolute() && asked_key != root_key).then_some((asked, asked_key));
+        let spelled = asked.as_ref().map_or(&canonical, |(asked, _)| asked);
         Self {
+            root_uri: path_to_file_uri_string(spelled),
             root: canonical,
-            root_uri,
             root_key,
+            asked,
             known_paths: RwLock::new(HashMap::new()),
         }
     }
@@ -353,6 +361,15 @@ impl WorkspacePaths {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The `file://` URI of a file, spelled as the client spells the root.
+    #[must_use]
+    pub fn to_file_uri(&self, path: &Path) -> Uri {
+        match (&self.asked, self.relative_to_root(path)) {
+            (Some((asked, _)), Some(inside)) => path_to_file_uri(&asked.join(inside)),
+            _ => path_to_file_uri(path),
+        }
     }
 
     /// The `file://` URI string of the workspace root.
@@ -392,11 +409,16 @@ impl WorkspacePaths {
     /// Normalizes an absolute or workspace-relative path to match `Session`.
     #[must_use]
     pub fn normalize_session_path(&self, path: &Path) -> PathBuf {
-        let abs = if path.is_absolute() {
+        let mut abs = if path.is_absolute() {
             normalize_windows_path(path)
         } else {
             self.root.join(path)
         };
+        if let Some((asked, asked_key)) = &self.asked
+            && let Some(inside) = relative_to_root_impl(asked, asked_key, &abs, cfg!(windows))
+        {
+            abs = self.root.join(inside);
+        }
         let key = path_lookup_key(&abs);
         if let Ok(known) = self.known_paths.read()
             && let Some(exact) = known.get(&key)

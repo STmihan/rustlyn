@@ -130,27 +130,32 @@ Unity:
    `tools/genhost/bin/{Release,Debug}/net8.0/`.
 2. **Fallback:** if no `rustlyn-genhost` binary is found, `rustlyn-lsp` logs a note and
    falls back to `rustlyn-ide`'s built-in `Morpeh` emulator (and `--generated-dir` if
-   supplied).
+   supplied). Generated code already on disk is then read only while its stamp says it is
+   of the sources as they are: nobody would bring it up to date. The same goes for a
+   sidecar that is found and does not start.
 3. **Assembly discovery:** reads `Library/Bee/artifacts/<newest-dag>/*.rsp` for Unity
    projects (skipping assemblies without `-analyzer:`). For .NET SDK projects, the
    `.csproj`: its `<Analyzer>` items, the packages in `project.assets.json`, and
-   projects referenced with `OutputItemType="Analyzer"`, once they are built. Where a
+   projects referenced with `OutputItemType="Analyzer"`, once they are built. Of a package
+   that has a generator for several versions of Roslyn (`analyzers/dotnet/roslyn4.0/cs`)
+   the newest the sidecar can run is taken, as a build does. Where a
    repository moves `obj` (`BaseIntermediateOutputPath`, `UseArtifactsOutput`), MSBuild
    is asked where it is. Project assemblies run ahead of
    package assemblies (which run lazily when opened).
 4. **Caching and lifecycle:** each assembly's output is in a folder of its name in the
    workspace's own cache (see above), with a `.rustlyn-stamp` beside it: a hash of its
    inputs (analyzers, sources, defines, language version, additional/config files,
-   references). The sources are those of Unity's last build and those in the assembly's
+   references), and one of the files written. The sources are those of Unity's last build and those in the assembly's
    folders now, so a script Unity has not seen yet is generated for too. Fresh
    assemblies skip launching the sidecar altogether. The stamp is removed before code is
    written and comes last, so code without one is unfinished. When running, edits are
-   debounced (300 ms) into incremental `updateFiles` requests, at most 4 assemblies
+   debounced (300 ms) into incremental `updateFiles` requests, with every source that
+   changed since the last one whether the client reported it or not, at most 4 assemblies
    remain resident in the sidecar at once, and the sidecar unloads automatically after
    5 minutes of idle time to reclaim all .NET RAM.
 5. **Which code is compiled:** the server takes an assembly's code from its own folder,
-   or from Unity's `Temp/GeneratedCode` where it has none, without asking for the stamp:
-   until the sidecar is done with an edit no stamp matches. A session without a server
+   or from Unity's `Temp/GeneratedCode` where it has none. While a sidecar runs it does not
+   ask for the stamp: until the sidecar is done with an edit no stamp matches. A session without a server
    does ask ([editor.md](editor.md#unity-source-generators)).
 6. **Left out:** Unity's `MonoScriptInfoGenerator`, which writes a list of an assembly's
    scripts for the Unity editor. Nothing in the code names it, and for a large project

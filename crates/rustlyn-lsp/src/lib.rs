@@ -7,6 +7,7 @@ pub mod docs;
 pub mod genhost;
 pub mod handlers;
 pub mod log;
+pub mod memory;
 pub mod position;
 pub mod scheduler;
 pub mod state;
@@ -95,19 +96,18 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
                 .with(Morpeh::default()),
         );
         None
-    } else if !has_host || generated_code::make_home(paths.root()).is_ok() {
+    } else if !has_host {
+        // Nobody keeps the generated code on disk fresh: the session reads
+        // what is of the sources as they are, and its own generators write
+        // for the assemblies it reads none of.
+        Some((generated_code::folder(paths.root()), args.genhost))
+    } else if generated_code::make_home(paths.root()).is_ok() {
         // `rustlyn-ide` reads the generated code in the project by itself, and
-        // the generator host keeps it fresh. In a Unity project with real
-        // output there, or a host to make it, the emulated generators have
-        // nothing to add, and a compile without any does not hold every tree
-        // in memory.
+        // the generator host keeps it fresh: that of a moment ago is better
+        // than none until it is done. The emulated generators have nothing to
+        // add to it.
         session.trust_generated_code();
-        let has_output = || {
-            generated_code::places(paths.root())
-                .iter()
-                .any(|place| dir_has_cs_files(place))
-        };
-        if generated_code::is_unity(paths.root()) && (has_host || has_output()) {
+        if generated_code::is_unity(paths.root()) {
             session.set_generators(Generators::none());
         }
         Some((generated_code::folder(paths.root()), args.genhost))
@@ -158,27 +158,4 @@ fn extract_workspace_root(raw_params: &Value) -> PathBuf {
         return PathBuf::from(root_path);
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-/// Returns `true` if `dir` exists and contains at least one `.cs` file (up to 4 levels deep).
-fn dir_has_cs_files(dir: &std::path::Path) -> bool {
-    fn walk(path: &std::path::Path, depth: usize) -> bool {
-        if depth > 4 {
-            return false;
-        }
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return false;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cs")) {
-                return true;
-            }
-            if p.is_dir() && walk(&p, depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-    dir.is_dir() && walk(dir, 0)
 }

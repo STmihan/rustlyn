@@ -24,10 +24,11 @@ use lsp_types::{
     DidChangeTextDocumentParams, DidChangeWatchedFilesParams, DidCloseTextDocumentParams,
     DidOpenTextDocumentParams, DidSaveTextDocumentParams, PublishDiagnosticsParams,
 };
+use rustlyn_ide::generators::Generators;
 use serde_json::{Value, json};
 
 use crate::caps::WATCH_PATTERNS;
-use crate::genhost::{DEFAULT_IDLE_TIMEOUT, GenHostHandle};
+use crate::genhost::{DEFAULT_IDLE_TIMEOUT, GenHostHandle, GenHostNews};
 use crate::handlers;
 use crate::state::{CancelToken, RpcFailure, ServerState};
 use crate::uri::is_virtual_uri;
@@ -44,6 +45,8 @@ const HEAVY_WORKERS: usize = 2;
 const RECOMPILE_DEBOUNCE: Duration = Duration::from_millis(250);
 /// Idle debounce before persisting compilation snapshot to disk after a change.
 const SNAPSHOT_SAVE_DEBOUNCE: Duration = Duration::from_secs(3);
+/// How long after a snapshot could not be written it is tried again.
+const SNAPSHOT_SAVE_RETRY: Duration = Duration::from_secs(20);
 /// Quiet window after a warm snapshot load so active tabs receive initial
 /// `semanticTokens/range` and `diagnostics` on an uncontended CPU before
 /// background freshness verification runs.
@@ -199,13 +202,19 @@ pub fn run_event_loop(
     // Start optional background Roslyn source-generator supervisor (never blocks startup).
     let mut genhost = genhost_setup.and_then(|(gen_cache_dir, explicit_genhost)| {
         let compile_tx = compile_tx.clone();
+        let session = state.session.clone();
         GenHostHandle::start(
             state.paths.root().to_path_buf(),
             gen_cache_dir,
             explicit_genhost.as_deref(),
             DEFAULT_IDLE_TIMEOUT,
             Some(state.docs.clone()),
-            move || {
+            move |news| {
+                if matches!(news, GenHostNews::Unavailable) {
+                    // It is there and does not run: as if there were none.
+                    session.check_generated_code();
+                    session.set_generators(Generators::builtin());
+                }
                 let _ = compile_tx.send(CompileCommand::FilesChanged {
                     rescan: true,
                     hint_path: None,
@@ -726,8 +735,11 @@ fn compiler_loop(
                     if save_deadline.is_some_and(|d| d <= now) {
                         save_deadline = None;
                         if dirty_snapshot {
-                            persist_snapshot(state);
-                            dirty_snapshot = false;
+                            dirty_snapshot = !persist_snapshot(state);
+                            crate::memory::give_back();
+                            // Whoever holds the file, a backup or a scan for
+                            // viruses, lets go of it soon.
+                            save_deadline = dirty_snapshot.then(|| now + SNAPSHOT_SAVE_RETRY);
                         }
                     } else if verify_deadline.is_some_and(|d| d <= now) {
                         verify_deadline = None;
@@ -823,6 +835,7 @@ fn compiler_loop(
                 }
                 let changed = run_incremental_compile(state, outbox, &mut cached_files, rescan);
                 if changed {
+                    crate::memory::give_back();
                     dirty_snapshot = true;
                     save_deadline = Some(Instant::now() + SNAPSHOT_SAVE_DEBOUNCE);
                 }
@@ -890,6 +903,7 @@ fn run_startup_compile(
     emit_progress_report(state, outbox, "Compiling C# workspace");
     let changed = match state.run_deep(|| state.session.compile(&files)) {
         Ok(compiled) => {
+            state.remember_scan(&files);
             log_info!(
                 "compiled {:?} workspace ({} projects, {} files, {} refs, unchanged={}) in {} ms (total {} ms)",
                 compiled.kind,
@@ -930,6 +944,7 @@ fn run_warm_verify_compile(
 
     let changed = match state.run_deep(|| state.session.compile(&files)) {
         Ok(compiled) => {
+            state.remember_scan(&files);
             log_info!(
                 "verified {:?} workspace ({} projects, {} files, {} refs, unchanged={}, scan={} ms) in {} ms",
                 compiled.kind,
@@ -995,6 +1010,7 @@ fn run_incremental_compile(
 
     let changed = match state.run_deep(|| state.session.compile(files)) {
         Ok(compiled) => {
+            state.remember_scan(files);
             log_info!(
                 "incremental compile ({} files, unchanged={}, scan={} ms) in {} ms",
                 compiled.files,
@@ -1021,7 +1037,8 @@ fn run_incremental_compile(
     changed
 }
 
-fn persist_snapshot(state: &ServerState) {
+/// Whether what there was to write is written.
+fn persist_snapshot(state: &ServerState) -> bool {
     let started = Instant::now();
     match state.run_deep(|| state.session.save_compilation()) {
         Ok(Ok(true)) => {
@@ -1029,13 +1046,17 @@ fn persist_snapshot(state: &ServerState) {
                 "saved compilation snapshot in {} ms",
                 started.elapsed().as_millis()
             );
+            true
         }
-        Ok(Ok(false)) => {}
+        Ok(Ok(false)) => true,
         Ok(Err(io_err)) => {
             log_warn!("failed to save compilation snapshot: {io_err}");
+            false
         }
         Err(rpc_err) => {
             log_warn!("panic while saving compilation snapshot: {rpc_err:?}");
+            // It would again.
+            true
         }
     }
 }

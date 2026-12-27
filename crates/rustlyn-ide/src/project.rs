@@ -2156,7 +2156,7 @@ fn generated_cache_path(cache_dir: &Path) -> PathBuf {
 
 fn read_generated_cache(cache_dir: &Path) -> Option<GeneratedDiskCache> {
     let bytes = std::fs::read(generated_cache_path(cache_dir)).ok()?;
-    let mut reader = WireReader::new(&bytes);
+    let mut reader = WireReader::new(crate::kept::whole(&bytes)?);
     if reader.bytes()? != GENERATED_CACHE_MAGIC || reader.u32()? != GENERATED_CACHE_VERSION {
         return None;
     }
@@ -2187,12 +2187,6 @@ fn write_generated_cache(
     entries: &[(PathBuf, (u64, u128), u64)],
     listing: &GeneratedListing,
 ) {
-    let path = generated_cache_path(cache_dir);
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
     let mut writer = WireWriter::new();
     writer.bytes(GENERATED_CACHE_MAGIC);
     writer.u32(GENERATED_CACHE_VERSION);
@@ -2207,12 +2201,12 @@ fn write_generated_cache(
         w.str(&first.to_string_lossy());
         w.str(&copy.to_string_lossy());
     });
-    let partial = path.with_extension(format!("{}.partial", std::process::id()));
-    if std::fs::write(&partial, writer.finish()).is_ok()
-        && std::fs::rename(&partial, &path).is_err()
-    {
-        let _ = std::fs::remove_file(&partial);
-    }
+    // What cannot be written is listed again next time.
+    let _ = crate::kept::write(&generated_cache_path(cache_dir), |out| {
+        let mut out = crate::kept::Summed::new(out);
+        std::io::Write::write_all(&mut out, &writer.finish())?;
+        out.finish()
+    });
 }
 
 /// Every file source generators wrote into `folders`, once each, passing over
