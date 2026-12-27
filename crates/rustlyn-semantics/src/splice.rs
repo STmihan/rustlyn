@@ -745,9 +745,13 @@ fn order_by_place(
         // declares it.
         let loaded = metadata.contains(&id.index())
             && (symbol.kind != SymbolKind::Namespace || first.is_none());
+        let start = |at: &Location| match is_of_statements(symbols, symbol) {
+            true => u32::MAX,
+            false => at.span.start(),
+        };
         let first = first
             .filter(|_| !loaded)
-            .map(|at| (rank(at.tree), at.span.start()));
+            .map(|at| (rank(at.tree), start(at)));
         // The classes of `new { ... }` are nowhere, and after the rest.
         (loaded, first.is_none(), first)
     };
@@ -777,6 +781,19 @@ fn order_by_place(
             index.insert(name, ids);
         }
     }
+}
+
+/// Whether a type is the `Program` made for the statements of a file. It is
+/// where the first of them is, and declared after the types of the file,
+/// right before its `<Main>$`: a class written there has its members, or the
+/// types after it, in between.
+fn is_of_statements(symbols: &Symbols, symbol: &Symbol) -> bool {
+    symbol.kind == SymbolKind::NamedType
+        && symbol.name == "Program"
+        && symbol
+            .members
+            .iter()
+            .any(|&id| id.0 == symbol.id.0 + 1 && symbols.get(id).name == "<Main>$")
 }
 
 fn is_type_declaration(kind: SyntaxKind) -> bool {
@@ -1120,6 +1137,21 @@ mod tests {
         let files = [("A.cs", &one[..]), ("B.cs", &two[..]), ("C.cs", more)];
         spliced(&files, &[("A.cs", ""), files[1], files[2]]).expect("the first gone");
         spliced(&files[1..], &files).expect("one before it");
+    }
+
+    #[test]
+    fn the_program_of_statements_stands_after_the_types_of_its_file() {
+        let statements = "System.Console.WriteLine(); class Below { } namespace N { class In { } }";
+        let written = "System.Console.WriteLine(); partial class Program { } class Below { }";
+        for program in [statements, written] {
+            let before = [("A.cs", "class A { }"), ("P.cs", program)];
+            let edited = [("A.cs", "class A { int _x; }"), ("P.cs", program)];
+            // Not back again: the file of statements is declared whole.
+            for references in [&[][..], &[REFERENCE]] {
+                spliced_beside(&before, &edited, references, false).expect("spliced");
+                spliced_beside(&edited[1..], &edited, references, false).expect("one before it");
+            }
+        }
     }
 
     #[test]
