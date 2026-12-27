@@ -315,6 +315,43 @@ impl Header {
     }
 }
 
+/// Which files moved: the fewest of `known`, which has the tree of each file
+/// in the order the files are in, without which the others are in the order
+/// `rank` has them.
+fn moved(known: &[Option<usize>], rank: impl Fn(usize) -> usize) -> Vec<usize> {
+    let there: Vec<(usize, usize)> = known
+        .iter()
+        .enumerate()
+        .filter_map(|(at, tree)| Some((at, rank((*tree)?))))
+        .collect();
+    if there.is_sorted_by_key(|(_, rank)| *rank) {
+        return Vec::new();
+    }
+    // The longest part that is in order: of each length, the one that ends
+    // the lowest, and what comes before each.
+    let mut ends: Vec<usize> = Vec::new();
+    let mut before: Vec<Option<usize>> = Vec::with_capacity(there.len());
+    for (at, (_, rank)) in there.iter().enumerate() {
+        let length = ends.partition_point(|&end| there[end].1 < *rank);
+        before.push(length.checked_sub(1).map(|shorter| ends[shorter]));
+        match ends.get_mut(length) {
+            Some(end) => *end = at,
+            None => ends.push(at),
+        }
+    }
+    let mut stays = vec![false; there.len()];
+    let mut next = ends.last().copied();
+    while let Some(at) = next {
+        stays[at] = true;
+        next = before[at];
+    }
+    there
+        .into_iter()
+        .zip(stays)
+        .filter_map(|((at, _), stays)| (!stays).then_some(at))
+        .collect()
+}
+
 /// Each reference with the length and modification time it has now.
 fn stamped(references: &[(PathBuf, Arc<[u8]>)]) -> Vec<(PathBuf, Stamp)> {
     references
@@ -628,10 +665,20 @@ impl Semantic {
 
         let comparing = rustlyn_semantics::timing::phase("find edits");
         let earlier = self.compilation.trees();
-        let known: Vec<Option<usize>> = sources
+        let mut known: Vec<Option<usize>> = sources
             .iter()
             .map(|(path, _)| self.trees.get(path).copied())
             .collect();
+        // A file that stands elsewhere among the others now, as one does once
+        // the build has it in its own list, is taken out and put there. Where
+        // that is many, whoever compiled before lists the files in another
+        // order altogether, and nothing is gained by following it.
+        let moved = moved(&known, |tree| self.compilation.tree_rank(tree));
+        if moved.len() <= MOST_EDITED {
+            for at in moved {
+                known[at] = None;
+            }
+        }
         let differs = |index: &usize| {
             known[*index].is_none_or(|tree| {
                 earlier
@@ -687,7 +734,10 @@ impl Semantic {
             .zip(parsed)
             .map(|(&index, tree)| match known[index] {
                 Some(at) => FileEdit::Replaced(at, tree),
-                None => FileEdit::Added(tree),
+                None => FileEdit::Added {
+                    tree,
+                    before: known[index..].iter().flatten().next().copied(),
+                },
             })
             .chain(gone.into_iter().map(FileEdit::Removed))
             .collect();
@@ -980,7 +1030,7 @@ impl Semantic {
             .iter()
             .filter_map(|path| Some((*self.trees.get(path)?, path)))
             .collect();
-        places.sort_unstable();
+        places.sort_unstable_by_key(|(tree, _)| self.compilation.tree_rank(*tree));
         places
             .into_iter()
             .filter_map(|(tree, path)| {
@@ -1150,6 +1200,7 @@ impl Semantic {
         });
         let header = header.finish();
         out.write_all(&(header.len() as u64).to_le_bytes())?;
+        out.write_all(&crate::fingerprint::hash(&header).to_le_bytes())?;
         out.write_all(&header)?;
         drop(header);
         self.compilation.write_snapshot_to(out)
@@ -1169,12 +1220,18 @@ impl Semantic {
     /// entire file into memory.
     #[must_use]
     pub fn read_from<R: std::io::Read>(input: &mut R, limit: usize) -> Option<Self> {
-        let mut len_bytes = [0u8; 8];
-        input.read_exact(&mut len_bytes).ok()?;
-        let header_len = usize::try_from(u64::from_le_bytes(len_bytes)).ok()?;
-        let body_limit = limit.checked_sub(8)?.checked_sub(header_len)?;
+        let mut number = || {
+            let mut bytes = [0u8; 8];
+            input.read_exact(&mut bytes).ok()?;
+            Some(u64::from_le_bytes(bytes))
+        };
+        let (header_len, sum) = (usize::try_from(number()?).ok()?, number()?);
+        let body_limit = limit.checked_sub(16)?.checked_sub(header_len)?;
         let mut header_bytes = vec![0u8; header_len];
         input.read_exact(&mut header_bytes).ok()?;
+        if crate::fingerprint::hash(&header_bytes) != sum {
+            return None;
+        }
 
         let mut header = Reader::new(&header_bytes);
         if header.bytes()? != SNAPSHOT_MAGIC || !read_program_stamp(&mut header)? {
@@ -3299,7 +3356,7 @@ struct Through<'a> {
 }
 
 /// What a snapshot starts with.
-const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-6";
+const SNAPSHOT_MAGIC: &[u8] = b"rustlyn-semantic-7";
 
 /// A file's length and modification time: enough to say it is the file it
 /// was, without reading it.
@@ -3885,6 +3942,15 @@ pub use naming::{
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_fewest_files_are_said_to_have_moved() {
+        let moved = |known: &[Option<usize>]| super::moved(known, |tree| tree);
+        assert!(moved(&[Some(1), None, Some(2), Some(5)]).is_empty());
+        assert_eq!(moved(&[Some(2), Some(3), Some(1), None, Some(4)]), [2]);
+        assert_eq!(moved(&[Some(9), Some(1), Some(2), Some(3)]), [0]);
+        assert_eq!(moved(&[Some(3), Some(2), Some(1)]).len(), 2);
+    }
+
     use super::*;
 
     /// What is kept of the nodes above one is what climbing from it says,
@@ -4221,6 +4287,17 @@ mod tests {
                 assert_eq!(described(&back), described(&whole), "{what}, and back");
             }
         }
+
+        // A file in front of the rest, and then a body: nothing is generated
+        // again, and what was written stays in the order of the files.
+        let more = [("Game/Enemy.cs", enemy), first[0], first[1]];
+        let made = build(&more, Some(&whole));
+        let more = [more[0], more[1], ("Tools/User.cs", &body)];
+        let made = build(&more, Some(&made));
+        assert_eq!(made.edited_files(), Some(1));
+        let written = made.generated_files_with_owners();
+        assert_eq!(written.len(), 2);
+        assert_eq!(written, build(&more, None).generated_files_with_owners());
     }
 
     /// One compilation of several projects is still several projects: what

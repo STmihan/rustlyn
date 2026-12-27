@@ -14,6 +14,14 @@
 //! known by their numbers. The new ones are numbered after everything there
 //! is, past the symbols from metadata.
 //!
+//! The numbers of what was declared again no longer say what comes first, and
+//! a file added since is numbered after the rest whatever its place among
+//! them. So a compilation keeps the order of its files beside their numbers
+//! ([`Compilation::tree_rank`]), and whatever takes the first of several
+//! things — the one of two types of a name that is the duplicate, the
+//! extension method an ambiguous call shows — goes by
+//! [`Compilation::order_of`]. It answers as one declared whole does.
+//!
 //! What a file alone does not decide is refused, and the caller declares the
 //! whole program: records, whose members depend on their bases, a class with
 //! a primary constructor, extension blocks, top-level statements, and a new
@@ -35,8 +43,12 @@ use crate::symbol::{Detail, Local, Location, Modifiers, Symbol, SymbolId, Symbol
 pub enum FileEdit {
     /// The file at this place has this text now.
     Replaced(usize, SyntaxTree),
-    /// A new file: it goes after the others.
-    Added(SyntaxTree),
+    /// A new file, and the one it goes in front of: the last without one.
+    /// Several in front of one file are in the order they are given.
+    Added {
+        tree: SyntaxTree,
+        before: Option<usize>,
+    },
     /// The file at this place is gone. An empty one stays there, so that the
     /// others keep their places.
     Removed(usize),
@@ -58,8 +70,8 @@ impl Compilation {
     /// the places of the added ones, in their order — or `None` where only
     /// declaring the whole program tells what the edit makes of it.
     ///
-    /// Two things differ from the compilation declared whole: the numbers of
-    /// the symbols, and the order of what a namespace holds.
+    /// The numbers of the symbols and of the added files differ from those
+    /// of the compilation declared whole. Nothing else does.
     #[must_use]
     pub fn with_files_edited(&self, edits: Vec<FileEdit>) -> Option<(Self, Vec<usize>)> {
         if edits.is_empty() || edits.len() > MOST_FILES {
@@ -68,12 +80,14 @@ impl Compilation {
         let timing = crate::timing::phase("splice");
         let mut fresh: BTreeMap<usize, SyntaxTree> = BTreeMap::new();
         let mut added = Vec::new();
+        let mut places = Vec::new();
         for edit in edits {
             let (index, tree) = match edit {
                 FileEdit::Replaced(index, tree) => (index, tree),
-                FileEdit::Added(tree) => {
+                FileEdit::Added { tree, before } => {
                     let index = self.trees.len() + added.len();
                     added.push(index);
+                    places.push((index, before));
                     (index, tree)
                 }
                 FileEdit::Removed(index) => {
@@ -90,6 +104,8 @@ impl Compilation {
                 return None;
             }
         }
+        let tree_ranks = self.ranks_with(&places)?;
+        let rank = |tree: usize| tree_ranks.get(tree).map_or(tree, |&rank| rank as usize);
         let closing = crate::timing::phase("splice: other parts");
         self.add_other_parts(&mut fresh)?;
         drop(closing);
@@ -112,15 +128,23 @@ impl Compilation {
         {
             return None;
         }
+        if self.a_base_may_change(&old, &fresh) {
+            return None;
+        }
 
-        let trees = EditedTrees::new(&fresh, &self.trees, self.trees.len() + added.len());
-        let moved = self.anonymous_types_moved(&fresh, &trees)?;
+        let mut order: Vec<usize> = fresh.keys().copied().collect();
+        order.sort_by_key(|&tree| rank(tree));
+        let trees = EditedTrees::new(&fresh, order, &self.trees);
+        let moved = self.anonymous_types_moved(&fresh, &trees, &rank)?;
 
         let cloning = crate::timing::phase("splice: clone the table");
         let mut symbols = self.symbols.clone();
         drop(cloning);
         let declaring = crate::timing::phase("splice: declare");
-        let emptied = self.take_out(&mut symbols, &fresh, &moved)?;
+        // The first place of a namespace is where it stands in its own, and
+        // may be another after this for each that a file of these declares.
+        let mut placed = BTreeSet::new();
+        let emptied = self.take_out(&mut symbols, &fresh, &moved, &mut placed)?;
         let before = symbols.len();
         let metadata = self.metadata_floor..self.metadata_end;
         let mut declarer = Declarer::over(
@@ -139,12 +163,22 @@ impl Compilation {
         } = Declared::from(declarer);
         drop(trees);
         prune_namespaces(&mut symbols, emptied, &metadata);
+        placed.extend(
+            symbols
+                .iter()
+                .filter(|symbol| symbol.kind == SymbolKind::Namespace)
+                .filter(|symbol| {
+                    let mut files = symbol.locations.iter();
+                    files.any(|at| fresh.contains_key(&at.tree))
+                })
+                .map(|symbol| symbol.id),
+        );
         let unordered: Vec<SymbolId> = symbols
             .iter()
             .filter(|symbol| symbol.kind == SymbolKind::Namespace)
             .filter(|symbol| {
                 let places = &symbol.locations;
-                !places.is_sorted_by_key(|at| (at.tree, at.span.start()))
+                !places.is_sorted_by_key(|at| (rank(at.tree), at.span.start()))
             })
             .map(|symbol| symbol.id)
             .collect();
@@ -152,9 +186,10 @@ impl Compilation {
             symbols
                 .get_mut(id)
                 .locations
-                .sort_by_key(|at| (at.tree, at.span.start()));
+                .sort_by_key(|at| (rank(at.tree), at.span.start()));
         }
-        order_by_place(&mut symbols, before, &metadata);
+        order_by_place(&mut symbols, before, &placed, &metadata, &rank);
+        number_anonymous_types(&mut symbols, self.global, &self.anonymous_types, &rank);
         if symbols.len() - self.metadata_end > FEW.max(self.metadata_floor / MOST_EMPTY) {
             return None;
         }
@@ -185,10 +220,12 @@ impl Compilation {
         let tagged = |(tree, diagnostic)| CompilationDiagnostic { tree, diagnostic };
         let mut diagnostics = kept(old_syntax);
         diagnostics.extend(syntax_diagnostics.into_iter().map(tagged));
-        diagnostics.sort_by_key(|entry| entry.tree);
+        diagnostics.sort_by_key(|entry| rank(entry.tree));
         let syntax_diagnostic_count = diagnostics.len();
         diagnostics.extend(kept(old_declared));
         diagnostics.extend(declared_diagnostics.into_iter().map(tagged));
+        diagnostics[syntax_diagnostic_count..]
+            .sort_by_key(|entry| (rank(entry.tree), entry.diagnostic.span().start()));
 
         let mut global_using_trees: Vec<usize> = self
             .global_using_trees
@@ -202,7 +239,7 @@ impl Compilation {
                 .filter(|(_, tree)| has_global_using(tree))
                 .map(|(index, _)| *index),
         );
-        global_using_trees.sort_unstable();
+        global_using_trees.sort_unstable_by_key(|&tree| rank(tree));
 
         let mut compilation = Self {
             trees: self.trees.with_edited(&fresh),
@@ -220,6 +257,8 @@ impl Compilation {
             loaded: self.loaded.clone(),
             metadata_floor: self.metadata_floor,
             metadata_end: self.metadata_end,
+            tree_ranks,
+            adopted: Vec::new(),
             base_types: SymbolCache::new(self.metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
@@ -267,6 +306,98 @@ impl Compilation {
         }
         drop(timing);
         Some((compilation, added))
+    }
+
+    /// Where every tree stands once those of `places` are there too, each in
+    /// front of the tree it is given with; empty where the numbers say it.
+    /// `None` where that tree is not there.
+    fn ranks_with(&self, places: &[(usize, Option<usize>)]) -> Option<Vec<u32>> {
+        if self.tree_ranks.is_empty() && places.iter().all(|(_, before)| before.is_none()) {
+            return Some(Vec::new());
+        }
+        let mut in_front: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let mut last = Vec::new();
+        for &(tree, before) in places {
+            match before {
+                Some(before) if before < self.trees.len() => {
+                    in_front.entry(before).or_default().push(tree);
+                }
+                Some(_) => return None,
+                None => last.push(tree),
+            }
+        }
+        let mut order = Vec::with_capacity(self.trees.len() + places.len());
+        for tree in self.trees_in_order() {
+            order.extend(in_front.remove(&tree).unwrap_or_default());
+            order.push(tree);
+        }
+        order.extend(last);
+        if order.is_sorted() {
+            return Some(Vec::new());
+        }
+        let mut ranks = vec![0; order.len()];
+        for (rank, tree) in order.into_iter().enumerate() {
+            ranks[tree] = u32::try_from(rank).ok()?;
+        }
+        Some(ranks)
+    }
+
+    /// Whether the base of a record in a file that is not edited may be
+    /// another type now: what a record is given by the language depends on
+    /// it. That takes a type added, gone or renamed, or another `global
+    /// using`, and is told by the name being written where the record is or
+    /// where an alias every file sees is.
+    fn a_base_may_change(
+        &self,
+        old: &[(usize, SyntaxTree)],
+        fresh: &BTreeMap<usize, SyntaxTree>,
+    ) -> bool {
+        let names = |trees: &mut dyn Iterator<Item = &SyntaxTree>| {
+            let mut names = HashSet::new();
+            for tree in trees {
+                names_of_types(&tree.root(), "", &mut names);
+            }
+            names
+        };
+        let before = names(&mut old.iter().map(|(_, tree)| tree));
+        let after = names(&mut fresh.values());
+        let changed: HashSet<&str> = before
+            .symmetric_difference(&after)
+            .map(|(_, name, _)| name.as_str())
+            .collect();
+        let usings = self
+            .global_using_trees
+            .iter()
+            .any(|tree| fresh.contains_key(tree))
+            || fresh.values().any(has_global_using);
+        if changed.is_empty() && !usings {
+            return false;
+        }
+        let records: BTreeSet<usize> = self
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                matches!(
+                    symbol.type_kind(),
+                    Some(crate::TypeKind::Record | crate::TypeKind::RecordStruct)
+                ) && self.is_declared(symbol.id)
+            })
+            .filter(|symbol| {
+                symbol
+                    .as_named_type()
+                    .is_some_and(|detail| !detail.base_types.is_empty())
+            })
+            .flat_map(|symbol| symbol.locations.iter().map(|at| at.tree))
+            .collect();
+        if records.is_empty() {
+            return false;
+        }
+        usings
+            || records.iter().chain(&self.global_using_trees).any(|&tree| {
+                self.trees
+                    .source(tree)
+                    .is_some_and(|source| changed.iter().any(|name| source.text().contains(name)))
+            })
     }
 
     /// Whether a symbol was declared by a file of the program.
@@ -355,13 +486,14 @@ impl Compilation {
         }
     }
 
-    /// Where each class of a `new { ... }` that an edited file was the first
-    /// to write is written now; `None` where a shape is new, or no longer
-    /// written in these files.
+    /// Where each class of a `new { ... }` that an edited file is or was the
+    /// first to write is written now; `None` where a shape is new, or where
+    /// a file that is not edited may be the first to write it now.
     fn anonymous_types_moved(
         &self,
         fresh: &BTreeMap<usize, SyntaxTree>,
         trees: &EditedTrees<'_>,
+        rank: &dyn Fn(usize) -> usize,
     ) -> Option<HashMap<SymbolId, Location>> {
         let mut written: HashMap<Vec<String>, Location> = HashMap::new();
         for (names, location) in trees.anonymous_shapes() {
@@ -374,25 +506,31 @@ impl Compilation {
         for (names, &id) in &self.anonymous_types {
             // The class itself is nowhere; what the language gives it is at
             // the expression that was met first.
-            let members = &self.symbols.get(id).members;
-            let mut places = members
-                .iter()
-                .flat_map(|member| &self.symbols.get(*member).locations);
-            if places.any(|at| fresh.contains_key(&at.tree)) {
-                moved.insert(id, *written.get(names)?);
+            let first = place_of_anonymous(&self.symbols, id)?;
+            let place = |at: &Location| (rank(at.tree), at.span.start());
+            let now = written.get(names);
+            if fresh.contains_key(&first.tree) {
+                let now = now.filter(|now| rank(now.tree) <= rank(first.tree))?;
+                moved.insert(id, *now);
+            } else if let Some(now) = now
+                && place(now) < place(&first)
+            {
+                moved.insert(id, *now);
             }
         }
         Some(moved)
     }
 
     /// Takes what the files of `fresh` declared out of `symbols`, and gives
-    /// back the namespaces left without a declaration. `None` where a
-    /// symbol other than a namespace is half in these files.
+    /// back the namespaces left without a declaration; into `placed` go all
+    /// those these files declared. `None` where a symbol other than a
+    /// namespace is half in these files.
     fn take_out(
         &self,
         symbols: &mut Symbols,
         fresh: &BTreeMap<usize, SyntaxTree>,
         moved: &HashMap<SymbolId, Location>,
+        placed: &mut BTreeSet<SymbolId>,
     ) -> Option<Vec<SymbolId>> {
         let edited = |at: &Location| fresh.contains_key(&at.tree);
         // What is in an anonymous class moves with it.
@@ -410,6 +548,7 @@ impl Compilation {
                 if symbol.locations.iter().any(edited) {
                     let symbol = &mut symbols.symbols[index];
                     symbol.locations.retain(|at| !edited(at));
+                    placed.insert(symbol.id);
                     if symbol.locations.is_empty() {
                         emptied.push(symbol.id);
                     }
@@ -508,31 +647,132 @@ fn prune_namespaces(
     }
 }
 
-/// Puts the types declared since `before` where a lookup in their namespace
-/// expects them: what the source declares in the order it is written, and
-/// what assemblies declare after it.
-fn order_by_place(symbols: &mut Symbols, before: usize, metadata: &std::ops::Range<usize>) {
+/// Where a class the language declared for `new { ... }` was met first. The
+/// class itself is nowhere; what the language gives it is at the expression.
+fn place_of_anonymous(symbols: &Symbols, id: SymbolId) -> Option<Location> {
+    symbols
+        .get(id)
+        .members
+        .iter()
+        .find_map(|member| symbols.get(*member).locations.first().copied())
+}
+
+/// Names the classes of `new { ... }` again, which are numbered in the order
+/// they are met in: that is another once the first expression of one moved
+/// to another file, or a file came in between.
+fn number_anonymous_types(
+    symbols: &mut Symbols,
+    global: SymbolId,
+    types: &HashMap<Vec<String>, SymbolId>,
+    rank: &dyn Fn(usize) -> usize,
+) {
+    let ids: HashSet<SymbolId> = types.values().copied().collect();
+    let mut order: Vec<(Option<(usize, u32)>, SymbolId)> = ids
+        .iter()
+        .map(|&id| {
+            let first = place_of_anonymous(symbols, id);
+            (first.map(|at| (rank(at.tree), at.span.start())), id)
+        })
+        .collect();
+    order.sort_unstable();
+    let mut in_order = order.iter().map(|(_, id)| *id);
+    for member in &mut symbols.get_mut(global).members {
+        if ids.contains(member) {
+            *member = in_order.next().unwrap_or(*member);
+        }
+    }
+    let renamed: Vec<(SymbolId, String)> = order
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, (_, id))| (id, crate::declare::anonymous_type_name(ordinal)))
+        .filter(|(id, name)| symbols.get(*id).name != *name)
+        .collect();
+    if renamed.is_empty() {
+        return;
+    }
+    let gone: Vec<String> = renamed
+        .iter()
+        .map(|(id, _)| symbols.get(*id).name.clone())
+        .collect();
+    if let Some(index) = symbols.known_names_mut(global) {
+        for name in gone {
+            index.remove(&name);
+        }
+        for (id, name) in &renamed {
+            index.insert(name.clone(), vec![*id]);
+        }
+    }
+    for (id, name) in renamed {
+        symbols.get_mut(id).name = name;
+    }
+}
+
+/// Every type `scope` declares, as its namespace or type, its name, and its
+/// arity.
+fn names_of_types(scope: &SyntaxNode, within: &str, names: &mut HashSet<(String, String, usize)>) {
+    for child in scope.children() {
+        match child.kind() {
+            SyntaxKind::NamespaceDeclaration | SyntaxKind::FileScopedNamespaceDeclaration => {
+                let parts = crate::declare::namespace_parts(&child);
+                names_of_types(&child, &format!("{within}.{}", parts.join(".")), names);
+            }
+            kind if is_type_declaration(kind) => {
+                if let Some((name, arity)) = crate::declare::type_name(&child) {
+                    names_of_types(&child, &format!("{within}.{name}`{arity}"), names);
+                    names.insert((within.to_string(), name, arity));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Puts what was declared since `before`, and the namespaces `placed`, where
+/// the namespace around has them: what the source declares in the order it is
+/// written, and what assemblies declare after it. In the list of what the
+/// namespace holds, and among the others of its name.
+fn order_by_place(
+    symbols: &mut Symbols,
+    before: usize,
+    placed: &BTreeSet<SymbolId>,
+    metadata: &std::ops::Range<usize>,
+    rank: &dyn Fn(usize) -> usize,
+) {
+    let place = |symbols: &Symbols, id: SymbolId| {
+        let symbol = symbols.get(id);
+        let first = symbol.locations.first();
+        // A namespace out of an assembly is the source's too where a file
+        // declares it.
+        let loaded = metadata.contains(&id.index())
+            && (symbol.kind != SymbolKind::Namespace || first.is_none());
+        let first = first
+            .filter(|_| !loaded)
+            .map(|at| (rank(at.tree), at.span.start()));
+        // The classes of `new { ... }` are nowhere, and after the rest.
+        (loaded, first.is_none(), first)
+    };
     let new: HashSet<(SymbolId, String)> = symbols
         .symbols
         .range(before..symbols.len())
+        .chain(placed.iter().map(|id| symbols.get(*id)))
         .filter_map(|symbol| {
             let container = symbol.container?;
             (symbols.get(container).kind == SymbolKind::Namespace)
                 .then(|| (container, symbol.name.clone()))
         })
         .collect();
+    let containers: BTreeSet<SymbolId> = new.iter().map(|(container, _)| *container).collect();
+    for container in containers {
+        let mut members = std::mem::take(&mut symbols.get_mut(container).members);
+        members.sort_by_cached_key(|id| place(symbols, *id));
+        symbols.get_mut(container).members = members;
+    }
     for (container, name) in new {
         let mut ids = symbols.lookup(container, &name).to_vec();
         if ids.len() < 2 {
             continue;
         }
-        ids.sort_by_key(|id| {
-            let first = symbols.get(*id).locations.first();
-            (
-                metadata.contains(&id.index()),
-                first.map(|at| (at.tree, at.span.start())),
-            )
-        });
+        ids.sort_by_key(|id| place(symbols, *id));
         if let Some(index) = symbols.known_names_mut(container) {
             index.insert(name, ids);
         }
@@ -586,7 +826,9 @@ mod tests {
     }
 
     /// Every symbol the source declares, with the numbers of others in it
-    /// given as their names, in no order; the same for each declaration.
+    /// given as their names; the same for each declaration. Files are given
+    /// as their places. Only the lines are in no order: what a namespace
+    /// holds and what shares a name is.
     fn described(compilation: &Compilation) -> Vec<String> {
         let symbols = compilation.symbols();
         let named = |text: &str| -> String {
@@ -609,20 +851,21 @@ mod tests {
             }
             out + rest
         };
+        let place = |id: SymbolId| {
+            let at = symbols.get(id).locations.first();
+            at.map(|at| (compilation.tree_rank(at.tree), at.span))
+        };
+        let ranked = |mut symbol: Symbol| -> Symbol {
+            symbol.for_each_location(&mut |at: &mut Location| {
+                at.tree = compilation.tree_rank(at.tree);
+            });
+            symbol
+        };
         let mut out: Vec<String> = compilation
             .declared_symbols()
             .filter(|symbol| symbol.kind != SymbolKind::Local)
             .map(|symbol| {
-                let mut symbol = symbol.clone();
-                if symbol.kind == SymbolKind::Namespace {
-                    symbol.members.sort_by_key(|id| {
-                        let member = symbols.get(*id);
-                        (
-                            member.metadata_name(),
-                            member.locations.first().map(|l| l.tree),
-                        )
-                    });
-                }
+                let symbol = ranked(symbol.clone());
                 let of_container = symbols.index.get(&symbol.id).map(|names| {
                     let sorted: BTreeMap<_, _> =
                         names.iter().filter(|(_, ids)| !ids.is_empty()).collect();
@@ -631,17 +874,36 @@ mod tests {
                 named(&format!("{symbol:?} {of_container:?}"))
             })
             .collect();
-        for (place, id) in compilation.declarations.iter() {
-            out.push(named(&format!("{place:?} is {id:?}")));
+        for ((tree, span), id) in compilation.declarations.iter(&compilation.trees_in_order()) {
+            let tree = compilation.tree_rank(tree);
+            out.push(named(&format!("{tree} {span:?} is {id:?}")));
         }
         for symbol in compilation.declared_symbols() {
-            let nodes = compilation.declaration_nodes(symbol.id);
+            let nodes: Vec<_> = compilation
+                .declaration_nodes(symbol.id)
+                .iter()
+                .map(|(tree, span)| (compilation.tree_rank(*tree), *span))
+                .collect();
             if !nodes.is_empty() {
                 out.push(named(&format!("{:?} at {nodes:?}", symbol.id)));
             }
         }
         for (name, ids) in &compilation.extensions {
-            out.push(named(&format!("extension {name}: {ids:?}")));
+            let places: Vec<_> = ids.iter().map(|id| place(*id)).collect();
+            out.push(named(&format!("extension {name}: {ids:?} {places:?}")));
+        }
+        // The classes of `new { ... }` stand nowhere.
+        let types: Vec<SymbolId> = compilation
+            .all_types()
+            .filter(|ty| !ty.locations.is_empty() || compilation.is_from_metadata(ty.id))
+            .map(|ty| ty.id)
+            .collect();
+        out.push(named(&format!("in all: {types:?}")));
+        for symbol in compilation.declared_symbols() {
+            if symbol.kind == SymbolKind::NamedType {
+                let derived = compilation.derived_source_types(symbol.id, true);
+                out.push(named(&format!("{:?} has under it {derived:?}", symbol.id)));
+            }
         }
         out.push(named(&format!("{:?}", compilation.special_types)));
         out.sort();
@@ -649,13 +911,12 @@ mod tests {
     }
 
     fn problems(compilation: &Compilation) -> Vec<String> {
-        let mut out: Vec<String> = compilation
-            .semantic_diagnostics()
+        compilation
+            .diagnostics()
             .iter()
+            .chain(&compilation.semantic_diagnostics())
             .map(|entry| compilation.render(entry))
-            .collect();
-        out.sort();
-        out
+            .collect()
     }
 
     /// An assembly to refer to: its symbols come between those the source
@@ -675,16 +936,19 @@ mod tests {
 
     /// Makes `after` of `before` by splicing, one step or none, and checks
     /// it against `after` declared whole, with an assembly referred to and
-    /// without. The files keep their order: one that is gone is an empty one.
+    /// without. A file is known by its name, and stands where `after` has
+    /// it: one that is gone is an empty one there.
     fn spliced(before: &[(&str, &str)], after: &[(&str, &str)]) -> Option<()> {
-        spliced_beside(before, after, &[])?;
-        spliced_beside(before, after, &[REFERENCE])
+        spliced_beside(before, after, &[], true)?;
+        spliced_beside(before, after, &[REFERENCE], true)
     }
 
+    /// `and_back` where the way back can be spliced too.
     fn spliced_beside(
         before: &[(&str, &str)],
         after: &[(&str, &str)],
         references: &[&[u8]],
+        and_back: bool,
     ) -> Option<()> {
         let old = compiled(trees(before), references);
         assert_eq!(
@@ -693,20 +957,27 @@ mod tests {
         );
         let offset = old.corlib_trees;
         let new = trees(after);
+        let was = |name: &str| before.iter().position(|(earlier, _)| *earlier == name);
         let edits: Vec<FileEdit> = new
             .iter()
             .enumerate()
-            .filter_map(|(index, tree)| match before.get(index) {
-                Some((_, text)) if *text == after[index].1 => None,
-                Some(_) if after[index].1.is_empty() => Some(FileEdit::Removed(offset + index)),
-                Some(_) => Some(FileEdit::Replaced(offset + index, tree.clone())),
-                None => Some(FileEdit::Added(tree.clone())),
+            .filter_map(|(index, tree)| match was(after[index].0) {
+                Some(at) if before[at].1 == after[index].1 => None,
+                Some(at) if after[index].1.is_empty() => Some(FileEdit::Removed(offset + at)),
+                Some(at) => Some(FileEdit::Replaced(offset + at, tree.clone())),
+                None => Some(FileEdit::Added {
+                    tree: tree.clone(),
+                    before: after[index..]
+                        .iter()
+                        .find_map(|(name, _)| was(name))
+                        .map(|at| offset + at),
+                }),
             })
             .collect();
         // Asked for before, to be carried over.
         let _ = crate::obsolete::declared_notices(&old);
         let _ = crate::priority::declared_priorities(&old);
-        let (made, _) = old.with_files_edited(edits)?;
+        let (made, added) = old.with_files_edited(edits)?;
         let whole = compiled(new, references);
         let (one, other) = (described(&made), described(&whole));
         let without = |all: &[String], known: &[String]| -> Vec<String> {
@@ -727,11 +998,15 @@ mod tests {
         let read = Compilation::read_snapshot(&made.write_snapshot()).expect("a snapshot");
         assert_eq!(described(&read), one);
         assert_eq!(read.metadata_end, made.metadata_end);
+        if !and_back {
+            return Some(());
+        }
         // And it can be edited on: back to how it was.
         let back: Vec<FileEdit> = trees(before)
             .into_iter()
             .enumerate()
             .map(|(index, tree)| FileEdit::Replaced(offset + index, tree))
+            .chain(added.into_iter().map(FileEdit::Removed))
             .collect();
         let (back, _) = made.with_files_edited(back)?;
         if before.len() == after.len() {
@@ -815,6 +1090,114 @@ mod tests {
     }
 
     #[test]
+    fn a_file_is_added_where_it_stands_among_the_others() {
+        let user = "class User { static void F() { \"\".Zq(); } }";
+        let one = "namespace N { class Zq { } class Twice { } class Under : Zq { } } \
+                   static class One { public static void Zq(this string s) { } }";
+        let other = "namespace N { class Zq<T> { } class Twice { } class Below : Zq { } } \
+                     static class Other { public static void Zq(this string s) { } }";
+        let first = [("A.cs", one), ("B.cs", user), ("C.cs", other)];
+        // Of an attribute on two parts the second is one too many.
+        let marked = "[System.Flags] partial class Marked { }";
+        let files = [("A.cs", marked), ("B.cs", marked)];
+        spliced(&files[1..], &files).expect("the first part");
+        // The first, one in the middle, and two at once.
+        spliced(&first[1..], &first).expect("the first");
+        spliced(&[first[0], first[2]], &first).expect("the second");
+        spliced(&first[2..], &first).expect("the first two");
+        // One edited, another before it and one after it gone.
+        spliced(
+            &first[1..],
+            &[first[0], ("B.cs", "class User { int _x; }"), ("C.cs", "")],
+        )
+        .expect("all of it");
+    }
+
+    #[test]
+    fn a_namespace_stands_where_it_is_first_declared_now() {
+        let of = |name: &str| format!("namespace N.{name} {{ class {name} {{ }} }}");
+        let (one, two, more) = (of("One"), of("Two"), "namespace N.One { class More { } }");
+        let files = [("A.cs", &one[..]), ("B.cs", &two[..]), ("C.cs", more)];
+        spliced(&files, &[("A.cs", ""), files[1], files[2]]).expect("the first gone");
+        spliced(&files[1..], &files).expect("one before it");
+    }
+
+    #[test]
+    fn an_error_of_syntax_stays_after_an_edit_inside_a_body() {
+        let old = compiled(trees(&[("B.cs", "class B { int F() => 1; int x }")]), &[]);
+        let tree = |text: &str| parse(SourceText::new("A.cs", text));
+        let add = FileEdit::Added {
+            tree: tree("class A { int F() => 1; int y }"),
+            before: Some(old.corlib_trees),
+        };
+        let (made, added) = old.with_files_edited(vec![add]).expect("spliced");
+        let made = made
+            .with_tree_replaced(added[0], tree("class A { int F() => 234; int y }"))
+            .expect("replaced");
+        let files: Vec<usize> = made.diagnostics().iter().map(|entry| entry.tree).collect();
+        assert_eq!(files, [added[0], old.corlib_trees]);
+    }
+
+    #[test]
+    fn what_is_declared_again_keeps_its_place_among_the_rest() {
+        let part = |name: &str, more: &str| {
+            format!(
+                "namespace N {{ partial class Shape {{ }} class {name} : Shape {{ {more} }} class Zq{more_arity} {{ }} }} \
+                 static class In{name} {{ public static void Zq(this string s) {{ }} }}",
+                more_arity = if name == "A" { "" } else { "<T>" }
+            )
+        };
+        let (a, b, c) = (part("A", ""), part("B", ""), part("C", ""));
+        let user = "class User { static void F() { \"\".Zq(); N.Zq z; } }";
+        let edited = part("A", "int _more;");
+        spliced(
+            &[("A.cs", &a), ("B.cs", &b), ("C.cs", &c), ("U.cs", user)],
+            &[
+                ("A.cs", &edited),
+                ("B.cs", &b),
+                ("C.cs", &c),
+                ("U.cs", user),
+            ],
+        )
+        .expect("spliced");
+    }
+
+    #[test]
+    fn a_namespace_of_an_assembly_is_the_sources_once_a_file_declares_it() {
+        let before = [("A.cs", "class A { }")];
+        let old = compiled(trees(&before), &[REFERENCE]);
+        let foreign = old
+            .symbols()
+            .lookup_namespace(old.global, "Demo")
+            .expect("a namespace of the assembly");
+        assert!(old.is_from_metadata(foreign));
+
+        let text = "namespace Demo.Extra { class B { int F() { return 1; } } }";
+        let tree = |text: &str| parse(SourceText::new("B.cs", text));
+        let add = FileEdit::Added {
+            tree: tree(text),
+            before: None,
+        };
+        let (made, added) = old.with_files_edited(vec![add]).expect("spliced");
+        let whole = |text| compiled(trees(&[before[0], ("B.cs", text)]), &[REFERENCE]);
+        assert_eq!(described(&made), described(&whole(text)));
+        assert!(!made.is_from_metadata(foreign));
+
+        // Moved by an edit that declares nothing.
+        let moved = "\n\nnamespace Demo.Extra { class B { int F() { return 23; } } }";
+        let made = made
+            .with_tree_replaced(added[0], tree(moved))
+            .expect("replaced");
+        assert_eq!(described(&made), described(&whole(moved)));
+
+        let (made, _) = made
+            .with_files_edited(vec![FileEdit::Removed(added[0])])
+            .expect("spliced");
+        assert!(made.is_from_metadata(foreign));
+        assert_eq!(described(&made), described(&old));
+    }
+
+    #[test]
     fn a_type_declared_twice_is_reported_again() {
         let twice = "namespace Game { class Match { } }";
         spliced(
@@ -856,6 +1239,51 @@ mod tests {
             .is_none(),
             "a shape nobody declared"
         );
+    }
+
+    #[test]
+    fn anonymous_classes_are_numbered_as_they_are_met() {
+        let empty = "class A { }";
+        let two = "class B { object F() => new { X = 1, Y = 2 }; }";
+        let three = "class C { System.Action F() => new { P = 1, Q = 2, R = 3 }; }";
+        let same = "class A { object F() => new { P = 1, Q = 2, R = 3 }; }";
+        let after = [("A.cs", same), ("B.cs", two), ("C.cs", three)];
+        // Back, the first to write the shape would be a file after `A.cs`,
+        // which is refused below.
+        spliced_beside(
+            &[("A.cs", empty), ("B.cs", two), ("C.cs", three)],
+            &after,
+            &[],
+            false,
+        )
+        .expect("a shape met earlier");
+        spliced_beside(&after[1..], &after, &[], false).expect("a file before the rest");
+        // The first to write it is C now or B, which only B can say.
+        assert!(
+            spliced(
+                &[("A.cs", same), ("B.cs", three), ("C.cs", empty)],
+                &[("A.cs", empty), ("B.cs", three), ("C.cs", same)],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_record_whose_base_may_be_another_is_declared_whole() {
+        let record = "namespace N.M { record R : B { public int Y; } }";
+        let base = "namespace N { record B(int X); }";
+        let files = [("A.cs", record), ("B.cs", base), ("C.cs", "class C { }")];
+        let with = |text| [files[0], files[1], ("C.cs", text)];
+        assert!(spliced(&files, &with("namespace N.M { class B { } }")).is_none());
+        assert!(spliced(&files, &with("global using System;")).is_none());
+        // One the record does not name.
+        let old = compiled(trees(&files), &[]);
+        let edited = parse(SourceText::new(
+            "C.cs",
+            "class C { int _x; } class Other { }",
+        ));
+        let edit = FileEdit::Replaced(old.corlib_trees + 2, edited);
+        assert!(old.with_files_edited(vec![edit]).is_some());
     }
 
     #[test]

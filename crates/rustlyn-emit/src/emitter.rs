@@ -6019,7 +6019,10 @@ impl Emitter<'_> {
                 .locations
                 .first()
                 .map_or((usize::MAX, 0), |location| {
-                    (location.tree, location.span.start() as usize)
+                    (
+                        self.compilation.tree_rank(location.tree),
+                        location.span.start() as usize,
+                    )
                 })
         };
         // Where each member sorts, how many rows it stands for, and where

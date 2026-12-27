@@ -110,7 +110,7 @@ fn uses_of(view: &View<'_>, facts: &Facts, symbol: SymbolId) -> Vec<Use> {
         .map(|location| location.tree)
         .filter(|&tree| tree != view.tree)
         .collect();
-    trees.sort_unstable();
+    trees.sort_unstable_by_key(|&tree| view.compilation().tree_rank(tree));
     trees.dedup();
     for tree in trees {
         let Some(mut other) = view.semantic.view(tree) else {

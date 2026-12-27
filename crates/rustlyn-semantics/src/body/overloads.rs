@@ -832,7 +832,7 @@ impl BodyBinder<'_> {
                 .get(method)
                 .locations
                 .first()
-                .map(|location| (location.tree, location.span.start()))
+                .map(|location| (compilation.tree_rank(location.tree), location.span.start()))
         };
         let (first, second) = if place(rival.0) < place(chosen.0) {
             (&rival, chosen)

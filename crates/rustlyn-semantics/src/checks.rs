@@ -65,10 +65,13 @@ impl Compilation {
         checker.constants();
         checker.enumerators();
         let trees = match tree {
-            Some(tree) => tree..tree + 1,
-            None => self.corlib_trees..self.trees().len(),
+            Some(tree) => vec![tree],
+            None => self.trees_in_order(),
         };
         for tree in trees {
+            if tree < self.corlib_trees {
+                continue;
+            }
             crate::obsolete::check_declarations(&checker.binder, tree, &mut checker.found);
             crate::warnings::check(&checker.binder, tree, &mut checker.found);
             crate::constraints::check_declarations(&checker.binder, tree, &mut checker.found);
@@ -99,9 +102,22 @@ struct Checker<'a> {
     found: Diagnostics,
 }
 
-impl Checker<'_> {
+impl<'a> Checker<'a> {
     fn covers(&self, tree: usize) -> bool {
         self.tree.is_none_or(|wanted| wanted == tree)
+    }
+
+    /// What the source declares: in order for a list of all of the errors,
+    /// and as it comes for those of one file, which are asked for at every
+    /// key typed.
+    fn declared(&self) -> impl Iterator<Item = &'a crate::symbol::Symbol> + use<'a> {
+        let compilation = self.compilation;
+        let ordered = self.tree.is_none().then(|| compilation.declared_in_order());
+        let rest = ordered.is_none().then(|| compilation.declared_symbols());
+        ordered
+            .into_iter()
+            .flatten()
+            .chain(rest.into_iter().flatten())
     }
 
     fn report(&mut self, location: Location, code: ErrorCode, args: &[&str]) {
@@ -117,7 +133,7 @@ impl Checker<'_> {
         let compilation = self.compilation;
         let symbols = compilation.symbols();
         let mut sink = Diagnostics::new();
-        for symbol in compilation.declared_symbols() {
+        for symbol in self.declared() {
             match &symbol.detail {
                 Detail::NamedType(detail) => {
                     for base in detail
@@ -666,6 +682,8 @@ impl Checker<'_> {
         // The files before this one that say something of the same things.
         let mut earlier = std::collections::BTreeSet::new();
         let own = self.compilation.tree_assembly(tree);
+        let is_earlier =
+            |at: &usize| self.compilation.tree_rank(*at) < self.compilation.tree_rank(tree);
         for (owner, ..) in &here {
             match owner {
                 Attributed::Symbol(symbol) | Attributed::Part(symbol, _) => earlier.extend(
@@ -675,10 +693,11 @@ impl Checker<'_> {
                         .locations
                         .iter()
                         .map(|location| location.tree)
-                        .filter(|at| *at < tree && self.compilation.tree_assembly(*at) == own),
+                        .filter(|at| is_earlier(at) && self.compilation.tree_assembly(*at) == own),
                 ),
                 Attributed::Assembly(assembly) => {
-                    earlier.extend((self.compilation.corlib_trees..tree).filter(|at| {
+                    let files = self.compilation.corlib_trees..self.compilation.trees().len();
+                    earlier.extend(files.filter(is_earlier).filter(|at| {
                         self.compilation.tree_assembly(*at) == *assembly
                             && (crate::obsolete::says(self.compilation, *at, "[assembly:")
                                 || crate::obsolete::says(self.compilation, *at, "[module:"))
@@ -1235,7 +1254,7 @@ impl Checker<'_> {
         // A circle is found by working a member of it out, so every
         // constant of the files checked is, which caches what the bodies
         // and the emitter ask for next.
-        for symbol in compilation.declared_symbols() {
+        for symbol in self.declared() {
             if symbol.kind != SymbolKind::Field
                 || compilation.is_from_corlib(symbol.id)
                 || !symbol
@@ -1257,7 +1276,8 @@ impl Checker<'_> {
                 .iter()
                 .filter_map(|member| {
                     let location = symbols.get(*member).locations.first()?;
-                    Some(((location.tree, location.span.start()), *member, *location))
+                    let place = (compilation.tree_rank(location.tree), location.span.start());
+                    Some((place, *member, *location))
                 })
                 .min_by_key(|(place, _, _)| *place);
             let Some((_, member, location)) = first else {
@@ -1278,7 +1298,7 @@ impl Checker<'_> {
     fn enumerators(&mut self) {
         let compilation = self.compilation;
         let symbols = compilation.symbols();
-        for symbol in compilation.declared_symbols() {
+        for symbol in self.declared() {
             if symbol.kind != SymbolKind::NamedType
                 || compilation.is_from_corlib(symbol.id)
                 || symbol.type_kind() != Some(TypeKind::Enum)
@@ -1337,7 +1357,7 @@ impl Checker<'_> {
 
     fn types(&mut self) {
         let compilation = self.compilation;
-        for symbol in compilation.declared_symbols() {
+        for symbol in self.declared() {
             if symbol.kind != SymbolKind::NamedType
                 || compilation.is_from_corlib(symbol.id)
                 || !symbol
@@ -1414,7 +1434,10 @@ impl Checker<'_> {
         let mut members = self.own_members(ty);
         members.sort_by_key(|member| {
             let location = symbols.get(*member).locations[0];
-            (location.tree, location.span.start())
+            (
+                self.compilation.tree_rank(location.tree),
+                location.span.start(),
+            )
         });
         let type_name = symbols.qualified_name(ty);
         // Each member is compared with the earlier ones of its own name and

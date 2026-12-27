@@ -280,7 +280,8 @@ impl Compilation {
         let declarations = self
             .declarations
             .with_files(self.trees.len(), moved.into_iter());
-        let declaration_nodes = DeclaringNodes::new(symbols.len(), &declarations);
+        let declaration_nodes =
+            DeclaringNodes::new(symbols.len(), &declarations, &self.trees_in_order());
 
         let new_trees: HashMap<usize, &SyntaxTree> = replaced
             .iter()
@@ -293,7 +294,7 @@ impl Compilation {
         // rebuilt file by file, the edited ones from their new trees.
         let mut diagnostics = Vec::with_capacity(self.diagnostics.len());
         let mut old_syntax = self.diagnostics[..syntax].iter().peekable();
-        for at in 0..self.trees.len() {
+        for at in self.trees_in_order() {
             let mut own = Vec::new();
             while old_syntax.peek().is_some_and(|entry| entry.tree == at) {
                 own.push(old_syntax.next().expect("peeked").clone());
@@ -328,7 +329,7 @@ impl Compilation {
                 .filter(|(_, tree)| has_global_using(tree))
                 .map(|(at, _)| *at),
         );
-        global_using_trees.sort_unstable();
+        global_using_trees.sort_unstable_by_key(|&tree| self.tree_rank(tree));
 
         let mut trees = None::<crate::trees::Trees>;
         for (index, tree) in &replaced {
@@ -356,6 +357,8 @@ impl Compilation {
             loaded: self.loaded.clone(),
             metadata_floor: self.metadata_floor,
             metadata_end: self.metadata_end,
+            tree_ranks: self.tree_ranks.clone(),
+            adopted: self.adopted.clone(),
             base_types: SymbolCache::new(self.metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: self.extensions.clone(),
@@ -488,7 +491,7 @@ impl Compilation {
                 }
                 for base in touched_bases {
                     if let Some(derived) = updated.get_mut(&base) {
-                        derived.sort_unstable_by_key(|id| id.0);
+                        derived.sort_unstable_by_key(|id| compilation.order_of(*id));
                         derived.dedup();
                     }
                 }
@@ -523,9 +526,10 @@ impl Compilation {
             }
         }
         if self.declarations != other.declarations {
+            let order = self.trees_in_order();
             let missing = self
                 .declarations
-                .iter()
+                .iter(&order)
                 .find(|((tree, span), value)| other.declarations.get(*tree, *span) != Some(*value));
             return Some(format!("declarations differ: {missing:?}"));
         }
@@ -720,6 +724,27 @@ public class OverloadResolutionPriorityAttribute : System.Attribute { public Ove
             )
             .expect("an edit of an attribute");
         assert_eq!(ids(&again), ["ID2"]);
+    }
+
+    #[test]
+    fn who_derives_from_whom_does_not_depend_on_what_was_asked_before() {
+        let text =
+            "public class P { public class N { } } public class N : P { } public class D : N { }";
+        let compilation = || Compilation::create(vec![parse(SourceText::new("A.cs", text))]);
+        let under = |compilation: &Compilation, name: &str| -> Vec<String> {
+            let ty = compilation.type_by_metadata_name(name).expect("a type");
+            compilation
+                .derived_source_types(ty, false)
+                .into_iter()
+                .map(|id| compilation.symbols().qualified_name(id))
+                .collect()
+        };
+        let asked = compilation();
+        assert!(asked.semantic_diagnostics().is_empty());
+        for compilation in [&compilation(), &asked] {
+            assert_eq!(under(compilation, "N"), ["D"]);
+            assert!(under(compilation, "P+N").is_empty());
+        }
     }
 
     #[test]

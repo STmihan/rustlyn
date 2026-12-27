@@ -103,6 +103,14 @@ pub struct Compilation {
     /// The first symbol past those: from here on they are the source's
     /// again, declared since by the files edited ([`crate::splice`]).
     pub(crate) metadata_end: usize,
+    /// Where each tree stands among the others, by its number: a file added
+    /// since is numbered after them all, wherever its place is. Empty while
+    /// the numbers are the places.
+    pub(crate) tree_ranks: Vec<u32>,
+    /// The namespaces numbered among what assemblies declare which a file
+    /// has declared since: they are the source's, as they would be had it
+    /// been declared with that file.
+    pub(crate) adopted: Vec<SymbolId>,
     /// What each type extends and implements, worked out once.
     ///
     /// This is a property of the compilation and not of whoever asked, so it
@@ -536,6 +544,8 @@ impl Compilation {
             loaded,
             metadata_floor,
             metadata_end,
+            tree_ranks: Vec::new(),
+            adopted: Vec::new(),
             base_types: SymbolCache::new(metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
@@ -576,13 +586,85 @@ impl Compilation {
         let all = &self.symbols.symbols;
         all.range(0..self.metadata_floor)
             .chain(all.range(self.metadata_end..all.len()))
+            .chain(self.adopted.iter().map(|id| self.symbols.get(*id)))
+    }
+
+    /// The same in the order a compilation made of these files at once has
+    /// them, which their numbers are not once files were edited.
+    pub(crate) fn declared_in_order(&self) -> Vec<&crate::symbol::Symbol> {
+        let mut all: Vec<_> = self.declared_symbols().collect();
+        if !self.is_numbered_in_order() {
+            all.sort_by_key(|symbol| self.order_of(symbol.id));
+        }
+        all
+    }
+
+    /// Whether the symbols and the trees are numbered in their order: as
+    /// long as no file was declared again.
+    fn is_numbered_in_order(&self) -> bool {
+        self.tree_ranks.is_empty() && self.metadata_end == self.symbols.len()
+    }
+
+    /// Where tree `tree` stands among the others: what to compare instead of
+    /// the numbers of trees where the first of several files is wanted.
+    #[must_use]
+    pub fn tree_rank(&self, tree: usize) -> usize {
+        self.tree_ranks
+            .get(tree)
+            .map_or(tree, |&rank| rank as usize)
+    }
+
+    /// The trees in their order.
+    pub(crate) fn trees_in_order(&self) -> Vec<usize> {
+        let mut trees: Vec<usize> = (0..self.trees.len()).collect();
+        if !self.tree_ranks.is_empty() {
+            trees.sort_by_key(|&tree| self.tree_rank(tree));
+        }
+        trees
+    }
+
+    /// What to order symbols by where the order they are declared in is
+    /// wanted: the source's before those of assemblies, by their files. The
+    /// number of a symbol says that only until a file is edited.
+    #[must_use]
+    pub fn order_of(&self, symbol: SymbolId) -> (bool, usize, u32) {
+        if self.is_from_metadata(symbol) {
+            return (true, 0, symbol.0);
+        }
+        // A file is always declared whole, so within it the numbers do.
+        let file = if self.is_numbered_in_order() {
+            0
+        } else {
+            self.symbols
+                .get(symbol)
+                .locations
+                .first()
+                .map_or(usize::MAX, |at| self.tree_rank(at.tree))
+        };
+        (false, file, symbol.0)
     }
 
     /// The indexes worked out from the symbols and declarations rather than
     /// kept: which nodes declare each symbol, every extension method by name,
     /// and where the special types are.
     pub(crate) fn derive_indexes(&mut self) {
-        self.declaration_nodes = DeclaringNodes::new(self.symbols.len(), &self.declarations);
+        self.declaration_nodes = DeclaringNodes::new(
+            self.symbols.len(),
+            &self.declarations,
+            &self.trees_in_order(),
+        );
+        self.adopted = if self.is_numbered_in_order() {
+            Vec::new()
+        } else {
+            self.symbols
+                .symbols
+                .range(self.metadata_floor..self.metadata_end)
+                .filter(|symbol| {
+                    symbol.kind == SymbolKind::Namespace && !symbol.locations.is_empty()
+                })
+                .map(|symbol| symbol.id)
+                .collect()
+        };
         // The source's before those of assemblies, wherever they are numbered.
         let loaded = self.metadata_floor..self.metadata_end;
         let in_order = self
@@ -609,6 +691,11 @@ impl Compilation {
                     .entry(symbol.name.clone())
                     .or_default()
                     .push(symbol.id);
+            }
+        }
+        if !self.is_numbered_in_order() {
+            for named in extensions.values_mut().chain(members.values_mut()) {
+                named.sort_by_cached_key(|id| self.order_of(*id));
             }
         }
         self.extensions = extensions;
@@ -1000,7 +1087,7 @@ impl Compilation {
             }
         }
         for derived in map.values_mut() {
-            derived.sort_unstable_by_key(|id| id.0);
+            derived.sort_unstable_by_key(|id| self.order_of(*id));
             derived.dedup();
         }
         drop(timing);
@@ -1047,7 +1134,7 @@ impl Compilation {
             };
             let inserted = lock(&self.resolving).insert((thread, ty));
             let context = binder.context_at(tree, &node);
-            let base = binder.resolve_type(&node, &context, &mut sink);
+            let base = binder.resolve_base_of(ty, &node, &context, &mut sink);
             if inserted {
                 lock(&self.resolving).remove(&(thread, ty));
             }
@@ -1302,6 +1389,7 @@ impl Compilation {
     #[must_use]
     pub fn is_from_metadata(&self, symbol: SymbolId) -> bool {
         (self.metadata_floor..self.metadata_end).contains(&symbol.index())
+            && (self.adopted.is_empty() || !self.adopted.contains(&symbol))
     }
 
     /// Which assembly tree `tree` goes into, by its number in
@@ -1798,8 +1886,10 @@ impl Compilation {
         let mut sink = self.check_declarations(None);
 
         // Then the bodies, where names and expressions are bound.
-        for tree in self.corlib_trees..self.trees.len() {
-            sink.extend(crate::model::SemanticModel::new(self, tree).body_diagnostics());
+        for tree in self.trees_in_order() {
+            if tree >= self.corlib_trees {
+                sink.extend(crate::model::SemanticModel::new(self, tree).body_diagnostics());
+            }
         }
 
         // A type written once can be asked about many times — an alias at
@@ -1974,8 +2064,10 @@ impl Compilation {
 
     /// Every type declared anywhere, in declaration order.
     pub fn all_types(&self) -> impl Iterator<Item = &crate::symbol::Symbol> {
-        self.symbols
-            .iter()
+        let loaded = self.metadata_floor..self.metadata_end;
+        self.declared_in_order()
+            .into_iter()
+            .chain(self.symbols.symbols.range(loaded))
             .filter(|symbol| symbol.kind == SymbolKind::NamedType)
     }
 }

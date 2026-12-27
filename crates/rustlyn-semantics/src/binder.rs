@@ -132,6 +132,10 @@ pub struct Binder<'a> {
 struct EphemeralTree {
     tree: usize,
     root: SyntaxNode,
+    /// The type whose base list is being read, which has no bases until it
+    /// is: a name in the list is not looked for among what they declare,
+    /// whether somebody asked for the bases before or not.
+    basing: std::sync::Mutex<Option<SymbolId>>,
     imports:
         std::sync::Mutex<std::collections::HashMap<crate::compilation::ImportsKey, Vec<Import>>>,
 }
@@ -409,6 +413,7 @@ impl<'a> Binder<'a> {
             ephemeral: Some(EphemeralTree {
                 tree,
                 root,
+                basing: std::sync::Mutex::new(None),
                 imports: std::sync::Mutex::new(std::collections::HashMap::new()),
             }),
         }
@@ -1721,6 +1726,13 @@ impl<'a> Binder<'a> {
         if let Some(bases) = self.compilation.metadata_bases(ty) {
             return bases.to_vec();
         }
+        if self
+            .ephemeral
+            .as_ref()
+            .is_some_and(|ephemeral| *crate::compilation::lock(&ephemeral.basing) == Some(ty))
+        {
+            return Vec::new();
+        }
         // Either the answer, or — for a type already on the stack — an empty
         // list, which breaks the cycle without breaking the lookup.
         if let Some(answer) = self.compilation.cached_base_types(ty) {
@@ -1802,6 +1814,26 @@ impl<'a> Binder<'a> {
 
         self.compilation.cache_base_types(ty, resolved.clone());
         resolved
+    }
+
+    /// The type `node` names in the base list of `ty`, with a binder over
+    /// an ephemeral tree.
+    pub(crate) fn resolve_base_of(
+        &self,
+        ty: SymbolId,
+        node: &SyntaxNode,
+        context: &Context,
+        sink: &mut Diagnostics,
+    ) -> Type {
+        let basing = |now: Option<SymbolId>| {
+            if let Some(ephemeral) = &self.ephemeral {
+                *crate::compilation::lock(&ephemeral.basing) = now;
+            }
+        };
+        basing(Some(ty));
+        let base = self.resolve_type(node, context, sink);
+        basing(None);
+        base
     }
 
     /// Whether a type parameter is held to a value type: by its own `where T

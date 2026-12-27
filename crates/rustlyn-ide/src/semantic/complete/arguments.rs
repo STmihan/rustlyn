@@ -144,7 +144,7 @@ fn candidates(view: &mut View<'_>, list: &SyntaxNode) -> Vec<SymbolId> {
                     for ty in enclosing {
                         let mut types: Vec<SymbolId> =
                             view.types_of(&Type::named(ty)).into_iter().collect();
-                        types.sort_by_key(|id| id.index());
+                        types.sort_by_key(|id| view.compilation().order_of(*id));
                         all.extend(methods_named(view, &types, &name));
                     }
                     all

@@ -51,6 +51,15 @@ macro_rules! error_codes {
                 self as u16
             }
 
+            /// The code printed as this number, where there is one.
+            #[must_use]
+            pub const fn from_number(number: u16) -> Option<Self> {
+                match number {
+                    $( $number => Some(Self::$name), )*
+                    _ => None,
+                }
+            }
+
             /// The severity this code carries unless a caller overrides it.
             #[must_use]
             pub const fn default_severity(self) -> Severity {

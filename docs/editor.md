@@ -145,7 +145,7 @@ when it quits. There are two ways to cover those assemblies:
 
 Code kept in the project outlives the server that wrote it, so a session asks before it
 compiles any: an assembly's code is read while its `.rustlyn-stamp` is the hash of what
-the generators would be given now. Otherwise `Temp/GeneratedCode` is asked — with a stamp,
+the generators would be given now, and what is there is what they wrote. Otherwise `Temp/GeneratedCode` is asked — with a stamp,
 the same question; without one it is Unity's own, and with a `.pilot-stamp` that of an
 editor that runs the generators itself, and is read — and where nothing fits, the
 session's generators run for the assembly. One place is read for each assembly, never two.
@@ -171,9 +171,13 @@ without parsing untouched files). An edit that changes declarations, or a file a
 gone, takes the declarations of those files — and of every file with another part of
 their partial types — out of the symbol table and declares them again
 (`Compilation::with_files_edited`); the table is in chunks the two compilations share,
-so only what the edit touches is copied. What a file alone does not decide compiles the
-project whole: records, classes with a primary constructor, extension blocks, top-level
-statements, a new shape of `new { ... }`. On large projects (> 64 files), cold
+so only what the edit touches is copied. The numbers of trees and symbols no longer say
+what comes first then, and the compilation keeps the order of the files beside them
+(`Compilation::tree_rank`, `order_of`), so that it answers as one compiled whole does: which
+of two types of a name is the duplicate, and what a list begins with. What a file alone does
+not decide compiles the project whole: records, classes with a primary constructor, extension
+blocks, top-level statements, a new shape of `new { ... }`, and a type added, gone or renamed
+whose name is written where a record is, since its base may be another now. On large projects (> 64 files), cold
 parsing streams through a bounded 128-tree window and releases parsed syntax trees into
 an on-demand lazy cache (a sharded LRU of 16 × 32 = 512 trees in `Trees`) to keep peak
 RAM bounded. Bodies are bound on demand, one at a time, and kept in a bounded cache
@@ -243,7 +247,9 @@ Rustlyn build itself). `rln_load_compilation` reads the sections back on every c
 without parsing trees:
 declarations and derivation/obsolete/priority tables are already populated, and a file's
 tree is parsed on demand into the bounded LRU cache under the same symbols, hence with
-the same offsets. Who derives from whom is found by parsing only the headers of types, cut
+the same offsets. What declaring reported is written too, or an error in a file nobody
+edits would not be told again. Every section has a checksum, and a snapshot that is damaged,
+or was made of another folder, is not read. Who derives from whom is found by parsing only the headers of types, cut
 out of each file, and not every file once more. The first `rln_compile` after loading validates files in batched
 per-directory metadata checks (`batch_stamps`) and, if nothing changed, returns
 `unchanged` and keeps what was loaded; edits update the reloaded compilation as they do

@@ -73,17 +73,22 @@ impl Declarations {
         &self.files
     }
 
-    /// Every node with its symbol, by file and place.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = ((usize, TextSpan), SymbolId)> {
-        self.files.iter().enumerate().flat_map(|(tree, nodes)| {
-            nodes
+    /// Every node of the files `order` names, with its symbol, by place in
+    /// each.
+    pub(crate) fn iter<'a>(
+        &'a self,
+        order: &'a [usize],
+    ) -> impl Iterator<Item = ((usize, TextSpan), SymbolId)> + 'a {
+        order.iter().flat_map(|&tree| {
+            self.files[tree]
                 .iter()
                 .map(move |&(span, symbol)| ((tree, span), symbol))
         })
     }
 }
 
-/// The nodes that declare each symbol, by file and place.
+/// The nodes that declare each symbol, by file, in the order the files are
+/// in, and place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DeclaringNodes {
     /// Where the nodes of each symbol start, and those of the last end.
@@ -92,10 +97,10 @@ pub(crate) struct DeclaringNodes {
 }
 
 impl DeclaringNodes {
-    /// Those of a program of `symbols` symbols.
-    pub(crate) fn new(symbols: usize, declarations: &Declarations) -> Self {
+    /// Those of a program of `symbols` symbols, with its files in `order`.
+    pub(crate) fn new(symbols: usize, declarations: &Declarations, order: &[usize]) -> Self {
         let mut starts = vec![0u32; symbols + 1];
-        for (_, symbol) in declarations.iter() {
+        for (_, symbol) in declarations.iter(order) {
             starts[symbol.index() + 1] += 1;
         }
         let mut total = 0;
@@ -106,7 +111,7 @@ impl DeclaringNodes {
         // Met by file and place, so each symbol's are in that order too.
         let mut next = starts.clone();
         let mut nodes = vec![(0, TextSpan::new(0, 0)); total as usize];
-        for (place, symbol) in declarations.iter() {
+        for (place, symbol) in declarations.iter(order) {
             let at = &mut next[symbol.index()];
             nodes[*at as usize] = place;
             *at += 1;

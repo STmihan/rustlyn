@@ -11,13 +11,18 @@
 //!
 //! What is not kept is what is cheaper to work out again than to store: the
 //! special types, the extension-method index, the declaration nodes by
-//! symbol. What is not kept at all is the diagnostics, which an editor does
-//! not ask a compilation read from disk for; a build compiles afresh.
+//! symbol. What declaring reported is written too: nobody declares a file
+//! again that did not change, and an error in it would be lost for good.
 //!
 //! It is written in sections, each a part of one of these tables with its
 //! length before it, and reading hands them out to every core: a large
 //! project's is hundreds of megabytes, which one thread takes seconds to turn
 //! back into tables, and whoever opened the project waits for it.
+//!
+//! Each section has a checksum, its place among the others in it, and the
+//! last says there are no more. A flipped bit in the text of a file reads as
+//! well as the text did, and what is answered from it is wrong in places
+//! nobody would look.
 //!
 //! The format is private to one build: it is read only by the code that
 //! wrote it, so it carries a version and nothing is done to keep old
@@ -26,12 +31,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
+use rustlyn_diagnostics::{Diagnostic, ErrorCode, Severity};
 use rustlyn_syntax::{LanguageVersion, ParseOptions};
 use rustlyn_text::{SourceText, TextSpan};
 
 use crate::arena::{Arena, CHUNK};
 use crate::bound::{ConstantValue, SpecialConstant};
-use crate::compilation::Compilation;
+use crate::compilation::{Compilation, CompilationDiagnostic};
 use crate::corlib::SpecialType;
 use crate::declarations::{Declarations, DeclaringNodes};
 use crate::fxhash::FxHashMap;
@@ -47,7 +53,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 33;
+const FORMAT: u32 = 34;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -68,12 +74,15 @@ impl Compilation {
     pub fn write_snapshot_to<W: std::io::Write>(&self, out: &mut W) -> std::io::Result<()> {
         out.write_all(MAGIC)?;
         out.write_all(&FORMAT.to_le_bytes())?;
+        let mut at = 0;
         let mut section = |kind: u8, fill: &mut dyn FnMut(&mut Writer)| -> std::io::Result<()> {
             let mut writer = Writer::new();
             fill(&mut writer);
             let bytes = writer.finish();
             out.write_all(&[kind])?;
             out.write_all(&(bytes.len() as u64).to_le_bytes())?;
+            out.write_all(&checksum(at, kind, &bytes).to_le_bytes())?;
+            at += 1;
             out.write_all(&bytes)
         };
 
@@ -163,7 +172,8 @@ impl Compilation {
             out.usize(trees.len());
             out.usize(symbols.len());
             self.write_head(out);
-        })
+        })?;
+        section(END, &mut |_| {})
     }
 
     /// What is one of a kind, or small.
@@ -173,6 +183,10 @@ impl Compilation {
         out.id(self.global);
         out.usize(self.metadata_floor);
         out.usize(self.metadata_end);
+        out.usize(self.tree_ranks.len());
+        for rank in &self.tree_ranks {
+            out.u32(*rank);
+        }
         let mut anonymous: Vec<_> = self.anonymous_types.iter().collect();
         anonymous.sort_by_key(|(_, symbol)| symbol.0);
         out.usize(anonymous.len());
@@ -226,6 +240,12 @@ impl Compilation {
         for (base, derived) in source_derivation {
             out.id(*base);
             out.ids(derived);
+        }
+        out.usize(self.syntax_diagnostic_count);
+        out.usize(self.diagnostics.len());
+        for entry in &self.diagnostics {
+            out.usize(entry.tree);
+            out.diagnostic(&entry.diagnostic);
         }
     }
 
@@ -282,6 +302,7 @@ impl Compilation {
             global,
             metadata_floor,
             metadata_end,
+            tree_ranks,
             anonymous_types,
             tree_assemblies,
             assembly_references,
@@ -303,6 +324,7 @@ impl Compilation {
             || metadata_floor > metadata_end
             || metadata_end > symbols.len()
             || !declared.iter().flatten().all(|(_, symbol)| within(*symbol))
+            || !tree_ranks.is_empty() && tree_ranks.len() != trees
         {
             return None;
         }
@@ -312,6 +334,8 @@ impl Compilation {
             obsolete: source_obsolete,
             priorities: source_priorities,
             derivation: source_derivation,
+            syntax_diagnostics: syntax_diagnostic_count,
+            diagnostics,
         } = *tables?;
         drop(assembling);
 
@@ -320,8 +344,8 @@ impl Compilation {
             global_using_trees,
             symbols,
             global,
-            diagnostics: Vec::new(),
-            syntax_diagnostic_count: 0,
+            diagnostics,
+            syntax_diagnostic_count,
             special_types: Default::default(),
             well_known: Default::default(),
             declarations,
@@ -331,6 +355,8 @@ impl Compilation {
             loaded,
             metadata_floor,
             metadata_end,
+            tree_ranks,
+            adopted: Vec::new(),
             base_types: crate::compilation::SymbolCache::new(metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
@@ -383,6 +409,21 @@ const TREES: u8 = 3;
 const ARENA: u8 = 4;
 const NAMES: u8 = 5;
 const DECLARATIONS: u8 = 6;
+/// Of nothing: there are no more.
+const END: u8 = 7;
+
+/// The bytes before each section: its kind, its length and its checksum.
+const BEFORE: usize = 1 + 8 + 8;
+
+/// What section number `at` is checked against: one that is damaged, or gone
+/// from among the others, does not come to it.
+fn checksum(at: u64, kind: u8, bytes: &[u8]) -> u64 {
+    let mut of = [0u8; 17];
+    of[..8].copy_from_slice(&at.to_le_bytes());
+    of[8] = kind;
+    of[9..].copy_from_slice(&rustlyn_text::hash(bytes).to_le_bytes());
+    rustlyn_text::hash(&of)
+}
 
 /// A section read back. The parts of a table come in order.
 enum Section {
@@ -408,6 +449,7 @@ struct Head {
     global: SymbolId,
     metadata_floor: usize,
     metadata_end: usize,
+    tree_ranks: Vec<u32>,
     anonymous_types: HashMap<Vec<String>, SymbolId>,
     tree_assemblies: Vec<u16>,
     assembly_references: Vec<Vec<u16>>,
@@ -422,6 +464,8 @@ struct Tables {
     obsolete: SourceTable<Notice>,
     priorities: SourceTable<i32>,
     derivation: HashMap<SymbolId, Vec<SymbolId>>,
+    syntax_diagnostics: usize,
+    diagnostics: Vec<CompilationDiagnostic>,
 }
 
 /// A snapshot smaller than this is read before the threads would start.
@@ -431,32 +475,41 @@ const WORTH_THREADS: usize = 4 << 20;
 /// read on every core.
 fn read_sections(input: &mut dyn std::io::Read, limit: usize) -> Option<Vec<Section>> {
     let mut left = limit;
-    let mut next = || -> Option<Option<(u8, Vec<u8>)>> {
-        if left == 0 {
-            return Some(None);
-        }
-        let mut before = [0u8; 9];
-        input.read_exact(&mut before).ok()?;
+    let mut at = 0;
+    let mut next = || -> Option<Option<Taken>> {
+        let mut before = [0u8; BEFORE];
         left = left.checked_sub(before.len())?;
-        let length = u64::from_le_bytes(before[1..].try_into().ok()?);
+        input.read_exact(&mut before).ok()?;
+        let kind = before[0];
+        let length = u64::from_le_bytes(before[1..9].try_into().ok()?);
         let length = usize::try_from(length).ok()?;
         left = left.checked_sub(length)?;
         let mut bytes = vec![0u8; length];
         input.read_exact(&mut bytes).ok()?;
-        Some(Some((before[0], bytes)))
+        let section = Taken {
+            at,
+            kind,
+            sum: u64::from_le_bytes(before[9..].try_into().ok()?),
+            bytes,
+        };
+        at += 1;
+        if kind == END {
+            return (left == 0 && section.is_whole()).then_some(None);
+        }
+        Some(Some(section))
     };
     let threads = crate::parallel::threads();
     if limit < WORTH_THREADS || threads < 2 {
         let mut sections = Vec::new();
-        while let Some((kind, bytes)) = next()? {
-            sections.push(read_section(kind, &bytes)?);
+        while let Some(section) = next()? {
+            sections.push(read_section(&section)?);
         }
         return Some(sections);
     }
 
     // As many as there are threads wait to be read, and no more: the bytes
     // are let go as soon as they are.
-    let (hand, taken) = std::sync::mpsc::sync_channel::<(usize, u8, Vec<u8>)>(threads);
+    let (hand, taken) = std::sync::mpsc::sync_channel::<Taken>(threads);
     let taken = Mutex::new(taken);
     let work = || {
         let mut read = Vec::new();
@@ -465,10 +518,10 @@ fn read_sections(input: &mut dyn std::io::Read, limit: usize) -> Option<Vec<Sect
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .recv();
-            let Ok((at, kind, bytes)) = section else {
+            let Ok(section) = section else {
                 return read;
             };
-            read.push((at, read_section(kind, &bytes)));
+            read.push((section.at, read_section(&section)));
         }
     };
     let work = &work;
@@ -476,14 +529,10 @@ fn read_sections(input: &mut dyn std::io::Read, limit: usize) -> Option<Vec<Sect
         let workers: Vec<_> = (0..threads)
             .filter_map(|_| crate::parallel::spawn_scoped(scope, READ_STACK, || work))
             .collect();
-        let mut handed = 0;
         let mut whole = !workers.is_empty();
         while whole {
             match next() {
-                Some(Some((kind, bytes))) => {
-                    whole = hand.send((handed, kind, bytes)).is_ok();
-                    handed += 1;
-                }
+                Some(Some(section)) => whole = hand.send(section).is_ok(),
                 Some(None) => break,
                 None => whole = false,
             }
@@ -508,9 +557,26 @@ fn read_sections(input: &mut dyn std::io::Read, limit: usize) -> Option<Vec<Sect
 /// as its arguments nest.
 const READ_STACK: usize = 16 << 20;
 
-fn read_section(kind: u8, bytes: &[u8]) -> Option<Section> {
-    let mut input = Reader::new(bytes);
-    let section = match kind {
+/// A section as it comes off the disk.
+struct Taken {
+    at: u64,
+    kind: u8,
+    sum: u64,
+    bytes: Vec<u8>,
+}
+
+impl Taken {
+    fn is_whole(&self) -> bool {
+        checksum(self.at, self.kind, &self.bytes) == self.sum
+    }
+}
+
+fn read_section(taken: &Taken) -> Option<Section> {
+    if !taken.is_whole() {
+        return None;
+    }
+    let mut input = Reader::new(&taken.bytes);
+    let section = match taken.kind {
         HEAD => Section::Head(Box::new(read_head(&mut input)?)),
         LOADED => Section::Loaded(Box::new(read_loaded(&mut input)?)),
         TABLES => Section::Tables(Box::new(read_tables(&mut input)?)),
@@ -594,6 +660,9 @@ fn read_head(input: &mut Reader<'_>) -> Option<Head> {
         global: input.id()?,
         metadata_floor: input.count()?,
         metadata_end: input.count()?,
+        tree_ranks: (0..input.usize()?)
+            .map(|_| input.u32())
+            .collect::<Option<_>>()?,
         anonymous_types: (0..input.usize()?)
             .map(|_| {
                 let names = input.strings()?;
@@ -627,10 +696,24 @@ fn read_tables(input: &mut Reader<'_>) -> Option<Tables> {
         let base = input.id()?;
         derivation.insert(base, input.ids()?);
     }
+    let syntax_diagnostics = input.count()?;
+    let diagnostics = (0..input.usize()?)
+        .map(|_| {
+            Some(CompilationDiagnostic {
+                tree: input.count()?,
+                diagnostic: input.diagnostic()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if syntax_diagnostics > diagnostics.len() {
+        return None;
+    }
     Some(Tables {
         obsolete,
         priorities,
         derivation,
+        syntax_diagnostics,
+        diagnostics,
     })
 }
 
@@ -1658,6 +1741,22 @@ impl Writer {
         }
     }
 
+    fn diagnostic(&mut self, diagnostic: &Diagnostic) {
+        self.u32(u32::from(diagnostic.code().number()));
+        self.u8(match diagnostic.severity() {
+            Severity::Hidden => 0,
+            Severity::Info => 1,
+            Severity::Warning => 2,
+            Severity::Error => 3,
+        });
+        self.span(diagnostic.span());
+        self.str(diagnostic.message());
+        self.bool(diagnostic.own_id().is_some());
+        if let Some(id) = diagnostic.own_id() {
+            self.str(id);
+        }
+    }
+
     fn constant(&mut self, value: &ConstantValue) {
         match value {
             ConstantValue::Null => self.u8(0),
@@ -1788,6 +1887,24 @@ impl<'a> Reader<'a> {
 
     fn strings(&mut self) -> Option<Vec<String>> {
         (0..self.usize()?).map(|_| self.string()).collect()
+    }
+
+    fn diagnostic(&mut self) -> Option<Diagnostic> {
+        let code = ErrorCode::from_number(u16::try_from(self.u32()?).ok()?)?;
+        let severity = match self.u8()? {
+            0 => Severity::Hidden,
+            1 => Severity::Info,
+            2 => Severity::Warning,
+            3 => Severity::Error,
+            _ => return None,
+        };
+        let span = self.span()?;
+        let found = Diagnostic::with_message(code, severity, span, self.string()?);
+        Some(if self.bool()? {
+            found.with_id(&self.string()?)
+        } else {
+            found
+        })
     }
 
     fn notice(&mut self) -> Option<Notice> {
@@ -2031,6 +2148,62 @@ namespace Game {
             "another format"
         );
         assert!(Compilation::read_snapshot(b"nonsense").is_none());
+    }
+
+    #[test]
+    fn a_bit_flipped_anywhere_or_a_section_gone_is_noticed() {
+        let compilation = Compilation::create(vec![parse(SourceText::new("Game.cs", PROGRAM))]);
+        let bytes = compilation.write_snapshot();
+        assert!(Compilation::read_snapshot(&bytes).is_some());
+        for at in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 1 << (at % 8);
+            assert!(Compilation::read_snapshot(&damaged).is_none(), "byte {at}");
+        }
+        // Where each section is, by the lengths before them.
+        let mut starts = vec![MAGIC.len() + 4];
+        while let Some(&start) = starts.last()
+            && start < bytes.len()
+        {
+            let length = u64::from_le_bytes(bytes[start + 1..start + 9].try_into().expect("8"));
+            starts.push(start + BEFORE + length as usize);
+        }
+        assert!(starts.len() > 7);
+        for section in starts.windows(2) {
+            let without = [&bytes[..section[0]], &bytes[section[1]..]].concat();
+            assert!(
+                Compilation::read_snapshot(&without).is_none(),
+                "{section:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_declaring_reported_reads_back() {
+        let file = |name: &str, text: &str| parse(SourceText::new(name, text));
+        let compilation = Compilation::create(vec![
+            file("A.cs", "class D { class N { } class N { } }"),
+            file("B.cs", "class D { } class E { int x }"),
+        ]);
+        let read = Compilation::read_snapshot(&compilation.write_snapshot()).expect("reads back");
+        assert_eq!(compilation.diagnostics().len(), 3, "CS0102, CS0101, CS1002");
+        assert_eq!(
+            format!("{:?}", read.diagnostics()),
+            format!("{:?}", compilation.diagnostics())
+        );
+        assert_eq!(read.first_declaration_difference(&compilation), None);
+        // And an edit somewhere else leaves it there.
+        let tree = read.trees().len() - 1;
+        let edited = file("B.cs", "class D { } class E { int x; int y; }");
+        let (after, _) = read
+            .with_files_edited(vec![crate::splice::FileEdit::Replaced(tree, edited)])
+            .expect("spliced");
+        let codes: Vec<_> = after
+            .diagnostics()
+            .iter()
+            .map(|entry| entry.diagnostic.id())
+            .collect();
+        assert_eq!(codes, ["CS0102", "CS0101"]);
     }
 
     /// Enough of everything for several sections of it, and for them to be

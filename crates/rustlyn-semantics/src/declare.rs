@@ -37,16 +37,17 @@ pub(crate) enum TreeSource<'a> {
 /// The files declared again into a table made before, among all the files.
 pub(crate) struct EditedTrees<'a> {
     fresh: BTreeMap<usize, (SyntaxTree, TreeFacts)>,
+    /// The numbers of those, in the order the files stand in.
+    order: Vec<usize>,
     /// The files as they were: right for all but the fresh ones.
     all: &'a crate::trees::Trees,
-    len: usize,
 }
 
 impl<'a> EditedTrees<'a> {
     pub(crate) fn new(
         fresh: &BTreeMap<usize, SyntaxTree>,
+        order: Vec<usize>,
         all: &'a crate::trees::Trees,
-        len: usize,
     ) -> Self {
         let list: Vec<(usize, &SyntaxTree)> = fresh.iter().map(|(at, tree)| (*at, tree)).collect();
         let facts = crate::parallel::map(&list, |(_, tree)| TreeFacts::of(tree));
@@ -55,14 +56,14 @@ impl<'a> EditedTrees<'a> {
             .zip(facts)
             .map(|((at, tree), facts)| (at, (tree.clone(), facts)))
             .collect();
-        Self { fresh, all, len }
+        Self { fresh, order, all }
     }
 
     /// The shape of every `new { ... }` in the edited files, in order.
     pub(crate) fn anonymous_shapes(&self) -> Vec<(Vec<String>, Location)> {
-        self.fresh
+        self.order
             .iter()
-            .flat_map(|(index, (_, facts))| facts.shapes(*index))
+            .flat_map(|index| self.fresh[index].1.shapes(*index))
             .collect()
     }
 
@@ -82,11 +83,12 @@ impl<'a> EditedTrees<'a> {
 }
 
 impl<'a> TreeSource<'a> {
-    fn len(self) -> usize {
+    /// The files to declare, in the order they stand in.
+    fn order(self) -> Vec<usize> {
         match self {
-            Self::Parsed(trees, _) => trees.len(),
-            Self::Parsing(queue) => queue.len(),
-            Self::Edited(edited) => edited.len,
+            Self::Parsed(trees, _) => (0..trees.len()).collect(),
+            Self::Parsing(queue) => (0..queue.len()).collect(),
+            Self::Edited(edited) => edited.order.clone(),
         }
     }
 
@@ -123,6 +125,11 @@ impl<'a> TreeSource<'a> {
             Self::Edited(edited) => edited.tree(index)?.root().find_node(span),
         }
     }
+}
+
+/// What the class of the `ordinal`th shape of `new { ... }` is called.
+pub(crate) fn anonymous_type_name(ordinal: usize) -> String {
+    format!("<>f__AnonymousType{ordinal}")
 }
 
 /// The nodes of one tree that declaring looks for inside bodies, found in one
@@ -308,7 +315,7 @@ impl<'a> Declarer<'a> {
     }
 
     pub(crate) fn declare_all(&mut self) {
-        for index in 0..self.trees.len() {
+        for index in self.trees.order() {
             self.tree = index;
             if let TreeSource::Parsing(queue) = self.trees {
                 self.current = queue.take(index);
@@ -548,7 +555,7 @@ impl<'a> Declarer<'a> {
         for (ordinal, (names, location)) in shapes.into_iter().enumerate() {
             let ty = self.symbols.add(
                 SymbolKind::NamedType,
-                format!("<>f__AnonymousType{ordinal}"),
+                anonymous_type_name(ordinal),
                 Some(self.global),
                 Detail::NamedType(NamedType {
                     type_kind: Some(TypeKind::Class),
