@@ -20,6 +20,11 @@ fn framework() -> Option<PathBuf> {
     let root = match std::env::var("RUSTLYN_DOTNET") {
         Ok(path) => PathBuf::from(path).parent()?.to_path_buf(),
         Err(_) => {
+            let exe = if cfg!(windows) {
+                "dotnet.exe"
+            } else {
+                "dotnet"
+            };
             // `DOTNET_ROOT`, then the path, then the place a manual install
             // puts it.
             let mut roots: Vec<PathBuf> = Vec::new();
@@ -37,7 +42,7 @@ fn framework() -> Option<PathBuf> {
             // beside the install.
             let host = roots
                 .into_iter()
-                .map(|directory| directory.join("dotnet"))
+                .map(|directory| directory.join(exe))
                 .find(|candidate| candidate.is_file())?;
             std::fs::canonicalize(&host)
                 .unwrap_or(host)
@@ -75,8 +80,15 @@ const REFERENCES: [&str; 5] = [
     "System.Linq.dll",
 ];
 
+/// A missing framework is no failure unless `RUSTLYN_REQUIRE_DOTNET` is set,
+/// as CI sets it.
 fn references() -> Option<Vec<Vec<u8>>> {
-    let directory = framework()?;
+    let directory = framework();
+    assert!(
+        directory.is_some() || std::env::var_os("RUSTLYN_REQUIRE_DOTNET").is_none(),
+        "RUSTLYN_REQUIRE_DOTNET is set, but no .NET framework was found"
+    );
+    let directory = directory?;
     REFERENCES
         .iter()
         .map(|name| std::fs::read(directory.join(name)).ok())

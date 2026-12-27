@@ -37,6 +37,7 @@ pub fn fit_arguments(typer: &Typer<'_, '_>, stmts: &mut [Stmt]) {
                         if is_integral(typer, &param) || numeric_for_bool {
                             fit_value(typer, arg, &param);
                         }
+                        say_lambda(typer, arg, &param);
                     }
                 }
             }
@@ -120,6 +121,24 @@ fn fit_returns(typer: &Typer<'_, '_>, stmts: &mut [Stmt], returns: &TypeSig) {
 }
 
 fn fit_expr(typer: &Typer<'_, '_>, expr: &mut Expr) {
+    // A number made a `bool`, which no cast does, or a `char` where what is
+    // cast can be one: `c ? 'a' : 'b'`.
+    if let Expr::Cast(to @ (TypeSig::Boolean | TypeSig::Char), inner) = expr
+        && match to {
+            TypeSig::Boolean => typer
+                .type_of(inner)
+                .is_some_and(|from| is_integral(typer, &from)),
+            _ => matches!(
+                inner.as_ref(),
+                Expr::Conditional(..) | Expr::Cast(TypeSig::UInt16, _)
+            ),
+        }
+    {
+        fit_value(typer, inner, to);
+        let inner = std::mem::replace(inner.as_mut(), Expr::Int(0));
+        *expr = inner;
+        return;
+    }
     // C# has no `-` for a `ulong`: what IL negates is `0 - x`.
     if let Expr::Unary(crate::ir::UnOp::Neg, inner) = expr
         && typer.type_of(inner) == Some(TypeSig::UInt64)
@@ -799,6 +818,23 @@ fn fit(typer: &Typer<'_, '_>, value: &mut Box<Expr>, to: &TypeSig) {
     fit_value(typer, value.as_mut(), to);
 }
 
+/// Casts a lambda to the delegate it is made where what it goes into, an
+/// `object` or a `Delegate`, does not say which.
+fn say_lambda(typer: &Typer<'_, '_>, value: &mut Expr, to: &TypeSig) {
+    let resolver = typer.ctx.resolver;
+    if let Expr::Lambda { declared, .. } = value
+        && let Some(ty) = &declared.ty
+        && ty != to
+        && !resolver.is_delegate(to)
+        && !resolver.is_func_or_action(ty)
+        && !resolver.mentions_anonymous(ty)
+    {
+        let ty = ty.clone();
+        let inner = std::mem::replace(value, Expr::Int(0));
+        *value = cast(ty, inner);
+    }
+}
+
 pub(crate) fn fit_value(typer: &Typer<'_, '_>, value: &mut Expr, to: &TypeSig) {
     // `x = y` is of `x`'s type, which may be wider than what `y` was, and
     // than what is wanted.
@@ -812,6 +848,7 @@ pub(crate) fn fit_value(typer: &Typer<'_, '_>, value: &mut Expr, to: &TypeSig) {
         *value = cast(to.clone(), inner);
         return;
     }
+    say_lambda(typer, value, to);
     // A `T?` takes what a `T` does.
     if let TypeSig::Generic {
         definition,
@@ -827,9 +864,10 @@ pub(crate) fn fit_value(typer: &Typer<'_, '_>, value: &mut Expr, to: &TypeSig) {
     // A tuple's items go into its type's arguments.
     if let Expr::Tuple(items) = value
         && let TypeSig::Generic { arguments, .. } = to
-        && items.len() == arguments.len()
+        && let Some(elements) = typer.ctx.resolver.tuple_elements(arguments)
+        && items.len() == elements.len()
     {
-        for (item, ty) in items.iter_mut().zip(arguments) {
+        for (item, ty) in items.iter_mut().zip(elements) {
             fit_value(typer, item, ty);
         }
         return;

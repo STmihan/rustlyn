@@ -7,6 +7,7 @@ pub mod docs;
 pub mod genhost;
 pub mod handlers;
 pub mod log;
+pub mod memory;
 pub mod position;
 pub mod scheduler;
 pub mod state;
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 use lsp_server::Connection;
 use rustlyn_ide::Session;
+use rustlyn_ide::generated_code;
 use rustlyn_ide::generators::{Folder, Generators, morpeh::Morpeh};
 use serde_json::Value;
 
@@ -82,12 +84,7 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
     ));
     let _ = session.share_assembly_cache(assembly_cache);
 
-    let is_unity_project = paths
-        .root()
-        .join("ProjectSettings")
-        .join("ProjectVersion.txt")
-        .is_file();
-
+    let has_host = discover_genhost_binary(args.genhost.as_deref()).is_some();
     let genhost_setup = if let Some(gen_dir) = args.generated_dir {
         log_info!(
             "using external generated-code folder '{}'",
@@ -99,19 +96,21 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
                 .with(Morpeh::default()),
         );
         None
-    } else if is_unity_project {
-        // For Unity workspaces, write real generator output to `<root>/Temp/GeneratedCode/<Assembly>`.
-        // `rustlyn-ide` natively reads `Temp/GeneratedCode` directly into `project.generated`.
-        // When `rustlyn-genhost` is available (or `Temp/GeneratedCode` already has generated `.cs`
-        // files), disable `Generators::builtin()` (`Morpeh`) so `Semantic::build` takes its fast
-        // streaming `ParseQueue` + `with_trees_replaced` path instead of materializing every
-        // `SyntaxTree` in memory on every incremental compile.
-        let gen_output_dir = paths.root().join("Temp").join("GeneratedCode");
-        let has_genhost = discover_genhost_binary(args.genhost.as_deref()).is_some();
-        if has_genhost || dir_has_cs_files(&gen_output_dir) {
+    } else if !has_host {
+        // Nobody keeps the generated code on disk fresh: the session reads
+        // what is of the sources as they are, and its own generators write
+        // for the assemblies it reads none of.
+        Some((generated_code::folder(paths.root()), args.genhost))
+    } else if generated_code::make_home(paths.root()).is_ok() {
+        // `rustlyn-ide` reads the generated code in the project by itself, and
+        // the generator host keeps it fresh: that of a moment ago is better
+        // than none until it is done. The emulated generators have nothing to
+        // add to it.
+        session.trust_generated_code();
+        if generated_code::is_unity(paths.root()) {
             session.set_generators(Generators::none());
         }
-        Some((gen_output_dir, args.genhost))
+        Some((generated_code::folder(paths.root()), args.genhost))
     } else {
         let gen_cache_dir = workspace_cache.join("generated");
         session.set_generators(
@@ -131,7 +130,10 @@ pub fn run_with_connection(connection: Connection, args: CliArgs) -> Result<(), 
         legend,
     ));
 
-    scheduler::run_event_loop(connection, state, genhost_setup);
+    scheduler::run_event_loop(connection, state.clone(), genhost_setup);
+    // Not dropped: letting go of a large project's symbols one by one takes
+    // seconds, and the process that ends now lets go of them all at once.
+    std::mem::forget(state);
     Ok(())
 }
 
@@ -156,27 +158,4 @@ fn extract_workspace_root(raw_params: &Value) -> PathBuf {
         return PathBuf::from(root_path);
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-}
-
-/// Returns `true` if `dir` exists and contains at least one `.cs` file (up to 4 levels deep).
-fn dir_has_cs_files(dir: &std::path::Path) -> bool {
-    fn walk(path: &std::path::Path, depth: usize) -> bool {
-        if depth > 4 {
-            return false;
-        }
-        let Ok(entries) = std::fs::read_dir(path) else {
-            return false;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("cs")) {
-                return true;
-            }
-            if p.is_dir() && walk(&p, depth + 1) {
-                return true;
-            }
-        }
-        false
-    }
-    dir.is_dir() && walk(dir, 0)
 }

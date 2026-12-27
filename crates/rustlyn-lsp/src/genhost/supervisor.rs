@@ -9,10 +9,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use rustlyn_ide::generated_code::{self, AssemblyInputs, Inputs, STAMP_FILE};
 use serde::{Deserialize, Serialize};
 
 use crate::docs::OpenDocs;
-use crate::genhost::discover::{AssemblySpec, compute_assembly_stamp, discover_assemblies};
 use crate::uri::path_lookup_key;
 use crate::{log_debug, log_info, log_warn};
 
@@ -279,7 +279,7 @@ impl GenHostClient {
     /// Fails on transport or JSON errors.
     pub fn load_assembly(
         &mut self,
-        spec: &AssemblySpec,
+        spec: &AssemblyInputs,
         output_dir: &Path,
     ) -> Result<GenHostResponse, String> {
         let id = self.next_id();
@@ -372,11 +372,6 @@ impl Drop for GenHostClient {
 
 // MARK: - Supervisor
 
-/// Stamp file written per assembly inside `<output_dir>/<assembly>/.rustlyn-stamp`.
-/// Storing it alongside the generated `.g.cs` files ensures that when Unity deletes
-/// `Temp/` on exit, the stamp disappears with it and triggers fresh regeneration.
-pub const STAMP_FILE_NAME: &str = ".rustlyn-stamp";
-
 /// Commands accepted by the background `GenHostSupervisor` thread.
 #[derive(Debug)]
 pub enum GenHostCommand {
@@ -401,6 +396,15 @@ impl std::fmt::Debug for GenHostHandle {
     }
 }
 
+/// What the supervisor tells whoever started it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenHostNews {
+    /// The generated code on disk is another now.
+    Generated,
+    /// The host does not run, and the code on disk stays as it is.
+    Unavailable,
+}
+
 impl GenHostHandle {
     /// Spawns the `GenHost` supervisor thread if `rustlyn-genhost` is available.
     ///
@@ -412,14 +416,14 @@ impl GenHostHandle {
         explicit_genhost: Option<&Path>,
         idle_timeout: Duration,
         docs: Option<Arc<OpenDocs>>,
-        on_generated_changed: F,
+        on_news: F,
     ) -> Option<Self>
     where
-        F: Fn() + Send + 'static,
+        F: Fn(GenHostNews) + Send + 'static,
     {
         let Some(launch) = discover_genhost_binary(explicit_genhost) else {
             log_info!(
-                "rustlyn-genhost not found; using built-in Morpeh generator fallback (set --genhost or RUSTLYN_GENHOST to enable external Roslyn source generators)"
+                "rustlyn-genhost not found; using built-in Morpeh generator fallback, and generated code on disk only where it is of the sources as they are (set --genhost or RUSTLYN_GENHOST to enable external Roslyn source generators)"
             );
             return None;
         };
@@ -438,13 +442,14 @@ impl GenHostHandle {
                     launch,
                     idle_timeout,
                     docs,
-                    on_generated_changed: Box::new(on_generated_changed),
+                    on_news: Box::new(on_news),
                     client: None,
                     last_used: None,
                     specs: HashMap::new(),
                     ordered_names: Vec::new(),
                     source_to_assembly: HashMap::new(),
                     resident: VecDeque::new(),
+                    given: HashMap::new(),
                     unavailable: false,
                 };
                 supervisor.run(rx);
@@ -482,6 +487,16 @@ impl GenHostHandle {
         let _ = self.tx.send(GenHostCommand::Shutdown);
     }
 
+    /// Stops the supervisor, waiting for it no longer than `deadline`. A
+    /// child left in the middle of a run ends by itself: what it reads its
+    /// requests from closes with this process.
+    pub fn shutdown_by(&mut self, deadline: Instant) {
+        self.signal_shutdown();
+        if let Some(handle) = self.thread.take() {
+            crate::scheduler::join_by(handle, deadline);
+        }
+    }
+
     /// Stops the supervisor and shuts down any running `rustlyn-genhost` child.
     pub fn shutdown(&mut self) {
         let _ = self.tx.send(GenHostCommand::Shutdown);
@@ -503,13 +518,15 @@ struct SupervisorState {
     launch: GenHostLaunch,
     idle_timeout: Duration,
     docs: Option<Arc<OpenDocs>>,
-    on_generated_changed: Box<dyn Fn() + Send>,
+    on_news: Box<dyn Fn(GenHostNews) + Send>,
     client: Option<GenHostClient>,
     last_used: Option<Instant>,
-    specs: HashMap<String, AssemblySpec>,
+    specs: HashMap<String, AssemblyInputs>,
     ordered_names: Vec<String>,
     source_to_assembly: HashMap<String, String>,
     resident: VecDeque<String>,
+    /// What the generators of each assembly were given last.
+    given: HashMap<String, Inputs>,
     unavailable: bool,
 }
 
@@ -602,12 +619,21 @@ impl SupervisorState {
     }
 
     fn reload_specs(&mut self) {
-        let discovered = discover_assemblies(&self.workspace_root);
+        let discovered = generated_code::assemblies(&self.workspace_root);
         self.specs.clear();
         self.ordered_names.clear();
         self.source_to_assembly.clear();
         for spec in discovered {
             let name = spec.name.clone();
+            for project in &spec.unbuilt {
+                log_warn!(
+                    "'{name}' takes a source generator from '{}', which is not built: its code is missing until it is",
+                    project.display()
+                );
+            }
+            if spec.analyzers.is_empty() {
+                continue;
+            }
             for src in &spec.sources {
                 self.source_to_assembly
                     .insert(path_lookup_key(src), name.clone());
@@ -633,7 +659,7 @@ impl SupervisorState {
 
         let mut project_total = 0usize;
         let mut package_total = 0usize;
-        let mut stale: Vec<(String, String)> = Vec::new();
+        let mut asked: Vec<&AssemblyInputs> = Vec::new();
         for name in &self.ordered_names {
             let Some(spec) = self.specs.get(name) else {
                 continue;
@@ -645,11 +671,16 @@ impl SupervisorState {
                 continue;
             }
             project_total += 1;
-            let current_stamp = compute_assembly_stamp(spec);
-            if !stamp_matches(&self.stamp_path(name), &current_stamp) {
-                stale.push((name.clone(), current_stamp));
-            }
+            asked.push(spec);
         }
+        let stamps = generated_code::stamps(&self.workspace_root, &asked);
+        let stale: Vec<String> = asked
+            .iter()
+            .map(|spec| spec.name.clone())
+            .zip(stamps)
+            .filter(|(name, stamp)| !self.is_fresh(name, stamp))
+            .map(|(name, _)| name)
+            .collect();
 
         if stale.is_empty() {
             log_info!(
@@ -666,7 +697,7 @@ impl SupervisorState {
         let mut pending_notify = false;
         let mut last_priority: Option<u8> = None;
 
-        for (name, stamp) in stale {
+        for name in stale {
             // Drain queued commands without dropping `FileOpened` / `FilesChanged`
             // arriving during cold batch generation.
             if drain_commands_unless_shutdown(rx, pending) {
@@ -683,16 +714,16 @@ impl SupervisorState {
                 && spec.priority > prev_prio
                 && pending_notify
             {
-                (self.on_generated_changed)();
+                (self.on_news)(GenHostNews::Generated);
                 pending_notify = false;
             }
             last_priority = Some(spec.priority);
 
-            match self.run_load_assembly(&spec, &stamp) {
+            match self.run_load_assembly(&spec) {
                 Ok(changed) => {
                     if changed {
                         if spec.priority == 0 {
-                            (self.on_generated_changed)();
+                            (self.on_news)(GenHostNews::Generated);
                             pending_notify = false;
                         } else {
                             pending_notify = true;
@@ -711,7 +742,7 @@ impl SupervisorState {
         }
 
         if pending_notify {
-            (self.on_generated_changed)();
+            (self.on_news)(GenHostNews::Generated);
         }
         false
     }
@@ -733,16 +764,16 @@ impl SupervisorState {
             // Project assemblies are already handled on startup.
             return;
         }
-        let stamp = compute_assembly_stamp(&spec);
-        if stamp_matches(&self.stamp_path(&assembly_name), &stamp) {
+        let stamp = self.stamp_of(&spec);
+        if self.is_fresh(&assembly_name, &stamp) {
             return;
         }
         log_info!("lazily running rustlyn-genhost for opened package assembly '{assembly_name}'");
-        match self.run_load_assembly(&spec, &stamp) {
+        match self.run_load_assembly(&spec) {
             Ok(changed) => {
                 self.enforce_resident_limit();
                 if changed {
-                    (self.on_generated_changed)();
+                    (self.on_news)(GenHostNews::Generated);
                 }
             }
             Err(err) => {
@@ -779,12 +810,12 @@ impl SupervisorState {
                 {
                     continue;
                 }
-                let stamp = compute_assembly_stamp(&spec);
-                if stamp_matches(&self.stamp_path(&name), &stamp) {
+                let stamp = self.stamp_of(&spec);
+                if self.is_fresh(&name, &stamp) {
                     continue;
                 }
                 self.unload_resident(&name);
-                match self.run_load_assembly(&spec, &stamp) {
+                match self.run_load_assembly(&spec) {
                     Ok(changed) => {
                         any_changed |= changed;
                         self.enforce_resident_limit();
@@ -798,9 +829,25 @@ impl SupervisorState {
                 }
             }
             if any_changed {
-                (self.on_generated_changed)();
+                (self.on_news)(GenHostNews::Generated);
             }
             return;
+        }
+
+        // A script of Unity's written since is found where the folders of the
+        // assemblies are read again.
+        let is_new = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|end| end.eq_ignore_ascii_case("cs"))
+                && !self.source_to_assembly.contains_key(&path_lookup_key(path))
+        };
+        if self.specs.values().any(|spec| {
+            spec.described_by
+                .extension()
+                .is_some_and(|end| end == "rsp")
+        }) && paths.iter().any(is_new)
+        {
+            self.reload_specs();
         }
 
         // Map changed `.cs` paths to their owning assemblies, registering newly
@@ -826,13 +873,20 @@ impl SupervisorState {
             let Some(spec) = self.specs.get(&assembly).cloned() else {
                 continue;
             };
-            let stamp = compute_assembly_stamp(&spec);
             let is_resident = self.resident.iter().any(|n| n == &assembly);
+            let now = generated_code::inputs(&self.workspace_root, &spec);
+            let changed = self
+                .given
+                .get(&assembly)
+                .filter(|_| is_resident)
+                .and_then(|given| changed_sources(&spec, given, &now, touched));
 
-            let res = if is_resident {
-                self.run_update_files(&assembly, &touched, &stamp)
-            } else {
-                self.run_load_assembly(&spec, &stamp)
+            let res = match changed {
+                Some(changed) => self.run_update_files(&assembly, &changed, now),
+                None => {
+                    self.unload_resident(&assembly);
+                    self.run_load_assembly(&spec)
+                }
             };
 
             match res {
@@ -850,7 +904,7 @@ impl SupervisorState {
         }
 
         if any_changed {
-            (self.on_generated_changed)();
+            (self.on_news)(GenHostNews::Generated);
         }
     }
 
@@ -867,6 +921,7 @@ impl SupervisorState {
                         "rustlyn-genhost could not start ({err}); falling back to built-in Morpeh generator"
                     );
                     self.unavailable = true;
+                    (self.on_news)(GenHostNews::Unavailable);
                     return Err(err);
                 }
             }
@@ -875,8 +930,21 @@ impl SupervisorState {
         Ok(self.client.as_mut().expect("client just initialized"))
     }
 
-    fn run_load_assembly(&mut self, spec: &AssemblySpec, stamp: &str) -> Result<bool, String> {
+    fn run_load_assembly(&mut self, spec: &AssemblyInputs) -> Result<bool, String> {
         let output_dir = self.assembly_output_dir(&spec.name);
+        // Looked at before the generators read it: what changes meanwhile
+        // makes the stamp one of files that are no more.
+        let given = generated_code::inputs(&self.workspace_root, spec);
+        if self
+            .gen_cache_dir
+            .starts_with(generated_code::home(&self.workspace_root))
+        {
+            // Gone with everything in it, it is made again as it was.
+            let _ = generated_code::make_home(&self.workspace_root);
+        }
+        // Code without a stamp is not whole: the old one goes before anything
+        // is written, the new one comes when everything is.
+        let _ = std::fs::remove_file(self.stamp_path(&spec.name));
         let resp = match self.ensure_client()?.load_assembly(spec, &output_dir) {
             Ok(resp) => resp,
             Err(err) => {
@@ -907,7 +975,7 @@ impl SupervisorState {
         );
 
         if !has_fatal_warning(&resp.warnings) {
-            write_stamp(&self.stamp_path(&spec.name), stamp);
+            self.write_stamp(&spec.name, &given.stamp);
         } else {
             log_warn!(
                 "skipping stamp write for '{}' due to generator/host warnings",
@@ -917,6 +985,7 @@ impl SupervisorState {
         if resp.generated_count > 0 {
             self.mark_resident(&spec.name);
         }
+        self.given.insert(spec.name.clone(), given);
         Ok(resp.changed)
     }
 
@@ -924,7 +993,7 @@ impl SupervisorState {
         &mut self,
         assembly: &str,
         touched: &[PathBuf],
-        stamp: &str,
+        given: Inputs,
     ) -> Result<bool, String> {
         let mut changed = Vec::new();
         let mut removed = Vec::new();
@@ -947,6 +1016,7 @@ impl SupervisorState {
             }
         }
 
+        let _ = std::fs::remove_file(self.stamp_path(assembly));
         let resp = match self
             .ensure_client()?
             .update_files(assembly, changed, removed)
@@ -977,11 +1047,12 @@ impl SupervisorState {
         );
 
         if !has_fatal_warning(&resp.warnings) {
-            write_stamp(&self.stamp_path(assembly), stamp);
+            self.write_stamp(assembly, &given.stamp);
         } else {
             log_warn!("skipping stamp write for '{assembly}' due to generator/host warnings");
         }
         self.mark_resident(assembly);
+        self.given.insert(assembly.to_owned(), given);
         Ok(resp.changed)
     }
 
@@ -1045,13 +1116,13 @@ impl SupervisorState {
         let mut best: Option<(usize, String, PathBuf)> = None;
         for (name, spec) in &self.specs {
             if !spec
-                .spec_file
+                .described_by
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("csproj"))
             {
                 continue;
             }
-            let Some(proj_dir) = spec.spec_file.parent() else {
+            let Some(proj_dir) = spec.described_by.parent() else {
                 continue;
             };
             let proj_key = path_lookup_key(proj_dir);
@@ -1091,21 +1162,60 @@ impl SupervisorState {
     }
 
     fn stamp_path(&self, assembly: &str) -> PathBuf {
-        self.assembly_output_dir(assembly).join(STAMP_FILE_NAME)
+        self.assembly_output_dir(assembly).join(STAMP_FILE)
+    }
+
+    fn stamp_of(&self, spec: &AssemblyInputs) -> String {
+        generated_code::stamp(&self.workspace_root, spec)
+    }
+
+    /// Whether the code of `assembly` is what its generators would write.
+    fn is_fresh(&self, assembly: &str, stamp: &str) -> bool {
+        generated_code::written_stamp(&self.assembly_output_dir(assembly)).as_deref() == Some(stamp)
+    }
+
+    fn write_stamp(&self, assembly: &str, stamp: &str) {
+        let folder = self.assembly_output_dir(assembly);
+        if let Err(error) = generated_code::write_stamp(&folder, stamp) {
+            log_warn!("cannot write the stamp of '{assembly}': {error}");
+        }
     }
 }
 
-fn stamp_matches(path: &Path, expected: &str) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .is_some_and(|actual| actual.trim() == expected)
-}
-
-fn write_stamp(path: &Path, stamp: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+/// The sources the generators of `spec` have to be told of: `touched`, which
+/// somebody said had changed, and whatever else is not as it was `given`.
+/// `None` where more than sources did, and all of it has to be loaded again.
+fn changed_sources(
+    spec: &AssemblyInputs,
+    given: &Inputs,
+    now: &Inputs,
+    touched: Vec<PathBuf>,
+) -> Option<Vec<PathBuf>> {
+    let differ = |path: &PathBuf| given.files.get(path) != now.files.get(path);
+    let sources: HashSet<&PathBuf> = spec.sources.iter().collect();
+    let others = [
+        &spec.analyzers,
+        &spec.references,
+        &spec.additional_files,
+        &spec.analyzer_config_files,
+    ];
+    if others.into_iter().flatten().any(differ) {
+        return None;
     }
-    let _ = std::fs::write(path, stamp);
+    let mut changed = touched;
+    let gone = given
+        .files
+        .keys()
+        .filter(|path| !now.files.contains_key(*path) && !sources.contains(path));
+    changed.extend(
+        sources
+            .iter()
+            .copied()
+            .filter(|path| differ(path))
+            .chain(gone)
+            .cloned(),
+    );
+    Some(changed)
 }
 
 fn drain_commands_unless_shutdown(
@@ -1155,6 +1265,38 @@ mod tests {
     }
 
     #[test]
+    fn sources_nobody_said_had_changed_are_found() {
+        let [a, b, c, dll] = ["A.cs", "B.cs", "C.cs", "Gen.dll"].map(PathBuf::from);
+        let spec = AssemblyInputs {
+            sources: vec![a.clone(), b.clone(), c.clone()],
+            analyzers: vec![dll.clone()],
+            ..AssemblyInputs::default()
+        };
+        let inputs = |files: &[(&PathBuf, u128)]| Inputs {
+            stamp: String::new(),
+            files: files
+                .iter()
+                .map(|(path, time)| ((*path).clone(), (1, *time)))
+                .collect(),
+        };
+        let given = inputs(&[(&a, 1), (&b, 1), (&dll, 1)]);
+        let changed = |now: &[(&PathBuf, u128)], touched: &[&PathBuf]| {
+            let touched = touched.iter().map(|path| (*path).clone()).collect();
+            let mut found = changed_sources(&spec, &given, &inputs(now), touched)?;
+            found.sort();
+            Some(found)
+        };
+        assert_eq!(changed(&[(&a, 1), (&b, 1), (&dll, 1)], &[]), Some(vec![]));
+        // One is told of, another changed too, one is new, one is gone.
+        assert_eq!(
+            changed(&[(&a, 1), (&b, 2), (&c, 1), (&dll, 1)], &[&a]),
+            Some(vec![a.clone(), b.clone(), c])
+        );
+        assert_eq!(changed(&[(&a, 1), (&dll, 1)], &[]), Some(vec![b.clone()]));
+        assert_eq!(changed(&[(&a, 1), (&b, 1), (&dll, 2)], &[&a]), None);
+    }
+
+    #[test]
     fn has_fatal_warning_flags_generator_exceptions_and_load_errors() {
         assert!(!has_fatal_warning(&[]));
         assert!(has_fatal_warning(&[
@@ -1179,45 +1321,32 @@ mod tests {
             launch: GenHostLaunch::Executable(root.join("genhost.exe")),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             docs: None,
-            on_generated_changed: Box::new(|| {}),
+            on_news: Box::new(|_| {}),
             client: None,
             last_used: None,
             specs: HashMap::new(),
             ordered_names: Vec::new(),
             source_to_assembly: HashMap::new(),
             resident: VecDeque::new(),
+            given: HashMap::new(),
             unavailable: false,
         };
         state.specs.insert(
             "Outer".to_owned(),
-            AssemblySpec {
+            AssemblyInputs {
                 name: "Outer".to_owned(),
-                spec_file: outer_proj,
-                lang_version: None,
-                nullable: None,
-                defines: Vec::new(),
-                sources: Vec::new(),
-                references: Vec::new(),
-                analyzers: Vec::new(),
-                additional_files: Vec::new(),
-                analyzer_config_files: Vec::new(),
+                described_by: outer_proj,
                 priority: 1,
+                ..AssemblyInputs::default()
             },
         );
         state.specs.insert(
             "Inner".to_owned(),
-            AssemblySpec {
+            AssemblyInputs {
                 name: "Inner".to_owned(),
-                spec_file: inner_proj,
-                lang_version: None,
-                nullable: None,
-                defines: Vec::new(),
-                sources: Vec::new(),
-                references: Vec::new(),
-                analyzers: Vec::new(),
-                additional_files: Vec::new(),
-                analyzer_config_files: Vec::new(),
+                described_by: inner_proj,
                 priority: 1,
+                ..AssemblyInputs::default()
             },
         );
 

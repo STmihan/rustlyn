@@ -471,13 +471,17 @@ fn read_lambda(
     let id = made.next_id;
     made.next_id += 1;
     let ty = crate::stack::substitute(&method.sig.returns, &method.declaring, &method.type_args);
+    let declared = Declared {
+        ty: Some(ty.clone()),
+        ..Declared::default()
+    };
     Some(Expr::Cast(
         ty,
         Box::new(Expr::Lambda {
             id,
             outs: vec![false; params.len()],
             params,
-            declared: Box::new(Declared::default()),
+            declared: Box::new(declared),
             body: Box::new(Body::Expr(Box::new(body))),
         }),
     ))
@@ -789,15 +793,7 @@ impl Reader<'_, '_, '_> {
                         };
                         (method.name == "ElementInit" && method_info(adder)?.name == "Add")
                             .then_some(())?;
-                        let mut given = self.nodes(given)?;
-                        Some((
-                            String::new(),
-                            if given.len() == 1 {
-                                given.pop()?
-                            } else {
-                                Expr::Tuple(given)
-                            },
-                        ))
+                        Some(crate::ir::collection_element(self.nodes(given)?))
                     })
                     .collect::<Option<Vec<_>>>()?;
                 self.initialized(made, members)

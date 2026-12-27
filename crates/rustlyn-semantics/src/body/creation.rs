@@ -8,7 +8,10 @@ use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
 use super::inference::InferenceArgument;
-use super::{BodyBinder, ElementKind, Resolved, identifier_text, member_parameters, typeless};
+use super::{
+    BodyBinder, ElementKind, Resolved, has_its_own_type, identifier_text, member_parameters,
+    typeless,
+};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundExpression, BoundExpressionKind, BoundStatement, BoundStatementKind, BoundSymbol,
@@ -1867,14 +1870,10 @@ impl BodyBinder<'_> {
                 .ty
                 .symbol()
                 .is_some_and(|symbol| self.kind_of_type(symbol) == Some(TypeKind::Delegate))
-                && let Some(invoke) = argument.ty.symbol().and_then(|symbol| {
-                    self.binder
-                        .compilation()
-                        .symbols()
-                        .lookup(symbol, "Invoke")
-                        .first()
-                        .copied()
-                })
+                && let Some(invoke) = argument
+                    .ty
+                    .symbol()
+                    .and_then(|symbol| self.binder.compilation().symbols().delegate_invoke(symbol))
             {
                 return BoundExpression::new(
                     BoundExpressionKind::DelegateCreation {
@@ -2176,8 +2175,9 @@ impl BodyBinder<'_> {
                 Some(best) => {
                     // `new[] { 1, null }`: each value has to be one of them.
                     for (element, node) in elements.iter().zip(&written) {
-                        if matches!(element.ty, Type::Null) {
+                        if !has_its_own_type(element) {
                             self.check_assignable(node, element, &best);
+                            self.check_function(element, &best);
                         }
                     }
                     best
@@ -2185,9 +2185,7 @@ impl BodyBinder<'_> {
                 None => {
                     // An element that is wrong in itself has been reported.
                     if node.kind() == SyntaxKind::ImplicitArrayCreationExpression
-                        && elements
-                            .iter()
-                            .all(|element| typeless(element) || !element.ty.is_error())
+                        && !elements.iter().any(wrong_in_itself)
                     {
                         self.report(ErrorCode::ErrImplicitlyTypedArrayNoBestType, span, &[]);
                     }
@@ -2307,6 +2305,15 @@ impl BodyBinder<'_> {
             ty,
             span,
         )
+    }
+}
+
+/// Whether an element of an array is in error, and does not only wait for a
+/// type.
+fn wrong_in_itself(element: &BoundExpression) -> bool {
+    match &element.kind {
+        BoundExpressionKind::TupleCreation(values) => values.iter().any(wrong_in_itself),
+        _ => element.ty.is_error() && !typeless(element),
     }
 }
 

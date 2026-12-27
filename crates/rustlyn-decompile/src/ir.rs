@@ -294,6 +294,9 @@ pub struct Declared {
     /// Whether it was compiled into an async state machine: `async` is said
     /// though nothing is awaited.
     pub is_async: bool,
+    /// The delegate a lambda was made, or the `Expression` of one: by itself
+    /// it has no type to call a member of.
+    pub ty: Option<TypeSig>,
 }
 
 /// What stands around a parameter's type and name.
@@ -1228,6 +1231,19 @@ pub(crate) fn breaks_out_of(stmts: &[Stmt]) -> bool {
     })
 }
 
+/// What one `Add` puts in a collection initializer: `x`, or `{ k, v }` for
+/// several arguments, which a tuple given as the only one is not.
+#[must_use]
+pub fn collection_element(mut args: Vec<Expr>) -> (String, Expr) {
+    match args.pop() {
+        Some(only) if args.is_empty() => (String::new(), only),
+        last => {
+            args.extend(last);
+            ("{}".to_string(), Expr::Tuple(args))
+        }
+    }
+}
+
 /// Renumbers the locals statements bind: declarations, loop, `using` and
 /// `fixed` variables, caught exceptions, and the parameters of local
 /// functions and lambdas, in nested lambdas too. The locals expressions
@@ -1329,6 +1345,11 @@ pub fn map_types(stmts: &mut [Stmt], f: &dyn Fn(&TypeSig) -> TypeSig) {
             Expr::Delegate { ty, method: m, .. } => {
                 *ty = f(ty);
                 method(m, f);
+            }
+            Expr::Lambda { declared, .. } => {
+                if let Some(ty) = &mut declared.ty {
+                    *ty = f(ty);
+                }
             }
             Expr::Field { field, .. } => {
                 field.declaring = f(&field.declaring);

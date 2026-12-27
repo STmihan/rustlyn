@@ -3789,6 +3789,7 @@ pub(crate) fn declared_of(
             Token::new(table::METHOD_DEF, method_row),
             "System.Runtime.CompilerServices.AsyncIteratorStateMachineAttribute",
         ),
+        ty: None,
     }
 }
 

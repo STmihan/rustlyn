@@ -30,10 +30,12 @@ use crate::cache::{Cache, Key, Layer, Lookup, Statistics};
 use crate::decompile::{AssemblySurface, Failure, MethodBody};
 use crate::document::Document;
 use crate::fingerprint::Fingerprint;
+use crate::generated_code::OnDisk;
 use crate::highlight::{Class, Highlighter};
 use crate::index::{BuildReport, ProjectIndex};
 use crate::navigate::{Miss, definition_at};
 use crate::outline::FileOutline;
+use crate::outlines::Outlines;
 use crate::project::{Project, ProjectKind, compiled_files};
 use crate::semantic::{Completion, Place, Semantic};
 use crate::utf16::Utf16Map;
@@ -173,6 +175,8 @@ struct DecompiledTreeEntry {
 pub struct Session {
     root: PathBuf,
     cache: Arc<Cache>,
+    /// The outline of every file of the project, between builds of `index`.
+    outlines: Outlines,
     options: ParseOptions,
     open: Mutex<HashMap<PathBuf, Open>>,
     /// Each file's text as a compile last read it, by its length and time:
@@ -214,6 +218,8 @@ pub struct Session {
     /// Bumped by `cancel_code_lens`: a count begun under an older value
     /// stops at the next file it would search.
     lens_epoch: std::sync::atomic::AtomicU64,
+    /// What a compile makes of the generated code on disk.
+    generated_on_disk: RwLock<OnDisk>,
 }
 
 /// An assembly's bytes, with the length and modification time they were
@@ -346,10 +352,10 @@ impl Session {
     ) -> Self {
         Self {
             root: root.into(),
-            // 256MB of answers. A Unity project's index is tens of megabytes
-            // and a file's outline is kilobytes, so this holds everything
-            // about a large project and evicts on nothing but a pathological
-            // one.
+            outlines: Outlines::new(cache_directory.as_deref()),
+            // 256MB of answers: the outlines of open files, kilobytes each,
+            // and what was decompiled. The outlines of the whole project are
+            // in its index and in one file of their own.
             cache: Arc::new(Cache::new(cache_directory, 256 << 20)),
             options: ParseOptions::with_symbols(symbols),
             open: Mutex::new(HashMap::new()),
@@ -365,6 +371,7 @@ impl Session {
             hot_generated: RwLock::new(None),
             generators: RwLock::new(crate::generators::Generators::builtin()),
             lens_epoch: std::sync::atomic::AtomicU64::new(0),
+            generated_on_disk: RwLock::new(OnDisk::default()),
         }
     }
 
@@ -395,6 +402,35 @@ impl Session {
             .generators
             .write()
             .unwrap_or_else(|error| error.into_inner()) = generators;
+    }
+
+    /// Takes the generated code on disk as it is from now on, whatever its
+    /// stamps say: for a host that runs the generators itself and compiles
+    /// again when they are done. Without this, code that is not of the
+    /// sources as they are is not read ([`crate::generated_code`]).
+    pub fn trust_generated_code(&self) {
+        self.read_generated_code(OnDisk::Trusted);
+    }
+
+    /// Reads the generated code on disk only where it is of the sources as
+    /// they are, as a session does unless told otherwise: for a host that
+    /// can no longer run the generators.
+    pub fn check_generated_code(&self) {
+        self.read_generated_code(OnDisk::Checked);
+    }
+
+    /// Reads no generated code from disk from now on: the session's own
+    /// generators write for every assembly. For a host that wants the same
+    /// compilation whoever ran generators in the project before, and when.
+    pub fn ignore_generated_code(&self) {
+        self.read_generated_code(OnDisk::Ignored);
+    }
+
+    fn read_generated_code(&self, on_disk: OnDisk) {
+        *self
+            .generated_on_disk
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = on_disk;
     }
 
     /// Where the project's source generators write (see `generated`).
@@ -664,7 +700,7 @@ impl Session {
         let index = Arc::new(ProjectIndex::build(
             &self.root,
             paths,
-            &self.cache,
+            &self.outlines,
             &self.options,
         ));
         let report = index.report();
@@ -872,6 +908,10 @@ impl Session {
             &self.root,
             &self.options.preprocessor_symbols,
             self.cache.directory(),
+            *self
+                .generated_on_disk
+                .read()
+                .unwrap_or_else(|error| error.into_inner()),
         );
         self.install_generated_folders(unity_folders.clone());
         // Hot reload compiles what its generators write, which the build
@@ -1030,7 +1070,9 @@ impl Session {
                 unchanged: true,
             };
         }
+        let reading = rustlyn_semantics::timing::phase("read references");
         let references = self.read_references(&project.references);
+        drop(reading);
         let compiled = Compiled {
             kind: project.kind,
             projects: project.projects,
@@ -1046,6 +1088,7 @@ impl Session {
             previous.as_deref(),
             &generation,
         );
+        let installing = rustlyn_semantics::timing::phase("install");
         semantic.set_source_stamps(source_stamps);
         let references = semantic.reference_count();
         *self
@@ -1058,6 +1101,7 @@ impl Session {
             .write()
             .unwrap_or_else(|error| error.into_inner())
             .clear();
+        drop(installing);
         self.unsaved
             .store(true, std::sync::atomic::Ordering::Release);
         Compiled {
@@ -1110,9 +1154,6 @@ impl Session {
     /// it was last written or read. `Ok(false)` when there was nothing to
     /// write: no compilation, no cache directory, or no change.
     ///
-    /// The file is written beside its place and renamed into it, so a
-    /// process that dies halfway leaves the old snapshot, not half a new one.
-    ///
     /// # Errors
     ///
     /// Fails when the file cannot be written.
@@ -1126,24 +1167,30 @@ impl Session {
         {
             return Ok(false);
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let partial = path.with_extension(format!("{}.partial", std::process::id()));
-        let written = std::fs::File::create(&partial)
-            .and_then(|mut file| semantic.write_to(&mut file))
-            .and_then(|()| std::fs::rename(&partial, &path));
+        let written = crate::kept::write(&path, |file| {
+            std::io::Write::write_all(file, &self.snapshot_owner())?;
+            semantic.write_to(file)
+        });
         if written.is_err() {
-            let _ = std::fs::remove_file(&partial);
             self.unsaved
                 .store(true, std::sync::atomic::Ordering::Release);
         }
         written.map(|()| true)
     }
 
+    /// What the file of the compilation starts with: the folder it is of. A
+    /// project copied or renamed with what was kept about it has the
+    /// compilation of the other folder, which knows none of its files.
+    fn snapshot_owner(&self) -> Vec<u8> {
+        let mut owner = crate::wire::Writer::new();
+        owner.str(&crate::generated_code::key(&self.root));
+        owner.finish()
+    }
+
     /// Reads the compilation the last run wrote, and installs it — unless
     /// there is a compilation already, which is newer. `None` when there is
-    /// nothing to read, or it is from another build, or damaged.
+    /// nothing to read, or it is from another build, of another folder, or
+    /// damaged.
     ///
     /// What is read may be out of date: files may have changed since. It
     /// answers straight away all the same, and the next [`Self::compile`]
@@ -1156,7 +1203,13 @@ impl Session {
         }
         let mut file = std::fs::File::open(self.snapshot_path()?).ok()?;
         let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
-        let semantic = Semantic::read_from(&mut file, len)?;
+        let owner = self.snapshot_owner();
+        let mut found = vec![0; owner.len()];
+        std::io::Read::read_exact(&mut file, &mut found).ok()?;
+        if found != owner {
+            return None;
+        }
+        let semantic = Semantic::read_from(&mut file, len - owner.len())?;
         let compiled = Compiled {
             kind: semantic.project().kind,
             projects: semantic.project().projects,
@@ -2152,7 +2205,7 @@ fn read_source_with_stamp(path: &Path) -> Option<((u64, u128), String)> {
 /// comes from `WIN32_FIND_DATAW` with no per-file `stat` syscall), falling
 /// back to `std::fs::metadata` for symlinks, single-file directories, or
 /// case-mismatched paths.
-fn batch_stamps(paths: &[PathBuf]) -> Vec<Option<(u64, u128)>> {
+pub(crate) fn batch_stamps(paths: &[PathBuf]) -> Vec<Option<(u64, u128)>> {
     let mut by_dir: HashMap<&Path, Vec<usize>> = HashMap::new();
     let mut unparented: Vec<usize> = Vec::new();
     for (index, path) in paths.iter().enumerate() {
@@ -2294,18 +2347,24 @@ mod tests {
             "Temp/GeneratedCode/Assembly-CSharp/Game.g.cs",
             "partial class Game { void Made() {} }",
         );
+        let hosts = dir.write(
+            "Library/Rustlyn/Generated/Assembly-CSharp/Game.g.cs",
+            "partial class Game { void Made() {} }",
+        );
         dir.write(
             "Library/PilotHot/generated/Game.g.cs",
             "partial class Game { void Made() {} }",
         );
         let session = Session::new(&dir.0, None, Vec::new());
-        session.reindex(&[game.clone(), unitys.clone()]);
+        // As the server compiles: what its host wrote is on disk, and read.
+        session.trust_generated_code();
+        session.reindex(&[game.clone(), unitys.clone(), hosts.clone()]);
         *session.hot_generated.write().expect("not poisoned") =
             Some(dir.0.join("Library/PilotHot/generated"));
         let compiled = session.compile(&[]);
         assert_eq!(
             compiled.files, 2,
-            "the game and hot reload's copy of what was generated, not Unity's too"
+            "the game and hot reload's copy of what was generated, not Unity's or the host's too"
         );
     }
 
@@ -2860,6 +2919,83 @@ mod tests {
             second.load_compilation().is_none(),
             "a compilation in hand is not replaced"
         );
+    }
+
+    #[test]
+    fn a_snapshot_that_is_damaged_or_of_another_folder_is_not_read() {
+        let dir = TempDir::new("damaged");
+        let cache = dir.0.join("one/.cache");
+        let paths = vec![
+            dir.write("one/A.cs", "class A { }"),
+            dir.write("one/B.cs", "class B { }"),
+        ];
+        let one = dir.0.join("one");
+        let session =
+            |root: &Path, cache: &Path| Session::new(root, Some(cache.to_path_buf()), Vec::new());
+        let first = session(&one, &cache);
+        first.compile(&paths);
+        assert_eq!(first.save_compilation().ok(), Some(true));
+        assert!(cache.join(".gitignore").is_file());
+        assert!(session(&one, &cache).load_compilation().is_some());
+
+        let file = cache.join("compilation.bin");
+        let bytes = std::fs::read(&file).expect("there");
+        for at in (0..bytes.len()).step_by(bytes.len() / 60) {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 4;
+            std::fs::write(&file, damaged).expect("written");
+            assert!(session(&one, &cache).load_compilation().is_none(), "{at}");
+        }
+        std::fs::write(&file, &bytes).expect("written");
+        assert!(session(&one, &cache).load_compilation().is_some());
+
+        dir.write("two/A.cs", "class A { }");
+        assert!(
+            session(&dir.0.join("two"), &cache)
+                .load_compilation()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_file_added_or_moved_among_the_others_is_where_it_would_be_from_nothing() {
+        let dir = TempDir::new("order");
+        let twice = "class Twice { }";
+        let paths: Vec<PathBuf> = ["A.cs", "B.cs", "C.cs", "D.cs"]
+            .into_iter()
+            .map(|name| dir.write(name, if name == "D.cs" { "class D { }" } else { twice }))
+            .collect();
+        let of = |order: &[usize]| -> Vec<PathBuf> {
+            order.iter().map(|at| paths[*at].clone()).collect()
+        };
+        let session = Session::new(&dir.0, None, Vec::new());
+        // The file of each error, and how many files were taken in anew.
+        let compile = |session: &Session, order: &[usize]| {
+            assert!(!session.compile(&of(order)).unchanged);
+            let semantic = session.semantic().expect("compiled");
+            let wrong: Vec<PathBuf> = semantic
+                .compilation()
+                .source_diagnostics()
+                .iter()
+                .filter_map(|entry| semantic.path_of(entry.tree).map(Path::to_path_buf))
+                .collect();
+            (wrong, semantic.edited_files())
+        };
+        assert_eq!(compile(&session, &[1, 3]), (of(&[]), None));
+        assert_eq!(compile(&session, &[1, 2, 3]), (of(&[2]), Some(1)));
+        assert_eq!(compile(&session, &[0, 1, 2, 3]), (of(&[1, 2]), Some(1)));
+        // One goes behind others when another is edited: the build has it in
+        // its own list now.
+        dir.write("D.cs", "class D { int _x; }");
+        assert_eq!(compile(&session, &[1, 2, 0, 3]).0, of(&[2, 0]));
+        assert!(
+            session
+                .semantic()
+                .expect("compiled")
+                .edited_files()
+                .is_some()
+        );
+        assert_eq!(compile(&session, &[2, 3]).0, of(&[]));
     }
 
     #[test]

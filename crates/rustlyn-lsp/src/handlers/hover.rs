@@ -90,7 +90,7 @@ pub fn hover(
         match quick {
             Ok(qi) => Ok(Some((Some(qi), None))),
             Err(refusal) => {
-                if ServerState::refusal_to_retryable(&refusal).is_some() {
+                if state.retryable_for(&path, &refusal).is_some() {
                     return Err(refusal);
                 }
                 match session.documentation(&path, offset, text.as_deref()) {
@@ -132,7 +132,7 @@ pub fn hover(
             serde_json::to_value(hover).map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
         Ok(_) => Ok(Value::Null),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },
@@ -197,7 +197,7 @@ pub fn signature_help(
             serde_json::to_value(help).map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
         Ok(_) => Ok(Value::Null),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },

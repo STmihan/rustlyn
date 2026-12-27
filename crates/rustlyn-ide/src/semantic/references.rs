@@ -277,7 +277,24 @@ impl Semantic {
 
         // Prune to assemblies that can transitively reference the target
         // symbols (lossless for source targets with known assembly graph).
-        let reachable = self.compilation.reachable_assemblies(&target_symbols);
+        // Types of one name in several assemblies are one symbol, and its
+        // member is the one declared first, wherever a use of it is: any of
+        // those assemblies may be the one meant.
+        let mut declared_by = target_symbols.clone();
+        for &target in &target_symbols {
+            let mut around = self.compilation.symbols().get(target).container;
+            while let Some(container) = around {
+                let owner = self.compilation.symbols().get(container);
+                if owner.kind == SymbolKind::Namespace {
+                    break;
+                }
+                if !declared_by.contains(&container) {
+                    declared_by.push(container);
+                }
+                around = owner.container;
+            }
+        }
+        let reachable = self.compilation.reachable_assemblies(&declared_by);
         let raw_candidates: Vec<usize> = match scoped {
             Some(trees) => trees
                 .into_iter()
@@ -1817,6 +1834,7 @@ mod tests {
             kind: crate::project::ProjectKind::Unity,
             projects: 3,
             roots: Vec::new(),
+            intermediates: Vec::new(),
             files: Vec::new(),
             everything: true,
             references: Vec::new(),
@@ -1908,5 +1926,72 @@ mod tests {
             !reloaded.compilation().trees().is_parsed(decoy_tree),
             "unreachable assembly file must be pruned without parsing"
         );
+    }
+
+    /// Of two enums of one name the internal one of `Hidden` is declared
+    /// first, and `Top` means the public one of `Shown`: what `Shown` does
+    /// with its own, which does not see `Hidden`, is a use of it as well.
+    #[test]
+    fn a_use_is_found_in_every_assembly_that_declares_a_type_of_the_name() {
+        let hidden = "namespace Poly { internal enum Option { First, Second } }";
+        let shown = "namespace Poly { public enum Option { First, Second } }";
+        let uses = "class Uses { Poly.Option own = Poly.Option.Second; }";
+        let asks = "class Asks { Poly.Option asked = Poly.Option.Second; }";
+        let decoy = "class Decoy { int Second; int M() => Second; }";
+        let files = [
+            ("/p/Hidden/Option.cs", hidden, 0),
+            ("/p/Shown/Option.cs", shown, 1),
+            ("/p/Shown/Uses.cs", uses, 1),
+            ("/p/Top/Asks.cs", asks, 2),
+            ("/p/Apart/Decoy.cs", decoy, 3),
+        ];
+        let project = crate::project::Project {
+            kind: crate::project::ProjectKind::Msbuild,
+            projects: 4,
+            roots: Vec::new(),
+            intermediates: Vec::new(),
+            files: Vec::new(),
+            everything: true,
+            references: Vec::new(),
+            symbols: Vec::new(),
+            generated: String::new(),
+            assemblies: ["Hidden", "Shown", "Top", "Apart"]
+                .map(str::to_string)
+                .to_vec(),
+            owned_files: files
+                .iter()
+                .map(|(path, _, owner)| (PathBuf::from(path), *owner))
+                .collect(),
+            owned_folders: Vec::new(),
+            language_versions: Vec::new(),
+            owned_only: false,
+            unbuilt: Vec::new(),
+            assembly_symbols: Vec::new(),
+            assembly_references: vec![vec![], vec![], vec![0, 1], vec![]],
+            shared_files: Vec::new(),
+            assembly_metadata: Vec::new(),
+            assembly_warnings: Vec::new(),
+            assembly_nullable: Vec::new(),
+        };
+        let texts = files
+            .iter()
+            .map(|(path, text, _)| (PathBuf::from(path), (*text).to_string()))
+            .collect();
+        let built = Semantic::build(project, texts, &[], None);
+        let semantic = Semantic::read(&built.write()).expect("reloaded snapshot");
+        let (_, found) = semantic
+            .references_detailed(Path::new("/p/Top/Asks.cs"), at(asks, "Second", 0), None)
+            .expect("references");
+        for used in ["/p/Shown/Uses.cs", "/p/Top/Asks.cs"] {
+            assert!(
+                found.iter().any(|one| one.path == Path::new(used)),
+                "{used}: {found:?}"
+            );
+        }
+        // An assembly that sees neither is still not looked at.
+        let decoy = semantic
+            .tree_index(Path::new("/p/Apart/Decoy.cs"))
+            .expect("decoy tree");
+        assert!(!semantic.compilation().trees().is_parsed(decoy));
     }
 }

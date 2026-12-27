@@ -10,7 +10,6 @@ EmptyStructLayout
 FixedVoid
 GroupContravariance
 ITuplePatterns
-LongTupleElementsConversion
 NullableMetadata
 OrPatternNarrowing
 PropertyField

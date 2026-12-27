@@ -527,13 +527,14 @@ impl Pass<'_, '_, '_> {
                 return;
             }
         }
-        if let Expr::Delegate { target, method, .. } = expr
+        if let Expr::Delegate { ty, target, method } = expr
             && is_lambda_method(&method.name)
             && let Some(row) = self.own_method_row(method)
         {
+            let ty = ty.clone();
             let target = target.as_deref().cloned();
             let declaring = method.declaring.clone();
-            if let Some(lambda) = self.lambda(row, target.as_ref(), &declaring) {
+            if let Some(lambda) = self.lambda(row, target.as_ref(), &declaring, ty) {
                 *expr = lambda;
                 self.changed = true;
             }
@@ -904,6 +905,7 @@ impl Pass<'_, '_, '_> {
         method_row: u32,
         target: Option<&Expr>,
         declaring: &TypeSig,
+        ty: TypeSig,
     ) -> Option<Expr> {
         // The class the lambda was lifted into is generic in the enclosing
         // method's type parameters: its own stand for them.
@@ -1096,15 +1098,14 @@ impl Pass<'_, '_, '_> {
             .method_ref(Token::new(table::METHOD_DEF, method_row))
             .map(|method| method.out_params)
             .unwrap_or_default();
+        let mut declared =
+            crate::members::declared_of(self.resolver, method_row, &self.typer.ctx.generics);
+        declared.ty = Some(ty);
         Some(Expr::Lambda {
             id,
             params,
             outs,
-            declared: Box::new(crate::members::declared_of(
-                self.resolver,
-                method_row,
-                &self.typer.ctx.generics,
-            )),
+            declared: Box::new(declared),
             body: Box::new(body),
         })
     }

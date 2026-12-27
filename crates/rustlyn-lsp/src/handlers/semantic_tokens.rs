@@ -138,13 +138,11 @@ fn compute_runs(
     start: u32,
     end: u32,
 ) -> Result<Vec<SemanticRun>, RpcFailure> {
-    let session = state.session.clone();
-    let path = path.to_path_buf();
-    let res =
-        state.run_deep(move || session.semantic_tokens(&path, start, end, text.as_deref()))?;
+    let session = &state.session;
+    let res = state.run_deep(|| session.semantic_tokens(path, start, end, text.as_deref()))?;
     match res {
         Ok(runs) => Ok(runs),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Vec::new()),
         },

@@ -1,10 +1,10 @@
 //! Shared server state, cancellation tokens, RPC error codes, and conversion helpers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use lsp_server::ResponseError;
 use lsp_types::{
@@ -23,7 +23,7 @@ use crate::position::{
 use crate::uri::{
     VirtualDocs, VirtualTarget, WorkspacePaths, is_decompiled_uri, is_generated_uri,
     is_virtual_uri, normalize_windows_path, parse_decompiled_uri_name,
-    parse_generated_uri_relative, parse_uri_or_fallback, path_lookup_key, path_to_file_uri,
+    parse_generated_uri_relative, parse_uri_or_fallback, path_lookup_key,
 };
 
 /// LSP JSON-RPC error codes.
@@ -104,6 +104,12 @@ pub struct ServerState {
     pub client_caps: ClientCaps,
     pub legend: SemanticLegend,
     pub compile_gen: AtomicU64,
+    /// Where generated code is, a folder for each assembly: see
+    /// [`rustlyn_ide::generated_code::places`].
+    pub generated_places: Vec<PathBuf>,
+    /// The files found for the last compilation, by [`path_lookup_key`];
+    /// `None` until one was made of the files as they are.
+    scanned: RwLock<Option<HashSet<String>>>,
 }
 
 impl ServerState {
@@ -117,6 +123,7 @@ impl ServerState {
         legend: SemanticLegend,
     ) -> Self {
         Self {
+            generated_places: rustlyn_ide::generated_code::places(paths.root()),
             session,
             paths,
             virtual_docs,
@@ -124,6 +131,7 @@ impl ServerState {
             client_caps,
             legend,
             compile_gen: AtomicU64::new(0),
+            scanned: RwLock::new(None),
         }
     }
 
@@ -403,22 +411,10 @@ impl ServerState {
         if !is_csharp_extension(&rel) {
             return None;
         }
-        let root = self.paths.root();
-        let candidates = [
-            (
-                root.join("Temp").join("GeneratedCode"),
-                root.join("Temp").join("GeneratedCode").join(&rel),
-            ),
-            (
-                root.join("obj").join("rustlyn-generated"),
-                root.join("obj").join("rustlyn-generated").join(&rel),
-            ),
-            (root.to_path_buf(), root.join(&rel)),
-        ];
         let semantic = self.session.semantic();
-        for (allowed_root, candidate) in candidates {
-            let norm = self.paths.normalize_session_path(&candidate);
-            if !self.is_allowed_generated_candidate(&norm, &allowed_root, semantic.as_deref()) {
+        for allowed_root in self.generated_roots() {
+            let norm = self.paths.normalize_session_path(&allowed_root.join(&rel));
+            if !self.is_allowed_generated_candidate(&norm, allowed_root, semantic.as_deref()) {
                 continue;
             }
             self.virtual_docs.register_generated(uri, &norm);
@@ -458,9 +454,7 @@ impl ServerState {
         if semantic.is_some_and(|s| s.is_generated(path)) {
             return true;
         }
-        let root = self.paths.root();
-        let is_dedicated_gen_dir = allowed_root == root.join("Temp").join("GeneratedCode")
-            || allowed_root == root.join("obj").join("rustlyn-generated");
+        let is_dedicated_gen_dir = allowed_root != self.paths.root();
         is_dedicated_gen_dir
             && (semantic.is_some_and(|s| s.text(path).is_some())
                 || (self.session.is_generated(path) && path.is_file()))
@@ -468,15 +462,26 @@ impl ServerState {
 
     fn is_allowed_generated_path(&self, path: &Path) -> bool {
         let semantic = self.session.semantic();
-        let root = self.paths.root();
-        let allowed_roots = [
-            root.join("Temp").join("GeneratedCode"),
-            root.join("obj").join("rustlyn-generated"),
-            root.to_path_buf(),
-        ];
-        allowed_roots
-            .iter()
+        self.generated_roots()
             .any(|allowed| self.is_allowed_generated_candidate(path, allowed, semantic.as_deref()))
+    }
+
+    /// What the path of a generated document is relative to: a place of
+    /// generated code, or else the workspace.
+    fn generated_roots(&self) -> impl Iterator<Item = &Path> {
+        self.generated_places
+            .iter()
+            .map(PathBuf::as_path)
+            .chain([self.paths.root()])
+    }
+
+    /// Whether `path` is in a place of generated code.
+    #[must_use]
+    pub fn is_in_generated_place(&self, path: &Path) -> bool {
+        let path = path_lookup_key(path);
+        self.generated_places
+            .iter()
+            .any(|place| Path::new(&path).starts_with(path_lookup_key(place)))
     }
 
     /// Converts a `rustlyn_ide::Location` into an LSP `Location`, routing
@@ -514,17 +519,64 @@ impl ServerState {
         if is_gen {
             let session = &self.session;
             let abs_clone = abs.clone();
-            return self
-                .virtual_docs
-                .uri_for_generated(self.paths.root(), &abs, || {
+            return self.virtual_docs.uri_for_generated(
+                &self.generated_roots().collect::<Vec<_>>(),
+                &abs,
+                || {
                     session
                         .semantic()
                         .and_then(|s| s.text(&abs_clone).map(str::to_owned))
                         .or_else(|| std::fs::read_to_string(&abs_clone).ok())
-                });
+                },
+            );
         }
 
-        path_to_file_uri(&abs)
+        self.paths.to_file_uri(&abs)
+    }
+
+    /// Remembers which files the last compilation was made from, of those it
+    /// took and those it left out.
+    pub fn remember_scan(&self, files: &[PathBuf]) {
+        *self
+            .scanned
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(files.iter().map(|path| path_lookup_key(path)).collect());
+    }
+
+    /// Whether `path` is of no project, as far as the last compilation can
+    /// tell: it was looked at and not taken, or is where nothing is looked
+    /// for. A file made since is not: the next compilation says what it is.
+    fn is_left_out(&self, path: &Path) -> bool {
+        let is_compiled = self
+            .session
+            .semantic()
+            .map(|semantic| semantic.tree_index(path).is_some());
+        if is_compiled != Some(false) {
+            return false;
+        }
+        let scanned = self
+            .scanned
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        scanned.as_ref().is_some_and(|scanned| {
+            scanned.contains(&path_lookup_key(path))
+                || self
+                    .paths
+                    .relative_to_root(path)
+                    .is_none_or(|inside| crate::workspace_scan::is_skipped(&inside))
+        })
+    }
+
+    /// [`Self::refusal_to_retryable`] for a question about the file `path`:
+    /// asking again does not help where it is of no project.
+    #[must_use]
+    pub fn retryable_for(&self, path: &Path, refusal: &Refusal) -> Option<RpcFailure> {
+        let is_early = matches!(refusal, Refusal::NotCompiled | Refusal::NotIndexed);
+        if is_early && self.is_left_out(path) {
+            return None;
+        }
+        Self::refusal_to_retryable(refusal)
     }
 
     /// Maps a `Refusal` to an `RpcFailure` when a request requires compilation/indexing.
@@ -566,9 +618,10 @@ impl ServerState {
         for abs in sorted_paths {
             let list = &by_file[&abs];
             let open_doc = self.docs.get_by_path(&abs);
-            let uri = open_doc
-                .as_ref()
-                .map_or_else(|| path_to_file_uri(&abs), |d| parse_uri_or_fallback(&d.uri));
+            let uri = open_doc.as_ref().map_or_else(
+                || self.paths.to_file_uri(&abs),
+                |d| parse_uri_or_fallback(&d.uri),
+            );
             let is_new = !abs.exists()
                 && open_doc.is_none()
                 && semantic.as_ref().is_none_or(|s| s.text(&abs).is_none());
@@ -629,8 +682,12 @@ impl ServerState {
             }
             if self.client_caps.workspace_edit_rename_resource {
                 for (from, to) in &changes.renames {
-                    let old_uri = path_to_file_uri(&self.paths.normalize_session_path(from));
-                    let new_uri = path_to_file_uri(&self.paths.normalize_session_path(to));
+                    let old_uri = self
+                        .paths
+                        .to_file_uri(&self.paths.normalize_session_path(from));
+                    let new_uri = self
+                        .paths
+                        .to_file_uri(&self.paths.normalize_session_path(to));
                     ops.push(DocumentChangeOperation::Op(ResourceOp::Rename(
                         RenameFile {
                             old_uri,
@@ -693,6 +750,7 @@ fn is_within_allowed_root(candidate: &Path, allowed_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uri::path_to_file_uri;
     use rustlyn_ide::session::Change;
 
     fn temp_workspace(tag: &str) -> PathBuf {

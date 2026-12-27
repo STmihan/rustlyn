@@ -328,6 +328,10 @@ pub struct WorkspacePaths {
     root: PathBuf,
     root_uri: String,
     root_key: String,
+    /// The root as the client spells it, and its key, where that is through a
+    /// link or a substituted drive: what it asks about is spelled so, and so
+    /// has to be what it is told, or it opens every file a second time.
+    asked: Option<(PathBuf, String)>,
     /// Maps normalized lowercase absolute paths -> exact `PathBuf` stored in
     /// `Semantic::trees` / `ProjectIndex`, so Windows casing differences from
     /// LSP clients never miss in `Session`.
@@ -339,12 +343,16 @@ impl WorkspacePaths {
     #[must_use]
     pub fn new(root: &Path) -> Self {
         let canonical = canonicalize_root(root);
-        let root_uri = path_to_file_uri_string(&canonical);
         let root_key = path_lookup_key(&canonical);
+        let asked = normalize_windows_path(root);
+        let asked_key = path_lookup_key(&asked);
+        let asked = (asked.is_absolute() && asked_key != root_key).then_some((asked, asked_key));
+        let spelled = asked.as_ref().map_or(&canonical, |(asked, _)| asked);
         Self {
+            root_uri: path_to_file_uri_string(spelled),
             root: canonical,
-            root_uri,
             root_key,
+            asked,
             known_paths: RwLock::new(HashMap::new()),
         }
     }
@@ -353,6 +361,15 @@ impl WorkspacePaths {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The `file://` URI of a file, spelled as the client spells the root.
+    #[must_use]
+    pub fn to_file_uri(&self, path: &Path) -> Uri {
+        match (&self.asked, self.relative_to_root(path)) {
+            (Some((asked, _)), Some(inside)) => path_to_file_uri(&asked.join(inside)),
+            _ => path_to_file_uri(path),
+        }
     }
 
     /// The `file://` URI string of the workspace root.
@@ -392,11 +409,16 @@ impl WorkspacePaths {
     /// Normalizes an absolute or workspace-relative path to match `Session`.
     #[must_use]
     pub fn normalize_session_path(&self, path: &Path) -> PathBuf {
-        let abs = if path.is_absolute() {
+        let mut abs = if path.is_absolute() {
             normalize_windows_path(path)
         } else {
             self.root.join(path)
         };
+        if let Some((asked, asked_key)) = &self.asked
+            && let Some(inside) = relative_to_root_impl(asked, asked_key, &abs, cfg!(windows))
+        {
+            abs = self.root.join(inside);
+        }
         let key = path_lookup_key(&abs);
         if let Ok(known) = self.known_paths.read()
             && let Some(exact) = known.get(&key)
@@ -637,7 +659,9 @@ impl VirtualDocs {
     /// `rustlyn-generated:///...` URI so the editor opens it read-only.
     /// Otherwise returns the real `file://` URI if the file exists on disk, or
     /// materializes an in-memory generated file into `<cache-dir>/virtual/generated/`.
-    pub fn uri_for_generated<F>(&self, workspace_root: &Path, abs_path: &Path, load_text: F) -> Uri
+    ///
+    /// The URI has the path relative to the first of `roots` it is under.
+    pub fn uri_for_generated<F>(&self, roots: &[&Path], abs_path: &Path, load_text: F) -> Uri
     where
         F: FnOnce() -> Option<String>,
     {
@@ -652,7 +676,7 @@ impl VirtualDocs {
                     return parse_uri_or_fallback(existing);
                 }
             }
-            let uri = build_generated_uri(workspace_root, &normalized);
+            let uri = build_generated_uri(roots, &normalized);
             let mut reg = self
                 .registry
                 .write()
@@ -668,7 +692,7 @@ impl VirtualDocs {
         }
 
         // In-memory generated file on a client without `textDocumentContent`.
-        let rel = generated_relative_segments(workspace_root, &normalized);
+        let rel = generated_relative_segments(roots, &normalized);
         let mut out_path = self.virtual_cache_dir.join("generated");
         for seg in rel {
             out_path.push(seg);
@@ -680,8 +704,8 @@ impl VirtualDocs {
     }
 }
 
-fn build_generated_uri(workspace_root: &Path, abs_path: &Path) -> String {
-    let segs = generated_relative_segments(workspace_root, abs_path);
+fn build_generated_uri(roots: &[&Path], abs_path: &Path) -> String {
+    let segs = generated_relative_segments(roots, abs_path);
     let mut uri = format!("{GENERATED_SCHEME}://");
     for seg in segs {
         uri.push('/');
@@ -690,11 +714,10 @@ fn build_generated_uri(workspace_root: &Path, abs_path: &Path) -> String {
     uri
 }
 
-fn generated_relative_segments(workspace_root: &Path, abs_path: &Path) -> Vec<String> {
-    let rel = abs_path
-        .strip_prefix(workspace_root.join("obj").join("rustlyn-generated"))
-        .or_else(|_| abs_path.strip_prefix(workspace_root.join("Temp").join("GeneratedCode")))
-        .or_else(|_| abs_path.strip_prefix(workspace_root))
+fn generated_relative_segments(roots: &[&Path], abs_path: &Path) -> Vec<String> {
+    let rel = roots
+        .iter()
+        .find_map(|root| abs_path.strip_prefix(root).ok())
         .unwrap_or(abs_path);
     let segs: Vec<String> = rel
         .components()
@@ -839,7 +862,8 @@ mod tests {
             Path::new("/proj/game-client")
         };
         let gen_path = root.join("obj/rustlyn-generated/Assembly-CSharp/Morpeh/Foo.g.cs");
-        let gen_uri = vdocs.uri_for_generated(root, &gen_path, || None);
+        let place = root.join("obj/rustlyn-generated");
+        let gen_uri = vdocs.uri_for_generated(&[&place, root], &gen_path, || None);
         assert_eq!(
             gen_uri.as_str(),
             "rustlyn-generated:///Assembly-CSharp/Morpeh/Foo.g.cs"

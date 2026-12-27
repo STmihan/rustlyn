@@ -1035,8 +1035,11 @@ fn short(name: &str) -> String {
 // MARK: - keeping it between runs
 
 impl Cacheable for AssemblySurface {
+    // Raised when the text comes out another, not the encoding alone: what is
+    // kept is shown for as long as the assembly stays what it is.
     // 2: the text is decompiled C# with bodies, not the surface alone.
-    const VERSION: u32 = 2;
+    // 3: the decompiler writes better text.
+    const VERSION: u32 = 3;
 
     fn encode(&self, writer: &mut Writer) {
         writer.str(&self.name);
@@ -1105,6 +1108,32 @@ impl Cacheable for MethodBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text kept of an assembly is shown for as long as the assembly is
+    /// the same one: a decompiler that writes another has to have another
+    /// version, or what the last one wrote stays on screen.
+    #[test]
+    fn another_text_takes_another_version() {
+        const WRITTEN: (u32, u64) = (3, 9_384_584_039_876_253_875);
+        let mut text = String::new();
+        for name in ["sample", "features", "modern", "stores", "receivers"] {
+            let file = format!(
+                "{}/../rustlyn-decompile/tests/fixtures/roslyn_{name}.dll",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let bytes = std::fs::read(file).expect("fixture");
+            let surface = AssemblySurface::decompiled(&bytes, name, &[]).expect("readable");
+            text.push_str(&surface.text);
+        }
+        let now = (
+            AssemblySurface::VERSION,
+            crate::fingerprint::hash(text.as_bytes()),
+        );
+        assert_eq!(
+            now, WRITTEN,
+            "the text is another: raise `AssemblySurface::VERSION`, and write both down here"
+        );
+    }
 
     #[test]
     fn an_assembly_opens_as_csharp_with_its_bodies() {

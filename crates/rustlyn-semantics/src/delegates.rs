@@ -129,7 +129,7 @@ impl Compilation {
         });
         indexed.sort_by_key(|made| {
             made.first.map_or((usize::MAX, 0, 0), |at| {
-                (at.tree, at.span.start(), at.span.end())
+                (self.tree_rank(at.tree), at.span.start(), at.span.end())
             })
         });
         structural.extend(
@@ -452,7 +452,8 @@ impl crate::binder::Binder<'_> {
             let made = &mut registry.made[index];
             if let Some(at) = at
                 && made.first.is_none_or(|first| {
-                    (at.tree, at.span.start()) < (first.tree, first.span.start())
+                    (compilation.tree_rank(at.tree), at.span.start())
+                        < (compilation.tree_rank(first.tree), first.span.start())
                 })
             {
                 made.first = Some(at);

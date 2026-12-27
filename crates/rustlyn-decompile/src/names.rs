@@ -345,7 +345,9 @@ pub struct MethodRef {
     pub out_params: Vec<bool>,
     /// The names of the parameters, when defined here.
     pub param_names: Vec<String>,
-    /// The default value of each optional parameter, when defined here.
+    /// The value a call may leave each optional parameter out for, when
+    /// defined here. `[CallerMemberName]` and its like have none: what is
+    /// left out there the compiler fills in by itself.
     pub param_defaults: Vec<Option<Constant>>,
     /// Whether the method is an extension method.
     pub is_extension: bool,
@@ -812,8 +814,9 @@ impl<'a> Resolver<'a> {
             name.starts_with("<>f__AnonymousDelegate")
                 || name.starts_with("<>A{")
                 || name.starts_with("<>F{")
-                || name.starts_with("<>A`")
-                || name.starts_with("<>F`")
+                // The arity is off the name here.
+                || name == "<>A"
+                || name == "<>F"
         }
     }
 
@@ -1109,32 +1112,49 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Whether a delegate is a `Func` or an `Action`, which C# makes of a
+    /// lambda that nothing says the type of.
+    #[must_use]
+    pub fn is_func_or_action(&self, ty: &TypeSig) -> bool {
+        let definition = match ty {
+            TypeSig::Generic { definition, .. } => definition.as_ref(),
+            other => other,
+        };
+        matches!(definition, TypeSig::Class(token)
+        if self.raw_name(*token).is_some_and(|name| {
+            matches!(name.split('`').next(), Some("System.Func" | "System.Action"))
+        }))
+    }
+
+    /// Whether a type is a `ValueTuple` of one element or more.
+    #[must_use]
+    pub fn is_value_tuple(&self, ty: &TypeSig) -> bool {
+        matches!(ty, TypeSig::Generic { definition, .. }
+            if matches!(definition.as_ref(), TypeSig::ValueType(token) | TypeSig::Class(token)
+                if self
+                    .raw_name(*token)
+                    .is_some_and(|name| name.starts_with("System.ValueTuple`"))))
+    }
+
     /// The elements of a tuple by the arguments of its `ValueTuple`, those
     /// the eighth holds the rest in included; nothing when the eighth is no
     /// tuple, which is a type C# has no tuple syntax for.
-    fn tuple_elements<'s>(&self, arguments: &'s [TypeSig]) -> Option<Vec<&'s TypeSig>> {
+    pub(crate) fn tuple_elements<'s>(&self, arguments: &'s [TypeSig]) -> Option<Vec<&'s TypeSig>> {
         let [first @ .., last] = arguments else {
             return None;
         };
         if arguments.len() < 8 {
             return Some(arguments.iter().collect());
         }
+        if !self.is_value_tuple(last) {
+            return None;
+        }
         let TypeSig::Generic {
-            definition,
-            arguments: rest,
+            arguments: rest, ..
         } = last
         else {
             return None;
         };
-        let (TypeSig::ValueType(token) | TypeSig::Class(token)) = definition.as_ref() else {
-            return None;
-        };
-        if !self
-            .raw_name(*token)
-            .is_some_and(|name| name.starts_with("System.ValueTuple`"))
-        {
-            return None;
-        }
         let mut elements: Vec<&TypeSig> = first.iter().collect();
         elements.extend(self.tuple_elements(rest)?);
         Some(elements)
@@ -1758,6 +1778,22 @@ impl<'a> Resolver<'a> {
             .collect()
     }
 
+    /// Whether a parameter, by its `Param` row, tells of the caller where a
+    /// call leaves it out.
+    fn is_caller_info(&self, param_row: u32) -> bool {
+        self.attribute_names(Token::new(table::PARAM, param_row))
+            .iter()
+            .any(|name| {
+                matches!(
+                    name.as_str(),
+                    "System.Runtime.CompilerServices.CallerArgumentExpressionAttribute"
+                        | "System.Runtime.CompilerServices.CallerFilePathAttribute"
+                        | "System.Runtime.CompilerServices.CallerLineNumberAttribute"
+                        | "System.Runtime.CompilerServices.CallerMemberNameAttribute"
+                )
+            })
+    }
+
     /// The generics in scope inside a method: its type's parameters, the
     /// enclosing types' included, and its own.
     #[must_use]
@@ -1811,6 +1847,7 @@ impl<'a> Resolver<'a> {
                     }
                     if flags & 0x1000 != 0
                         && let Some(slot) = param_defaults.get_mut(sequence as usize - 1)
+                        && !self.is_caller_info(row)
                     {
                         *slot = self.constant_of(Token::new(table::PARAM, row));
                     }
@@ -2222,6 +2259,48 @@ impl<'a> Resolver<'a> {
                         "System.Runtime.CompilerServices.RequiresLocationAttribute",
                     )
             })
+    }
+
+    /// The values a call on a receiver of this type may leave arguments out
+    /// for. IL names a virtual method where it was first declared, and C#
+    /// goes by the override nearest to the receiver's type. Where that type
+    /// has more of the name, a shorter call could be of another.
+    #[must_use]
+    pub fn defaults_through(
+        &self,
+        receiver: &TypeSig,
+        method: &MethodRef,
+    ) -> Vec<Option<Constant>> {
+        let declared = self.definition_of_sig(&method.declaring);
+        let mut current = self.definition_of_sig(receiver);
+        let mut depth = 0;
+        while let Some((there, row)) = current {
+            if depth > 32
+                || declared.as_ref().is_some_and(|(home, at)| {
+                    std::ptr::eq(home.assembly, there.assembly) && *at == row
+                })
+            {
+                break;
+            }
+            if let Some(rows) = there.index.methods_by_name.get(&(row, method.name.clone())) {
+                return match rows.as_slice() {
+                    [only] => there
+                        .method_ref(Token::new(table::METHOD_DEF, *only))
+                        .map(|found| found.param_defaults)
+                        .filter(|defaults| defaults.len() == method.sig.parameters.len())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+            }
+            current = there
+                .assembly
+                .row(Token::new(table::TYPE_DEF, row))
+                .map(|found| found.token(3))
+                .filter(|base| !base.is_nil())
+                .and_then(|base| there.definition_of(base));
+            depth += 1;
+        }
+        method.param_defaults.clone()
     }
 
     /// Whether a method's type has another of its name, of any arity.

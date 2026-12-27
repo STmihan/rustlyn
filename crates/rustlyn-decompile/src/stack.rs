@@ -1604,43 +1604,7 @@ impl Reader<'_, '_> {
                 self.push(literal, ty);
                 return;
             }
-            // `new ValueTuple<A, B>(a, b)` is the tuple `(a, b)`.
-            if args.len() >= 2
-                && let TypeSig::Generic { definition, .. } = &ty
-                && let TypeSig::ValueType(token) | TypeSig::Class(token) = definition.as_ref()
-                && self
-                    .resolver()
-                    .raw_name(*token)
-                    .is_some_and(|raw| raw.starts_with("System.ValueTuple`"))
-            {
-                // The eighth holds the rest of a longer one.
-                if args.len() == 8 {
-                    if !matches!(args[7], Expr::Tuple(_)) {
-                        self.push(
-                            Expr::New {
-                                ctor: method,
-                                args,
-                                initializer: Vec::new(),
-                            },
-                            ty,
-                        );
-                        return;
-                    }
-                    if let Some(Expr::Tuple(rest)) = args.pop() {
-                        args.extend(rest);
-                    }
-                }
-                self.push(Expr::Tuple(args), ty);
-                return;
-            }
-            self.push(
-                Expr::New {
-                    ctor: method,
-                    args,
-                    initializer: Vec::new(),
-                },
-                ty,
-            );
+            self.push(created(self.resolver(), method, args), ty);
             return;
         }
 
@@ -1665,16 +1629,8 @@ impl Reader<'_, '_> {
                         args,
                     }));
                 } else {
-                    let ty = method.declaring.clone();
-                    self.emit(Stmt::Expr(Expr::assign(
-                        target,
-                        Expr::New {
-                            ctor: method,
-                            args,
-                            initializer: Vec::new(),
-                        },
-                    )));
-                    let _ = ty;
+                    let made = created(self.resolver(), method, args);
+                    self.emit(Stmt::Expr(Expr::assign(target, made)));
                 }
             }
             return;
@@ -1788,6 +1744,53 @@ impl Reader<'_, '_> {
         } else {
             self.push(expr, returns);
         }
+    }
+}
+
+/// A value put in a tuple, whose constructor takes a `T1` of whatever type: a
+/// `bool` or a `char` is a number on the stack, and nothing else says it.
+fn tuple_item(resolver: Resolver<'_>, item: Expr, ty: &TypeSig) -> Expr {
+    match coerce_expr(resolver, item, ty) {
+        item if matches!(ty, TypeSig::Boolean | TypeSig::Char) && !item.is_constant() => {
+            Expr::Cast(ty.clone(), Box::new(item))
+        }
+        item => item,
+    }
+}
+
+/// What a constructor makes: `new ValueTuple<A, B>(a, b)` is the tuple
+/// `(a, b)`.
+fn created(resolver: Resolver<'_>, ctor: MethodRef, mut args: Vec<Expr>) -> Expr {
+    if args.len() >= 2 && resolver.is_value_tuple(&ctor.declaring) {
+        // The eighth holds the rest of a longer one: a single element in a
+        // `ValueTuple<T>`, which no literal makes.
+        let rest = match args.get(7) {
+            None => Some(Vec::new()),
+            Some(Expr::Tuple(items)) => Some(items.clone()),
+            Some(Expr::New { ctor, args, .. }) if resolver.is_value_tuple(&ctor.declaring) => {
+                match (args.as_slice(), &ctor.declaring) {
+                    ([item], TypeSig::Generic { arguments, .. }) if arguments.len() == 1 => {
+                        Some(vec![tuple_item(resolver, item.clone(), &arguments[0])])
+                    }
+                    _ => None,
+                }
+            }
+            Some(_) => None,
+        };
+        if let Some(rest) = rest {
+            args.truncate(7);
+            for (item, param) in args.iter_mut().zip(&ctor.sig.parameters) {
+                let given = std::mem::replace(item, Expr::Null);
+                *item = tuple_item(resolver, given, &substitute(param, &ctor.declaring, &[]));
+            }
+            args.extend(rest);
+            return Expr::Tuple(args);
+        }
+    }
+    Expr::New {
+        ctor,
+        args,
+        initializer: Vec::new(),
     }
 }
 

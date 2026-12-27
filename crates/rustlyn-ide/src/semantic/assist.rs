@@ -566,7 +566,7 @@ impl View<'_> {
             _ => {
                 let ty = self.type_of(&receiver);
                 let mut all: Vec<SymbolId> = self.types_of(&ty).into_iter().collect();
-                all.sort_by_key(|id| id.index());
+                all.sort_by_key(|id| self.compilation().order_of(*id));
                 all
             }
         };

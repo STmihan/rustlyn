@@ -34,6 +34,24 @@ impl Diagnostic {
         Self::new(code, span, &[])
     }
 
+    /// One with its text already written: a diagnostic that was kept, and is
+    /// read back.
+    #[must_use]
+    pub const fn with_message(
+        code: ErrorCode,
+        severity: Severity,
+        span: TextSpan,
+        message: String,
+    ) -> Self {
+        Self {
+            code,
+            id: None,
+            severity,
+            span,
+            message,
+        }
+    }
+
     /// Overrides the severity, as `#pragma warning` and `/warnaserror` do.
     #[must_use]
     pub fn with_severity(mut self, severity: Severity) -> Self {

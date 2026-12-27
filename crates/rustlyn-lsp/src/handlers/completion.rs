@@ -89,7 +89,7 @@ pub fn completion(
             });
             serde_json::to_value(resp).map_err(|e| RpcFailure::InternalError(e.to_string()))
         }
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => Err(err),
             None => Ok(Value::Null),
         },

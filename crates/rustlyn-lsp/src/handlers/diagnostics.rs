@@ -67,7 +67,7 @@ pub fn pull_diagnostics(
             .into_iter()
             .map(|d| to_lsp_diagnostic(&doc.line_index, d))
             .collect(),
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => return Err(err),
             None => Vec::new(),
         },

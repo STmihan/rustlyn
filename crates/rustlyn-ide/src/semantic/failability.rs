@@ -2519,7 +2519,7 @@ impl<'s> Engine<'s> {
         let container = is_constructor.then_some(symbol.container).flatten();
         let mut sites = Vec::new();
         let mut trees: Vec<usize> = self.semantic.paths.keys().copied().collect();
-        trees.sort_unstable();
+        trees.sort_unstable_by_key(|&tree| self.semantic.compilation.tree_rank(tree));
         for tree in trees {
             let (bodies, missed) = self.bodies_naming(tree, &word, is_constructor);
             if missed {
@@ -2829,7 +2829,7 @@ impl<'s> Engine<'s> {
             bodies: Vec::new(),
         };
         let mut trees: Vec<usize> = self.semantic.paths.keys().copied().collect();
-        trees.sort_unstable();
+        trees.sort_unstable_by_key(|&tree| self.semantic.compilation.tree_rank(tree));
         for tree in trees {
             let (bodies, missed) = self.bodies_naming(tree, &name, false);
             if missed {

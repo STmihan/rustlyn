@@ -26,6 +26,9 @@ enum Var {
 pub struct Printer<'c, 'a> {
     /// Names suggested for locals by whoever made them.
     pub hints: HashMap<u16, String>,
+    /// The parameters of the primary constructor the body reads: nothing but
+    /// their names reaches them, so no variable may have one of those.
+    captured_params: Vec<String>,
     /// The backing field an accessor calls `field`.
     pub field_keyword: Option<String>,
     ctx: &'c MethodContext<'a>,
@@ -34,6 +37,9 @@ pub struct Printer<'c, 'a> {
     var_types: HashMap<Var, TypeSig>,
     /// The `ref` variables bound to references that are read-only.
     readonly_refs: HashSet<Var>,
+    /// The `ref` variables given a reference to something shorter-lived than
+    /// what they are declared with: C# wants them `scoped`.
+    scoped_refs: HashSet<Var>,
     /// The type parameters of the local functions being printed.
     extra_method_params: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     /// The names of the types nested in the one printed and in those
@@ -210,11 +216,13 @@ impl<'c, 'a> Printer<'c, 'a> {
             unassigned: HashSet::new(),
             zeroed: HashSet::new(),
             hints: HashMap::new(),
+            captured_params: Vec::new(),
             ctx,
             param_names,
             var_names: HashMap::new(),
             var_types,
             readonly_refs: HashSet::new(),
+            scoped_refs: HashSet::new(),
             extra_method_params: std::rc::Rc::default(),
             nested_names,
             inline_declarations: HashSet::new(),
@@ -270,6 +278,7 @@ impl<'c, 'a> Printer<'c, 'a> {
         let mut refs: HashMap<Var, Vec<Reference>> = HashMap::new();
         let mut path = Vec::new();
         collect_expr(expr, &mut path, 0, false, &mut refs);
+        expr.walk(&mut |e| self.captured_params.extend(captured_param(e)));
         self.name_all(&refs);
         self.expr(expr, 0)
     }
@@ -377,6 +386,9 @@ impl<'c, 'a> Printer<'c, 'a> {
     fn plan(&mut self, stmts: &[Stmt]) {
         let mut refs: HashMap<Var, Vec<Reference>> = HashMap::new();
         collect_block(stmts, &mut Vec::new(), &mut refs);
+        for stmt in stmts {
+            stmt.walk_exprs(&mut |e| self.captured_params.extend(captured_param(e)));
+        }
         self.switch_paths.clear();
         self.flat_bodies.clear();
         switch_paths(
@@ -385,6 +397,7 @@ impl<'c, 'a> Printer<'c, 'a> {
             &mut self.switch_paths,
             &mut self.flat_bodies,
         );
+        self.house_referents(stmts, &mut refs);
         self.name_all(&refs);
         for (var, uses) in &refs {
             if uses.iter().any(|r| r.binding) {
@@ -398,13 +411,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 self.discards.insert(*var);
                 continue;
             }
-            let mut lca = common_prefix(uses.iter().map(|r| r.block.as_slice()));
-            // Uses in two blocks of one statement (two `case`s of a
-            // `switch`) share that statement, not a block: the variable is
-            // declared in the block around the statement.
-            if lca.len() % 2 == 1 {
-                lca.pop();
-            }
+            let lca = home_of(uses);
             // The position, in the LCA block, of the statement each use is in.
             let position = |r: &Reference| -> usize {
                 if r.block.len() == lca.len() {
@@ -495,6 +502,132 @@ impl<'c, 'a> Printer<'c, 'a> {
         }
     }
 
+    /// A variable a `ref` variable is bound to has to be there as long as it:
+    /// it is declared in the same block or around it, which a use of it there
+    /// says. A `ref` variable first bound to something longer-lived than what
+    /// it is given later is `scoped`.
+    fn house_referents(&mut self, stmts: &[Stmt], refs: &mut HashMap<Var, Vec<Reference>>) {
+        let mut bindings: Vec<(Var, Expr)> = Vec::new();
+        for stmt in stmts {
+            stmt.walk_exprs(&mut |expr| {
+                if let Expr::Assign(target, value) = expr
+                    && let Some(var) = var_of(target)
+                    && matches!(self.var_types.get(&var), Some(TypeSig::ByRef(_)))
+                    && matches!(self.type_of(value), Some(TypeSig::ByRef(_)))
+                {
+                    bindings.push((var, (**value).clone()));
+                }
+            });
+        }
+        for (var, value) in &bindings {
+            let mut referents = Vec::new();
+            self.referents(value, &mut referents);
+            for referent in referents {
+                let (Some(uses), Some(held)) = (refs.get(var), refs.get(&referent)) else {
+                    continue;
+                };
+                let (around, home) = (home_of(uses), home_of(held));
+                if around.starts_with(&home) || held.iter().any(|r| r.binding) {
+                    continue;
+                }
+                let mut shared = common_prefix([around.as_slice(), &home].into_iter());
+                if shared.len() % 2 == 1 {
+                    shared.pop();
+                }
+                let stmt = home[shared.len()];
+                refs.entry(referent).or_default().push(Reference {
+                    block: shared,
+                    stmt,
+                    declaring: false,
+                    binding: false,
+                    header: false,
+                    hint: None,
+                    load_hint: None,
+                    out_arg: false,
+                    compound: true,
+                    receiver: false,
+                });
+            }
+        }
+        // How deep what a variable is bound to lives; the parameters live
+        // longer than any variable, and what they refer to longer still.
+        let mut depths: HashMap<Var, usize> = HashMap::new();
+        loop {
+            let before = depths.clone();
+            for (var, value) in &bindings {
+                let depth = self.depth_of(value, refs, &depths);
+                let known = *depths.entry(*var).or_insert(depth);
+                if depth > known {
+                    self.scoped_refs.insert(*var);
+                    depths.insert(
+                        *var,
+                        refs.get(var).map_or(depth, |uses| home_of(uses).len() + 2),
+                    );
+                }
+            }
+            if depths == before {
+                break;
+            }
+        }
+    }
+
+    /// The variables of its own a reference is to.
+    fn referents(&self, value: &Expr, out: &mut Vec<Var>) {
+        match value {
+            Expr::Unary(UnOp::AddressOf, place) => self.referents(place, out),
+            Expr::Conditional(_, a, b) => {
+                self.referents(a, out);
+                self.referents(b, out);
+            }
+            // A field of a struct is where the struct is.
+            Expr::Field {
+                receiver: Some(receiver),
+                ..
+            } if self
+                .type_of(receiver)
+                .is_some_and(|ty| self.ctx.resolver.is_value_type(&ty)) =>
+            {
+                self.referents(receiver, out);
+            }
+            other => out.extend(
+                var_of(other)
+                    .filter(|var| !matches!(self.var_types.get(var), Some(TypeSig::ByRef(_)))),
+            ),
+        }
+    }
+
+    /// How deep in the body what a reference is to is declared.
+    fn depth_of(
+        &self,
+        value: &Expr,
+        refs: &HashMap<Var, Vec<Reference>>,
+        depths: &HashMap<Var, usize>,
+    ) -> usize {
+        match value {
+            Expr::Unary(UnOp::AddressOf, place) => self.depth_of(place, refs, depths),
+            Expr::Conditional(_, a, b) => self
+                .depth_of(a, refs, depths)
+                .max(self.depth_of(b, refs, depths)),
+            Expr::Field {
+                receiver: Some(receiver),
+                ..
+            } if self
+                .type_of(receiver)
+                .is_some_and(|ty| self.ctx.resolver.is_value_type(&ty)) =>
+            {
+                self.depth_of(receiver, refs, depths)
+            }
+            Expr::Arg(_) => usize::from(!matches!(self.type_of(value), Some(TypeSig::ByRef(_)))),
+            other => match var_of(other) {
+                Some(var) if matches!(self.var_types.get(&var), Some(TypeSig::ByRef(_))) => {
+                    depths.get(&var).copied().unwrap_or(0)
+                }
+                Some(var) => refs.get(&var).map_or(0, |uses| home_of(uses).len() + 2),
+                None => 0,
+            },
+        }
+    }
+
     fn name_all(&mut self, refs: &HashMap<Var, Vec<Reference>>) {
         // A name may be reused by variables whose scopes do not overlap:
         // two lambdas may each have an `x`. A variable's scope is the block
@@ -520,6 +653,7 @@ impl<'c, 'a> Printer<'c, 'a> {
         let mut taken: Vec<(String, Vec<usize>)> = self
             .param_names
             .iter()
+            .chain(&self.captured_params)
             .map(|name| (name.clone(), Vec::new()))
             .collect();
         let mut vars: Vec<&Var> = refs.keys().collect();
@@ -700,6 +834,9 @@ impl<'c, 'a> Printer<'c, 'a> {
             Some(TypeSig::ByRef(inner)) if self.readonly_refs.contains(&var) => {
                 format!("ref readonly {}", self.type_name(inner))
             }
+            Some(TypeSig::ByRef(inner)) if self.scoped_refs.contains(&var) => {
+                format!("scoped ref {}", self.type_name(inner))
+            }
             // No source names an anonymous type.
             Some(ty) if self.ctx.resolver.mentions_anonymous(ty) => "var".to_string(),
             Some(ty) => self.type_name(ty),
@@ -746,7 +883,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                     let text = match self.var_types.get(var) {
                         Some(TypeSig::ByRef(inner)) => format!(
                             "scoped {} {} = ref System.Runtime.CompilerServices.Unsafe.NullRef<{}>();",
-                            self.var_type(*var),
+                            self.var_type(*var).trim_start_matches("scoped "),
                             self.var_name(*var),
                             self.type_name(inner)
                         ),
@@ -1290,9 +1427,8 @@ impl<'c, 'a> Printer<'c, 'a> {
         let members: Vec<String> = initializer
             .iter()
             .map(|(name, value)| match (name.as_str(), value) {
-                // A collection element; a tuple is the several arguments of
-                // one `Add`.
-                ("", Expr::Tuple(items)) => {
+                // The several arguments of one `Add`.
+                ("{}", Expr::Tuple(items)) => {
                     let texts: Vec<String> = items.iter().map(|item| self.expr(item, 1)).collect();
                     format!("{{ {} }}", texts.join(", "))
                 }
@@ -1657,7 +1793,9 @@ impl<'c, 'a> Printer<'c, 'a> {
                     && (self.ctx.resolver.is_delegate(&method.declaring)
                         || matches!(method.declaring, TypeSig::FunctionPointer(_)))
                 {
-                    let callee = self.expr(receiver, PRIMARY);
+                    let callee = self
+                        .typed_lambda(receiver)
+                        .unwrap_or_else(|| self.expr(receiver, PRIMARY));
                     let arguments =
                         self.arguments(args, &method.sig.parameters, &method.out_params);
                     // `handler?(x)` is not C#: behind `?` the call keeps its name.
@@ -1713,6 +1851,24 @@ impl<'c, 'a> Printer<'c, 'a> {
                                     if arguments.as_slice() == [TypeSig::MVar(at)])
                             });
                     if in_a_tree {
+                        return false;
+                    }
+                    // A lambda given for a `T` is a `Func` or an `Action`,
+                    // unless called on: then its type is said.
+                    let as_another = method
+                        .sig
+                        .parameters
+                        .iter()
+                        .zip(call_args)
+                        .skip(usize::from(extension))
+                        .any(|(param, arg)| {
+                            *param == TypeSig::MVar(at)
+                                && matches!(arg, Expr::Lambda { declared, .. }
+                                if declared.ty.as_ref().is_some_and(|ty| {
+                                    !self.ctx.resolver.is_func_or_action(ty)
+                                }))
+                        });
+                    if as_another {
                         return false;
                     }
                     // `x => x` given for a `Func<int, object>` returns an
@@ -1870,7 +2026,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 args,
                 initializer,
             } => {
-                let mut text = format!("new {}", self.type_name(&ctor.declaring));
+                let mut text = format!("new {}", self.plain_type_name(&ctor.declaring));
                 if !args.is_empty() || initializer.is_empty() {
                     text.push('(');
                     text.push_str(&self.arguments_named(
@@ -1887,7 +2043,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 }
                 (text, PRIMARY)
             }
-            Expr::NewOf(ty) => (format!("new {}()", self.type_name(ty)), PRIMARY),
+            Expr::NewOf(ty) => (format!("new {}()", self.plain_type_name(ty)), PRIMARY),
             Expr::With {
                 source,
                 initializer,
@@ -1972,11 +2128,14 @@ impl<'c, 'a> Printer<'c, 'a> {
                     {
                         format!("base.{}", crate::names::identifier(&field.name))
                     }
-                    receiver => self.member(
-                        receiver,
-                        &field.declaring,
-                        primary_parameter_name(&field.name),
-                    ),
+                    receiver => match self.later_element(receiver, &field.name) {
+                        Some((tuple, name)) => self.member(Some(tuple), &field.declaring, &name),
+                        None => self.member(
+                            receiver,
+                            &field.declaring,
+                            primary_parameter_name(&field.name),
+                        ),
+                    },
                 },
                 PRIMARY,
             ),
@@ -2286,7 +2445,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 format!(
                     "{} is {}",
                     self.expr(inner, PRIMARY),
-                    self.pattern_type_name(ty)
+                    self.plain_type_name(ty)
                 ),
                 10,
             ),
@@ -2294,7 +2453,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 format!(
                     "{} is {} {}",
                     self.expr(inner, 10),
-                    self.pattern_type_name(ty),
+                    self.plain_type_name(ty),
                     self.expr(target, PRIMARY)
                 ),
                 10,
@@ -2377,7 +2536,9 @@ impl<'c, 'a> Printer<'c, 'a> {
                         }
                         Interpolation::Hole(hole, spec) => {
                             text.push('{');
-                            let hole_text = self.expr(hole, 3);
+                            let hole_text = self
+                                .typed_lambda(hole)
+                                .unwrap_or_else(|| self.expr(hole, 3));
                             if hole_text.contains(':') && !hole_text.starts_with('(') {
                                 text.push('(');
                                 text.push_str(&hole_text);
@@ -2500,8 +2661,33 @@ impl<'c, 'a> Printer<'c, 'a> {
         integral_range(ty).or_else(|| integral_range(&self.ctx.resolver.enum_underlying(ty)?))
     }
 
-    /// A type as a pattern names it: `(int, int)` would be a pattern of two.
-    fn pattern_type_name(&self, ty: &TypeSig) -> String {
+    /// `t.Rest.Item2` as `t.Item9`: the elements of a long tuple past the
+    /// seventh are in another one.
+    fn later_element<'e>(
+        &self,
+        receiver: Option<&'e Expr>,
+        name: &str,
+    ) -> Option<(&'e Expr, String)> {
+        let mut tuple = receiver?;
+        let mut at: usize = name.strip_prefix("Item")?.parse().ok()?;
+        while let Expr::Field {
+            receiver: Some(outer),
+            field,
+        } = tuple
+            && field.name == "Rest"
+            && self.ctx.resolver.is_value_tuple(&field.declaring)
+            && matches!(&field.declaring, TypeSig::Generic { arguments, .. }
+                if self.ctx.resolver.tuple_elements(arguments).is_some())
+        {
+            at += 7;
+            tuple = outer;
+        }
+        (Some(tuple) != receiver).then(|| (tuple, format!("Item{at}")))
+    }
+
+    /// A type where `(int, int)` would be something else: after `is`, a
+    /// pattern of two, and after `new` no C#.
+    fn plain_type_name(&self, ty: &TypeSig) -> String {
         let shown = self.type_name(ty);
         match ty {
             TypeSig::Generic { arguments, .. } if shown.starts_with('(') => {
@@ -2648,8 +2834,25 @@ impl<'c, 'a> Printer<'c, 'a> {
         }
     }
 
+    /// A lambda, or a choice of two, with the type it is made: by itself it
+    /// has no members, and cannot be called.
+    fn typed_lambda(&self, expr: &Expr) -> Option<String> {
+        fn made(expr: &Expr) -> Option<&TypeSig> {
+            match expr {
+                Expr::Lambda { declared, .. } => declared.ty.as_ref(),
+                Expr::Conditional(_, a, b) => made(a).and(made(b)),
+                _ => None,
+            }
+        }
+        let ty = made(expr).filter(|ty| !self.ctx.resolver.mentions_anonymous(ty))?;
+        Some(format!("(({}){})", self.type_name(ty), self.expr(expr, 15)))
+    }
+
     /// A receiver: a value type reached by address is spelled as itself.
     fn receiver(&self, receiver: &Expr) -> String {
+        if let Some(typed) = self.typed_lambda(receiver) {
+            return typed;
+        }
         match receiver {
             // A method group is no value to call a member on: the delegate
             // made of it is.
@@ -2660,7 +2863,7 @@ impl<'c, 'a> Printer<'c, 'a> {
             Expr::MaybeNull(inner) => match inner.as_ref() {
                 // A struct reached by address, `x?.Y` of a `Nullable`.
                 Expr::Unary(UnOp::AddressOf, place) => format!("{}?", self.expr(place, 15)),
-                other => format!("{}?", self.expr(other, 15)),
+                other => format!("{}?", self.receiver(other)),
             },
             other => self.expr(other, 15),
         }
@@ -2691,6 +2894,14 @@ impl<'c, 'a> Printer<'c, 'a> {
         {
             return n.to_string();
         }
+        // `f ?? (x => x)` is of the type of `f`.
+        if let Some(typed) = self.typed_lambda(side)
+            && !self
+                .type_of(other)
+                .is_some_and(|ty| self.ctx.resolver.is_delegate(&ty))
+        {
+            return typed;
+        }
         self.expr(side, need)
     }
 
@@ -2709,6 +2920,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                 | Expr::Call { .. }
                 | Expr::Index { .. }
                 | Expr::Field { .. }
+                | Expr::Conditional(..)
         ) && matches!(self.type_of(value), Some(TypeSig::ByRef(_)));
         if matches!(self.var_types.get(&var), Some(TypeSig::ByRef(_)))
             && !matches!(value, Expr::Unary(UnOp::AddressOf, _))
@@ -3636,6 +3848,17 @@ pub fn primary_parameter_name(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+/// The parameter of a primary constructor an expression reads or sets, by
+/// the field it is kept in.
+fn captured_param(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Field { field, .. } if field.name.ends_with(">P") => {
+            Some(primary_parameter_name(&field.name).to_owned())
+        }
+        _ => None,
+    }
+}
+
 /// Marks a `foreach` hint that names the parameter the loop runs over.
 const FOREACH_ARG: char = '\u{1}';
 /// The same for a local.
@@ -3705,6 +3928,19 @@ fn sanitize(hint: &str) -> String {
     } else {
         cleaned
     }
+}
+
+/// The block a variable is declared in, by its uses: the innermost one all
+/// of them are in.
+fn home_of(uses: &[Reference]) -> Vec<usize> {
+    let mut home = common_prefix(uses.iter().map(|r| r.block.as_slice()));
+    // Uses in two blocks of one statement (two `case`s of a `switch`) share
+    // that statement, not a block: the variable is declared in the block
+    // around the statement.
+    if home.len() % 2 == 1 {
+        home.pop();
+    }
+    home
 }
 
 fn common_prefix<'p>(paths: impl Iterator<Item = &'p [usize]>) -> Vec<usize> {

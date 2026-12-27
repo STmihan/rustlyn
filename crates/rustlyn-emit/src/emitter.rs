@@ -2306,9 +2306,7 @@ impl Emitter<'_> {
     ) -> Result<TypePlan, EmitError> {
         let symbols = self.compilation.symbols();
         let invoke = symbols
-            .lookup(symbol, "Invoke")
-            .first()
-            .copied()
+            .delegate_invoke(symbol)
             .ok_or_else(|| EmitError::new("a delegate with no `Invoke`"))?;
         let parameters = symbols
             .get(invoke)
@@ -6021,7 +6019,10 @@ impl Emitter<'_> {
                 .locations
                 .first()
                 .map_or((usize::MAX, 0), |location| {
-                    (location.tree, location.span.start() as usize)
+                    (
+                        self.compilation.tree_rank(location.tree),
+                        location.span.start() as usize,
+                    )
                 })
         };
         // Where each member sorts, how many rows it stands for, and where

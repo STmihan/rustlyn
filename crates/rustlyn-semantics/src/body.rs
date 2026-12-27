@@ -984,7 +984,7 @@ fn arity_fits(written: Option<usize>, target: &Type, symbols: &crate::symbol::Sy
     }
     let Some(invoke) = target
         .symbol()
-        .and_then(|symbol| symbols.lookup(symbol, "Invoke").first().copied())
+        .and_then(|symbol| symbols.delegate_invoke(symbol))
     else {
         return true;
     };
@@ -1139,6 +1139,16 @@ fn typeless(value: &BoundExpression) -> bool {
             | BoundExpressionKind::UnboundConditional(_)
             | BoundExpressionKind::UnboundSwitch(_)
     )
+}
+
+/// Whether a value is of some type before anything says what it is given to:
+/// `null`, `default` and what waits for a target are not, and neither is a
+/// tuple with one of them in it.
+fn has_its_own_type(value: &BoundExpression) -> bool {
+    match &value.kind {
+        BoundExpressionKind::TupleCreation(values) => values.iter().all(has_its_own_type),
+        _ => !typeless(value) && !value.ty.is_error() && !matches!(value.ty, Type::Null),
+    }
 }
 
 /// How generic a parameter type is, for telling two candidates apart that fit

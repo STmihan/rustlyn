@@ -3594,6 +3594,86 @@ class C {
 }
 
 #[test]
+fn types_of_one_name_in_two_assemblies_have_attributes_of_their_own() {
+    let own = "[Once] partial class A { [Once] partial void Q(); }";
+    let again = "[Once] partial class A { [Once] partial void Q() { } }";
+    let usage = "public class OnceAttribute : System.Attribute { }";
+    // The files of one assembly, then the same in another one.
+    let mut compilation = Compilation::create(
+        [usage, own, again, own]
+            .iter()
+            .enumerate()
+            .map(|(at, text)| parse(SourceText::new(format!("{at}.cs"), *text)))
+            .collect(),
+    );
+    let first = compilation.trees().len() - 4;
+    let mut assemblies = vec![u16::MAX; first];
+    assemblies.extend([0, 0, 0, 1]);
+    compilation.set_tree_assemblies(assemblies);
+    compilation.set_assembly_references(vec![vec![], vec![0]]);
+    let mut found: Vec<(usize, u32)> = compilation
+        .semantic_diagnostics()
+        .iter()
+        .filter(|entry| entry.diagnostic.id() == "CS0579")
+        .map(|entry| (entry.tree - first, entry.diagnostic.span().start()))
+        .collect();
+    found.sort_unstable();
+    // Both parts of the first are one type, and the other's is another.
+    assert_eq!(found, [(2, 1), (2, 26)]);
+}
+
+#[test]
+fn an_attribute_aimed_at_a_field_a_property_does_not_have_is_not_there() {
+    let source = "class Once : System.Attribute { }
+partial class C {
+    [field: Once] public partial int P { get; set; }
+    [field: Once] public partial int P { get => 1; set { } }
+    [field: Once] public partial int Q { get; set; }
+    [field: Once] public partial int Q { get => field; set { } }
+    [field: Once] public partial int R { get; set { } }
+    [field: Once] public partial int R { get; set; }
+    [field: Once, Once] public int S => 1;
+    [field: Once, Once] public int T { get; }
+    [property: Once] public partial int U { get; }
+    [Once] public partial int U { get => 1; }
+}
+interface I {
+    [field: Once, Once] int P { get; }
+    [field: Once, Once] static int Q { get; set; }
+}
+abstract class D { [field: Once, Once] public abstract int P { get; } }";
+    let compilation = Compilation::create(vec![parse(SourceText::new("Program.cs", source))]);
+    let mut found: Vec<(usize, &str)> = compilation
+        .semantic_diagnostics()
+        .iter()
+        .filter_map(|entry| {
+            let start = entry.diagnostic.span().start() as usize;
+            let line = source[..start].matches('\n').count() + 1;
+            ["CS0579", "CS0657"]
+                .into_iter()
+                .find(|code| *code == entry.diagnostic.id())
+                .map(|code| (line, code))
+        })
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            (3, "CS0657"),
+            (4, "CS0657"),
+            (6, "CS0579"),
+            (8, "CS0579"),
+            (9, "CS0657"),
+            (10, "CS0579"),
+            (12, "CS0579"),
+            (15, "CS0657"),
+            (16, "CS0579"),
+            (18, "CS0657"),
+        ]
+    );
+}
+
+#[test]
 fn an_attribute_whose_usage_is_not_known_may_be_given_twice() {
     let found = codes(
         "[System.AttributeUsage(System.AttributeTargets.All, AllowMultiple = true)] class A : System.Attribute { }
@@ -4000,4 +4080,171 @@ class O
         source,
         &["CS0120 'F'", "CS8917 'G'"],
     );
+}
+
+#[test]
+fn what_an_array_is_of_is_said_by_the_elements_that_have_a_type() {
+    let found = codes_by_line(
+        "using System;
+class C { static int H() => 1; static void M(Func<string> s, Func<long> l, Func<int> i, Func<object> o, string x, Delegate d) {
+    var a = new[] { l, () => 1 }; var b = new[] { i, () => throw null, H }; var c = new[] { () => 1, o };
+    var e = new[] { (\"a\", s), (\"b\", () => \"c\") }; var f = new[] { (x, default), (x, x), (null, x) };
+    var g = new[] { () => 1, () => 2 }; var h = new[] { d, () => 1, H }; var j = new[] { (1, (x, i)), (1, (x, () => 1)) };
+    var k = new[] { () => 1, () => \"a\" };
+    var m = new[] { i, l };
+    var n = new[] { (1, () => 1), (2, () => 2) };
+    var p = new[] { (1, null), (2, null) };
+    var q = new[] { 1, () => 1 };
+    var r = new[] { \"\", H };
+    var t = new[] { (1, 1), (1, () => 1) };
+    var u = new[] { i, z => 1 };
+    var v = new[] { new Func<int, int>(z => z), (string z) => 1 };
+    var w = new[] { i, () => \"a\" };
+    var y = new[] { d, z => 1 };
+} }",
+    );
+    assert_eq!(
+        found,
+        [
+            "6:CS0826",
+            "7:CS0826",
+            "8:CS0826",
+            "9:CS0826",
+            "10:CS1660",
+            "11:CS0428",
+            "12:CS1660",
+            "13:CS1593",
+            "14:CS1661",
+            "14:CS1678",
+            "15:CS0029",
+            "15:CS1662",
+            "16:CS8917",
+        ]
+    );
+}
+
+#[test]
+fn a_class_constraint_holds_through_another_type_parameter() {
+    let found = diagnose(
+        "using System;
+interface ICo<out X> { }
+class C { }
+class D<T> where T : C {
+    delegate T F();
+    static N Make<N>() => default(N);
+    static void Take(T t) { }
+    static void M<A, B, R, Q, V>(ICo<B> own) where A : T where B : A where R : class where Q : R where V : Enum {
+        F f = Make<A>; f = Make<B>; Func<object> o = Make<B>; Action<B> a = Take; ICo<C> all = own; B none = null; a(none);
+        F wrong = Make<R>;
+        Func<object> open = Make<Q>;
+        Func<object> value = Make<V>;
+    }
+}
+class Base<T> { public virtual void M<U>() where U : T { } }
+class Derived : Base<string> { static N Make<N>() => default(N); public override void M<U>() { Func<object> f = Make<U>; } }
+class OfInt : Base<int> { static N Make<N>() => default(N); public override void M<U>() { Func<object> f = Make<U>; } }
+interface I { void M<T>() where T : class; }
+class Explicit : I { static N Make<N>() => default(N); void I.M<T>() { Func<object> f = Make<T>; } }",
+    );
+    assert_eq!(
+        found,
+        [
+            // A `class` is not passed on, and an enum is a value.
+            "CS0407 'Make<R>': 'R D<T>.Make<R>()' has the wrong return type",
+            "CS0407 'Make<Q>': 'Q D<T>.Make<Q>()' has the wrong return type",
+            "CS0407 'Make<V>': 'V D<T>.Make<V>()' has the wrong return type",
+            "CS0407 'Make<U>': 'U OfInt.Make<U>()' has the wrong return type",
+        ]
+    );
+}
+
+#[test]
+fn a_static_extension_member_becomes_a_delegate_once_its_block_is_known() {
+    let found = codes_by_line(
+        "using System;
+class C { static void Run(Action a) { } static void M() {
+    Action a = object.M; Action<string> b = object.N; Func<int, string> c = object.Both; Action d = E.M<int>; Run(object.M); var e = object.M;
+    Action<int> f = object.N;
+    Action g = E.M;
+    Action h = string.Value;
+} }
+static class E {
+    extension<T>(T) { public static void M() { } public static void N(T t) { } public static string Both<U>(U u) => \"\"; }
+    extension<T>(T) where T : struct { public static void Value() { } }
+}",
+    );
+    // `N` takes an `object`, which an `int` is only once it is boxed.
+    assert_eq!(found, ["4:CS0123", "5:CS0123", "6:CS0123"]);
+}
+
+#[test]
+fn a_type_parameter_named_invoke_is_not_what_a_delegate_is_called_through() {
+    let found = codes_by_line(
+        "delegate void F<Invoke>(Invoke i);
+delegate R G<R, Invoke>(Invoke i);
+class C {
+    void M(int i) { F<int> a = M; a(1); a.Invoke(2); G<string, int> b = n => \"\"; string s = b(1); F<int> c = n => { int m = n; }; }
+    void N(string s) { F<int> a = N; }
+}",
+    );
+    assert_eq!(found, ["5:CS0123"]);
+}
+
+#[test]
+fn what_follows_from_an_error_is_not_another() {
+    let found = codes_by_line(
+        "class C {
+    bool a = Any(x1, 2), b = Any(Any(1)), c = Any(1);
+    bool P { get; } = Any(x2 + 1);
+    bool Any(params object[] all) => true;
+    static void F(object o) { }
+    static void S() { Any(x3); C.Any(x4); new C().F(x5); Any((x6, 1)); }
+    static void T() { Any(1); C.Any(1); new C().F(1); }
+    void M(bool b, Unknown u, Unknown? v) {
+        var a = b switch { true => x7, false => \"a\" };
+        var c = b switch { true => (x8, 1), false => 1 };
+        var d = x9 switch { true => 1, false => \"a\" };
+        var e = x10 ? 1 : \"a\";
+        (b ? null : u).ToString(); (b ? null : v).ToString();
+        var f = b switch { true => 1, false => \"a\" };
+        var g = b ? 1 : \"a\";
+    }
+}",
+    );
+    assert_eq!(
+        found,
+        [
+            "2:CS0103",
+            "2:CS0236",
+            "2:CS0236",
+            "3:CS0103",
+            "6:CS0103",
+            "6:CS0103",
+            "6:CS0103",
+            "6:CS0103",
+            "7:CS0120",
+            "7:CS0120",
+            "7:CS0176",
+            "8:CS0246",
+            "8:CS0246",
+            "9:CS0103",
+            "10:CS0103",
+            "11:CS0103",
+            "12:CS0103",
+            "14:CS8506",
+            "15:CS0173",
+        ]
+    );
+}
+
+#[test]
+fn an_attribute_of_the_codes_own_with_two_arguments_marks_nothing_experimental() {
+    let found = codes_by_line(
+        "namespace System.Diagnostics.CodeAnalysis {
+    public class ExperimentalAttribute : Attribute { public ExperimentalAttribute(string id, string more) { } }
+}
+[System.Diagnostics.CodeAnalysis.Experimental(\"ID\", \"more\")] class X { }
+class C { X x; }",
+    );
+    assert_eq!(found, Vec::<String>::new());
 }

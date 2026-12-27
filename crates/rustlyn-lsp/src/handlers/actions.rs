@@ -88,7 +88,7 @@ pub fn code_action(
 
     let raw_actions = match res {
         Ok(actions) => actions,
-        Err(refusal) => match ServerState::refusal_to_retryable(&refusal) {
+        Err(refusal) => match state.retryable_for(&doc.path, &refusal) {
             Some(err) => return Err(err),
             None => Vec::new(),
         },

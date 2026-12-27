@@ -677,6 +677,148 @@ namespace App
     client.shutdown();
 }
 
+/// A link to a folder: on Windows a junction, which takes no rights.
+fn link_folder(from: &Path, to: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, from).expect("a link");
+    #[cfg(windows)]
+    {
+        let made = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([from, to].map(|path| path.to_string_lossy().replace('/', "\\")))
+            .output()
+            .expect("cmd");
+        assert!(made.status.success(), "{made:?}");
+    }
+}
+
+#[test]
+fn a_project_opened_through_a_link_answers_in_its_spelling() {
+    let ws = TempWorkspace::new("through-link");
+    let unit = "public class Unit { public int Health; }\n";
+    let user = "class User { int F(Unit unit) { return unit.Health + Missing; } }\n";
+    ws.write("Unit.cs", unit);
+    ws.write("User.cs", user);
+    let link = ws.root.with_file_name("link");
+    link_folder(&link, &ws.root);
+    let user_uri = path_to_file_uri_string(&link.join("User.cs"));
+
+    let mut client = LspClient::spawn(&ws.cache);
+    client.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": path_to_file_uri_string(&link),
+            "capabilities": {
+                "textDocument": { "diagnostic": {} },
+                "experimental": { "serverStatusNotification": true }
+            }
+        }),
+    );
+    client.notify("initialized", json!({}));
+    client.wait_until_quiescent(Duration::from_secs(30));
+    client.notify(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": user_uri, "languageId": "csharp", "version": 1, "text": user,
+        } }),
+    );
+    let at = user.find("Health").expect("marker");
+    let place = json!({
+        "textDocument": { "uri": user_uri },
+        "position": { "line": 0, "character": at },
+        "context": { "includeDeclaration": true },
+    });
+    let definition = client.request("textDocument/definition", place.clone());
+    let unit_uri = path_to_file_uri_string(&link.join("Unit.cs"));
+    assert!(
+        definition["result"].to_string().contains(&unit_uri),
+        "{definition}"
+    );
+    let references = client.request("textDocument/references", place);
+    let files: Vec<&str> = references["result"]
+        .as_array()
+        .expect("references")
+        .iter()
+        .filter_map(|at| at["uri"].as_str())
+        .collect();
+    assert_eq!(files, [&unit_uri, &user_uri], "in order");
+    let errors = client.request(
+        "textDocument/diagnostic",
+        json!({ "textDocument": { "uri": user_uri } }),
+    );
+    assert!(
+        errors["result"]["items"].to_string().contains("CS0103"),
+        "{errors}"
+    );
+    client.shutdown();
+    let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+}
+
+#[test]
+fn a_file_of_no_project_is_answered_and_not_put_off() {
+    let ws = TempWorkspace::new("no-project");
+    ws.write(
+        "App/App.csproj",
+        "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>\
+         <TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>",
+    );
+    ws.write("App/A.cs", "class A { }\n");
+    let text = "class Loose { int X; int F() { return X; } }\n";
+    let loose = ws.write("Loose/B.cs", text);
+
+    let mut client = LspClient::spawn(&ws.cache);
+    client.request(
+        "initialize",
+        json!({
+            "processId": null,
+            "rootUri": path_to_file_uri_string(&ws.root),
+            "capabilities": { "experimental": { "serverStatusNotification": true } }
+        }),
+    );
+    client.notify("initialized", json!({}));
+    client.wait_until_quiescent(Duration::from_secs(60));
+    let uri = path_to_file_uri_string(&loose);
+    client.notify(
+        "textDocument/didOpen",
+        json!({ "textDocument": {
+            "uri": uri, "languageId": "csharp", "version": 1, "text": text,
+        } }),
+    );
+    let at = json!({ "line": 0, "character": text.rfind('X').expect("marker") });
+    let everything = json!({ "start": { "line": 0, "character": 0 }, "end": at });
+    for method in [
+        "hover",
+        "typeDefinition",
+        "references",
+        "documentHighlight",
+        "completion",
+        "signatureHelp",
+        "prepareRename",
+        "rename",
+        "semanticTokens/range",
+        "inlayHint",
+        "codeAction",
+        "prepareCallHierarchy",
+        "prepareTypeHierarchy",
+        "diagnostic",
+    ] {
+        let answer = client.request(
+            &format!("textDocument/{method}"),
+            json!({
+                "textDocument": { "uri": uri },
+                "position": at,
+                "range": everything,
+                "newName": "Y",
+                "context": { "includeDeclaration": true, "diagnostics": [] },
+            }),
+        );
+        let code = answer.pointer("/error/code").and_then(Value::as_i64);
+        assert_ne!(code, Some(-32802), "{method}: {answer}");
+    }
+    client.shutdown();
+}
+
 #[test]
 fn push_diagnostics_fallback_for_legacy_clients() {
     let ws = TempWorkspace::new("push-diags");

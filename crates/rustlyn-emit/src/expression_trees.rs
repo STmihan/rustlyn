@@ -113,13 +113,7 @@ impl BodyEmitter<'_, '_> {
         if matches!(body.kind, BoundExpressionKind::Literal(ConstantValue::Null))
             && matches!(body.ty, Type::Null)
             && let Some(owner) = delegate.symbol()
-            && let Some(invoke) = self
-                .emitter
-                .compilation
-                .symbols()
-                .lookup(owner, "Invoke")
-                .first()
-                .copied()
+            && let Some(invoke) = self.emitter.compilation.symbols().delegate_invoke(owner)
         {
             let substitution = self.emitter.binder.type_substitution(delegate);
             let returns = self.emitter.type_of(invoke).substitute(&substitution);

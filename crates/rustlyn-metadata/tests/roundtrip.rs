@@ -470,6 +470,11 @@ fn framework_images() -> Option<Vec<Vec<u8>>> {
     let directory = if let Ok(path) = std::env::var("RUSTLYN_FRAMEWORK") {
         Some(std::path::PathBuf::from(path))
     } else {
+        let exe = if cfg!(windows) {
+            "dotnet.exe"
+        } else {
+            "dotnet"
+        };
         let mut roots: Vec<std::path::PathBuf> = Vec::new();
         if let Ok(host) = std::env::var("RUSTLYN_DOTNET") {
             roots.extend(std::path::Path::new(&host).parent().map(Into::into));
@@ -482,7 +487,7 @@ fn framework_images() -> Option<Vec<Vec<u8>>> {
         }
         roots
             .into_iter()
-            .map(|root| std::fs::canonicalize(root.join("dotnet")).unwrap_or(root.join("dotnet")))
+            .map(|root| std::fs::canonicalize(root.join(exe)).unwrap_or(root.join(exe)))
             .find(|host| host.is_file())
             .and_then(|host| {
                 let shared = host.parent()?.join("shared/Microsoft.NETCore.App");
