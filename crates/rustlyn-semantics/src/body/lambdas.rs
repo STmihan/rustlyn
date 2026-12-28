@@ -2060,7 +2060,7 @@ impl BodyBinder<'_> {
 
     /// Two independent 64-bit hashes of every local as it stands: its
     /// name, type, place and how it is held.
-    fn locals_fingerprint(&self) -> (u64, u64) {
+    pub(super) fn locals_fingerprint(&self) -> (u64, u64) {
         use std::hash::{Hash, Hasher};
         let mut first = std::collections::hash_map::DefaultHasher::new();
         let mut second = std::collections::hash_map::DefaultHasher::new();
@@ -2108,6 +2108,17 @@ impl BodyBinder<'_> {
                     *ty = Type::Dynamic;
                 }
             }
+            // `default` came out as what the delegate asks for, which says
+            // nothing of what the body gives: another `return` does, or
+            // none (§12.6.3.13).
+            for (ty, span, _) in &mut all_returns {
+                if self
+                    .syntax_at(*span)
+                    .is_some_and(|node| is_written_without_a_type(&node))
+                {
+                    *ty = Type::Null;
+                }
+            }
             let (returns, yields_value) = match self.body.lambdas.get(index) {
                 Some(bound) => (
                     written
@@ -2115,6 +2126,12 @@ impl BodyBinder<'_> {
                         .or_else(|| {
                             returned_type(&bound.body).map(|first| match all_returns.first() {
                                 Some((ty, _, _)) if matches!(ty, Type::Dynamic) => ty.clone(),
+                                Some((Type::Null, _, _)) => all_returns
+                                    .iter()
+                                    .map(|(ty, _, _)| ty)
+                                    .find(|ty| !matches!(ty, Type::Null))
+                                    .cloned()
+                                    .unwrap_or(Type::Null),
                                 _ => first,
                             })
                         })
@@ -3492,6 +3509,32 @@ fn returned_types(statement: &BoundStatement, into: &mut Vec<(Type, TextSpan, bo
             }
         }
         _ => {}
+    }
+}
+
+/// Whether an expression has no type until something says what it is given
+/// to: `default`, `null`, and a tuple or a conditional with nothing else to
+/// go by.
+fn is_written_without_a_type(node: &SyntaxNode) -> bool {
+    let mut inner = node.children().filter(|child| child.kind().is_expression());
+    match node.kind() {
+        SyntaxKind::DefaultLiteralExpression | SyntaxKind::NullLiteralExpression => true,
+        SyntaxKind::ParenthesizedExpression => inner
+            .next()
+            .is_some_and(|one| is_written_without_a_type(&one)),
+        SyntaxKind::TupleExpression => node
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::Argument)
+            .filter_map(|argument| {
+                argument
+                    .children()
+                    .find(|child| child.kind().is_expression())
+            })
+            .any(|element| is_written_without_a_type(&element)),
+        SyntaxKind::ConditionalExpression => inner
+            .skip(1)
+            .all(|branch| is_written_without_a_type(&branch)),
+        _ => false,
     }
 }
 

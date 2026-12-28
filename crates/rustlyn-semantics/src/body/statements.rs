@@ -774,6 +774,11 @@ impl BodyBinder<'_> {
         value: &BoundExpression,
         to: &Type,
     ) {
+        // `int n = list.First;`: the call that was meant wants its `()`.
+        if matches!(value.kind, BoundExpressionKind::MethodGroup { .. }) {
+            self.check_function(value, to);
+            return;
+        }
         let from = &value.ty;
         if to.is_error() || from.is_error() {
             return;
@@ -782,7 +787,10 @@ impl BodyBinder<'_> {
         if let BoundExpressionKind::TupleCreation(values) = &value.kind
             && let Some(wanted) = self.flat_tuple_element_types(to)
             && wanted.len() == values.len()
-            && !self.binder.converts_implicitly(from, to)
+            && (!self.binder.converts_implicitly(from, to)
+                || values
+                    .iter()
+                    .any(|value| matches!(value.kind, BoundExpressionKind::MethodGroup { .. })))
         {
             let inner = inside_wrappers(node);
             let parts: Vec<SyntaxNode> = inner

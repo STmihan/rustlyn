@@ -184,6 +184,11 @@ pub(crate) struct Parser {
     /// (found by fuzzing, `examples/fuzz.rs` in rustlyn-ide). The tokens do
     /// not move, so an answer stands for the parse.
     conditionals: HashMap<(usize, usize, Precedence), bool>,
+    /// How many `?[` were taken for the start of a conditional so far.
+    bracket_conditionals: usize,
+    /// Whether every `?[` is an access and none starts a conditional: while
+    /// the branch of a conditional whose `:` one of them took is read again.
+    only_accesses: bool,
     /// Whether the `<` at a token opens a type argument list, for each `<`
     /// asked about, with what else decides it: whether an expression is
     /// being read, and the surroundings a type is read in. Asking reads the
@@ -212,14 +217,24 @@ pub(crate) struct Parser {
 }
 
 /// Where a replayable stretch starts, and the surroundings that decide it:
-/// the enclosing queries, the pattern's binding and the extension receiver.
-type ReplayKey = (usize, usize, Precedence, bool);
+/// the enclosing queries, the pattern's binding, the extension receiver and
+/// whether every `?[` is an access.
+type ReplayKey = (usize, usize, Precedence, bool, bool);
 
 /// What a stretch of the parse did, to do again without reading the tokens
-/// again: what it built, where it stopped, what it reported, and the `>>` it
-/// took apart — each as it was before and as it was left.
+/// again: what it built, and what it did to the parser.
+#[derive(Clone)]
 struct Replay {
     green: GreenElement,
+    /// How many `?[` in it were taken for the start of a conditional.
+    bracket_conditionals: usize,
+    taken: Taken,
+}
+
+/// Where a stretch of the parse stopped, what it reported, and the `>>` it
+/// took apart — each as it was before and as it was left.
+#[derive(Clone)]
+pub(crate) struct Taken {
     end: usize,
     diagnostics: Vec<Rc<Diagnostic>>,
     splits: Vec<(usize, Token)>,
@@ -247,6 +262,8 @@ impl Parser {
             extension_receiver: false,
             unions: false,
             conditionals: HashMap::new(),
+            bracket_conditionals: 0,
+            only_accesses: false,
             type_arguments: HashMap::new(),
             closing_parens: None,
             replays: HashMap::new(),
@@ -636,6 +653,31 @@ impl Parser {
         result
     }
 
+    /// What was done since `start`, for [`Self::take_again`] after a reset.
+    fn taken_since(&self, start: ResetPoint) -> Taken {
+        let splits = self.splits[start.splits..].to_vec();
+        let split_tokens = splits
+            .iter()
+            .map(|(index, _)| (*index, self.tokens[*index].clone()))
+            .collect();
+        Taken {
+            end: self.index,
+            diagnostics: self.diagnostics[start.diagnostics..].to_vec(),
+            splits,
+            split_tokens,
+        }
+    }
+
+    /// Goes over a stretch again without reading it, from where it started.
+    fn take_again(&mut self, taken: &Taken) {
+        self.index = taken.end;
+        self.diagnostics.extend(taken.diagnostics.iter().cloned());
+        self.splits.extend(taken.splits.iter().cloned());
+        for (index, token) in &taken.split_tokens {
+            self.tokens[*index] = token.clone();
+        }
+    }
+
     /// Runs `parse` from the cursor, or does again what it did the last time
     /// it ran from here in the same surroundings.
     ///
@@ -647,7 +689,8 @@ impl Parser {
     /// on, which are as the lexer made them until the parse gets there (a
     /// `>>` is only taken apart where the cursor is, and backing up puts it
     /// together again), and on the surroundings in the key: the enclosing
-    /// queries, the pattern's binding and the extension receiver. So the
+    /// queries, the pattern's binding, the extension receiver and how a `?[`
+    /// is read. So the
     /// second reading can have the first one's result: the same tree, the
     /// same stop, the same diagnostics and the same tokens taken apart.
     fn replayed(&mut self, parse: impl FnOnce(&mut Self) -> GreenElement) -> GreenElement {
@@ -656,29 +699,20 @@ impl Parser {
             self.query_depth,
             self.pattern_precedence,
             self.extension_receiver,
+            self.only_accesses,
         );
-        if let Some(replay) = self.replays.get(&key) {
-            self.index = replay.end;
-            self.diagnostics.extend(replay.diagnostics.iter().cloned());
-            self.splits.extend(replay.splits.iter().cloned());
-            for (index, token) in &replay.split_tokens {
-                self.tokens[*index] = token.clone();
-            }
-            return replay.green.clone();
+        if let Some(replay) = self.replays.get(&key).cloned() {
+            self.bracket_conditionals += replay.bracket_conditionals;
+            self.take_again(&replay.taken);
+            return replay.green;
         }
         let start = self.mark();
+        let asked = self.bracket_conditionals;
         let green = parse(self);
-        let splits = self.splits[start.splits..].to_vec();
-        let split_tokens = splits
-            .iter()
-            .map(|(index, _)| (*index, self.tokens[*index].clone()))
-            .collect();
         let replay = Replay {
             green: green.clone(),
-            end: self.index,
-            diagnostics: self.diagnostics[start.diagnostics..].to_vec(),
-            splits,
-            split_tokens,
+            bracket_conditionals: self.bracket_conditionals - asked,
+            taken: self.taken_since(start),
         };
         self.replays.insert(key, replay);
         self.replay_order.push_back(key);
@@ -689,7 +723,7 @@ impl Parser {
                 break;
             };
             if let Some(old) = self.replays.remove(&oldest) {
-                self.replay_cover -= old.end - oldest.0;
+                self.replay_cover -= old.taken.end - oldest.0;
             }
         }
         green

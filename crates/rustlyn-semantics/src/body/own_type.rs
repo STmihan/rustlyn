@@ -287,8 +287,13 @@ impl BodyBinder<'_> {
                 .last()
                 .zip(parameters.last())
                 .is_some_and(|(argument, parameter)| {
-                    // A lambda has no type yet, and is never the collection.
-                    !matches!(argument.kind, BoundExpressionKind::UnboundLambda(_))
+                    // A lambda or a method has no type yet, and is never the
+                    // collection.
+                    !matches!(
+                        argument.kind,
+                        BoundExpressionKind::UnboundLambda(_)
+                            | BoundExpressionKind::MethodGroup { .. }
+                    )
                         // `flag ? null : 1` is the array only if all it may
                         // be is one.
                         && self
@@ -352,7 +357,14 @@ impl BodyBinder<'_> {
         receiver: &Type,
         explicit: &[Type],
     ) -> bool {
-        if !arguments.iter().any(waits_for_a_type) {
+        if !arguments.iter().any(|argument| {
+            waits_for_a_type(argument)
+                || matches!(
+                    argument.kind,
+                    BoundExpressionKind::MethodGroup { .. }
+                        | BoundExpressionKind::UnboundCollection(_)
+                )
+        }) {
             return false;
         }
         let types: Vec<Type> = arguments.iter().map(|value| value.ty.clone()).collect();
@@ -366,7 +378,21 @@ impl BodyBinder<'_> {
             .collect();
         for parameters in shapes {
             for (index, (argument, wanted)) in arguments.iter().zip(&parameters).enumerate() {
-                if !self.reaches_by_branches(argument, wanted)
+                // Of a collection it is the element that is wrong.
+                if matches!(argument.kind, BoundExpressionKind::UnboundCollection(_))
+                    && self.takes_a_collection(wanted)
+                {
+                    let before = self.body.diagnostics.len();
+                    self.convert(argument.clone(), wanted);
+                    if self.body.diagnostics[before..]
+                        .iter()
+                        .any(|(_, found)| found.is_error())
+                    {
+                        return true;
+                    }
+                }
+                if (self.is_uncalled(argument, wanted)
+                    || !self.reaches_by_branches(argument, wanted))
                     && let Some(shown) = self.described(argument)
                 {
                     let position = (index + 1).to_string();
@@ -529,5 +555,6 @@ const fn is_a_conversion_error(code: ErrorCode) -> bool {
             | ErrorCode::ErrValueCantBeNull
             | ErrorCode::ErrTypeVarCantBeNull
             | ErrorCode::ErrBadRetType
+            | ErrorCode::ErrMethGrpToNonDel
     )
 }

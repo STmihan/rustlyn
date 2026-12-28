@@ -2124,3 +2124,71 @@ fn the_node_and_the_token_at_a_position_are_found_among_many_members() {
         .expect("the closing brace");
     assert_eq!(last.text(), "}");
 }
+
+/// The `:` belongs to the conditional outside, so the `?[` before it is an
+/// access, however much `b ? [c] : d` could be one of its own.
+#[test]
+fn an_index_in_the_branch_of_a_conditional_leaves_it_its_colon() {
+    assert_eq!(
+        expression("a ? b?[c] : d"),
+        "(ConditionalExpression IdentifierName (ConditionalAccessExpression IdentifierName \
+         (ElementBindingExpression (BracketedArgumentList (Argument IdentifierName)))) \
+         IdentifierName)"
+    );
+    assert_eq!(
+        expression("a ? b?[c]?.D ?? e : f"),
+        "(ConditionalExpression IdentifierName (CoalesceExpression (ConditionalAccessExpression \
+         IdentifierName (ConditionalAccessExpression (ElementBindingExpression \
+         (BracketedArgumentList (Argument IdentifierName))) (MemberBindingExpression \
+         IdentifierName))) IdentifierName) IdentifierName)"
+    );
+    // With a `:` for each it is a collection, as it was.
+    assert_eq!(
+        expression("b ? [c] : d"),
+        "(ConditionalExpression IdentifierName (CollectionExpression (ExpressionElement \
+         IdentifierName)) IdentifierName)"
+    );
+    assert_eq!(
+        expression("a ? b ? [c] : d : e"),
+        "(ConditionalExpression IdentifierName (ConditionalExpression IdentifierName \
+         (CollectionExpression (ExpressionElement IdentifierName)) IdentifierName) IdentifierName)"
+    );
+    // Neither reading finds the `:`, and the first one's error is said once.
+    let tree = tree_of("class C { void M() { Use(a ? b ? [c, d] ?? e); } }");
+    assert_eq!(
+        tree.text(),
+        "class C { void M() { Use(a ? b ? [c, d] ?? e); } }"
+    );
+    let tree = tree_of("class C { void M() { Use(a ? b?[c] : d; } }");
+    assert_eq!(tree.diagnostics().len(), 1, "{:?}", tree.diagnostics());
+}
+
+/// Each level reads its branch twice at most, and not twice for each of those
+/// around it.
+#[test]
+fn many_conditionals_without_their_colon_are_read_in_time() {
+    let source = format!(
+        "class C {{ void M() {{ Use({}c); }} }}",
+        "a ? b?[c] ?? ".repeat(40)
+    );
+    let tree = tree_of(&source);
+    assert!(tree.has_errors());
+    assert_eq!(tree.text(), source);
+}
+
+/// `operator` is still to be written: nothing of what is there gets lost.
+#[test]
+fn a_conversion_without_its_operator_keeps_the_name_after_it() {
+    for source in [
+        "struct implicit C",
+        "class implicit I",
+        "class C { public static explicit D",
+        "class C { public static implicit D(int x) => null; }",
+        "class C { static explicit N.I<int>.operator D(int x) => null; }",
+        "class C { static implicit N.I<int>.D(int x) => null; }",
+    ] {
+        assert_eq!(tree_of(source).text(), source);
+    }
+    let tree = tree_of("class C { public static implicit D(int x) => null; }");
+    assert_eq!(tree.diagnostics().len(), 1, "{:?}", tree.diagnostics());
+}

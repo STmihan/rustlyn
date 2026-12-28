@@ -3450,6 +3450,9 @@ fn write_project(out: &mut Writer, project: &Project) {
     out.seq(&project.assembly_nullable, |out, enabled| {
         out.u8(u8::from(*enabled))
     });
+    out.seq(&project.assembly_friends, |out, names| {
+        out.seq(names, |out, name| out.str(name));
+    });
 }
 
 fn read_project(input: &mut Reader<'_>) -> Option<Project> {
@@ -3496,6 +3499,7 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         })
     })?;
     let assembly_nullable = input.seq(|input| Some(input.u8()? != 0))?;
+    let assembly_friends = input.seq(|input| input.seq(Reader::string))?;
     Some(Project {
         kind,
         projects,
@@ -3518,17 +3522,29 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         assembly_metadata,
         assembly_warnings,
         assembly_nullable,
+        assembly_friends,
     })
 }
 
-/// Which assemblies each project names in an `[assembly:
-/// InternalsVisibleTo("…")]` of its source, by index into its assemblies.
+/// Which assemblies each project shows its internals to, by index into its
+/// assemblies: in an `[assembly: InternalsVisibleTo("…")]` of its source, or
+/// in its project file.
 fn source_friends(
     project: &Project,
     sources: &[(PathBuf, String)],
     owners: &[u16],
 ) -> Vec<Vec<u16>> {
+    let named = |name: &str| {
+        project
+            .assemblies
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(name.trim()))
+            .and_then(|index| u16::try_from(index).ok())
+    };
     let mut friends: Vec<Vec<u16>> = vec![Vec::new(); project.assemblies.len()];
+    for (list, names) in friends.iter_mut().zip(&project.assembly_friends) {
+        list.extend(names.iter().filter_map(|name| named(name)));
+    }
     for ((_, text), &owner) in sources.iter().zip(owners) {
         let Some(list) = friends.get_mut(usize::from(owner)) else {
             continue;
@@ -3548,11 +3564,7 @@ fn source_friends(
             else {
                 continue;
             };
-            if let Some(index) = project
-                .assemblies
-                .iter()
-                .position(|known| known.eq_ignore_ascii_case(name.trim()))
-                .and_then(|index| u16::try_from(index).ok())
+            if let Some(index) = named(name)
                 && !list.contains(&index)
             {
                 list.push(index);
@@ -4133,6 +4145,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let sources = files
             .iter()
@@ -4346,6 +4359,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let errors = |references: Vec<Vec<u16>>| {
             let semantic = Semantic::build(
@@ -4418,6 +4432,7 @@ mod tests {
                 assembly_metadata: Vec::new(),
                 assembly_warnings: Vec::new(),
                 assembly_nullable: Vec::new(),
+                assembly_friends: Vec::new(),
             };
             let semantic = Semantic::build(
                 project,
@@ -4481,6 +4496,7 @@ mod tests {
                 assembly_metadata: Vec::new(),
                 assembly_warnings: warnings,
                 assembly_nullable: Vec::new(),
+                assembly_friends: Vec::new(),
             };
             let semantic = Semantic::build(
                 project,
@@ -4560,6 +4576,7 @@ mod tests {
                 assembly_metadata: Vec::new(),
                 assembly_warnings: Vec::new(),
                 assembly_nullable: Vec::new(),
+                assembly_friends: Vec::new(),
             };
             let semantic = Semantic::build(
                 project,
@@ -4622,6 +4639,7 @@ mod tests {
                 assembly_metadata: Vec::new(),
                 assembly_warnings: Vec::new(),
                 assembly_nullable: Vec::new(),
+                assembly_friends: Vec::new(),
             };
             let semantic = Semantic::build(
                 project,
@@ -4674,6 +4692,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let errors = |owners: [u16; 2]| {
             let semantic = Semantic::build(
@@ -4698,6 +4717,95 @@ mod tests {
         };
         assert_eq!(errors([0, 1]), Vec::<String>::new());
         assert!(!errors([0, 0]).is_empty());
+
+        // The list of a whole project's errors says the same.
+        let listed = |owners: [u16; 2]| {
+            let semantic = Semantic::build(
+                project(owners),
+                vec![
+                    (PathBuf::from("/p/A/Gen.cs"), text.to_string()),
+                    (PathBuf::from("/p/B/Gen.cs"), text.to_string()),
+                ],
+                &[],
+                None,
+            );
+            let mut codes: Vec<String> = semantic
+                .compilation()
+                .semantic_diagnostics()
+                .iter()
+                .filter(|entry| entry.diagnostic.is_error())
+                .map(|entry| entry.diagnostic.code().to_string())
+                .collect();
+            codes.sort();
+            codes
+        };
+        assert_eq!(listed([0, 1]), Vec::<String>::new());
+        assert_eq!(listed([0, 0]), ["CS0102", "CS0111"]);
+    }
+
+    /// An SDK project says who sees its internals as an item, which the SDK
+    /// writes the attribute for in a file of the build's.
+    #[test]
+    fn a_project_file_shows_its_internals_to_those_it_names() {
+        let errors = |friends: Vec<Vec<String>>| {
+            let files = [
+                ("/p/Low/L.cs", "public class Thing { internal int Hidden; }"),
+                (
+                    "/p/Top/T.cs",
+                    "public class T { public int Own(Thing t) => t.Hidden; }",
+                ),
+            ];
+            let project = Project {
+                kind: ProjectKind::Msbuild,
+                projects: 2,
+                roots: Vec::new(),
+                intermediates: Vec::new(),
+                files: Vec::new(),
+                everything: true,
+                references: Vec::new(),
+                symbols: Vec::new(),
+                generated: String::new(),
+                assemblies: vec!["Low".to_string(), "Top".to_string()],
+                owned_files: files
+                    .iter()
+                    .zip(0..)
+                    .map(|((path, _), index)| (PathBuf::from(path), index))
+                    .collect(),
+                owned_folders: Vec::new(),
+                language_versions: Vec::new(),
+                owned_only: false,
+                unbuilt: Vec::new(),
+                assembly_symbols: Vec::new(),
+                assembly_references: vec![Vec::new(), vec![0]],
+                shared_files: Vec::new(),
+                assembly_metadata: Vec::new(),
+                assembly_warnings: Vec::new(),
+                assembly_nullable: Vec::new(),
+                assembly_friends: friends,
+            };
+            let semantic = Semantic::build(
+                project,
+                files
+                    .iter()
+                    .map(|(path, text)| (PathBuf::from(path), (*text).to_string()))
+                    .collect(),
+                &[],
+                None,
+            );
+            semantic
+                .diagnostics(Path::new("/p/Top/T.cs"), None)
+                .unwrap_or_default()
+                .iter()
+                .filter(|diagnostic| diagnostic.is_error())
+                .map(|diagnostic| diagnostic.code().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            errors(vec![vec!["top".to_string()], Vec::new()]),
+            Vec::<String>::new()
+        );
+        assert!(!errors(vec![vec!["Other".to_string()], Vec::new()]).is_empty());
+        assert!(!errors(Vec::new()).is_empty());
     }
 
     /// `global` in `global::System.Int32` is the global namespace, in a type,
@@ -5225,6 +5333,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         // A public method of an internal class is internal too: `AsSpan` is
         // the framework's, whose `Span<int>` is what `Take` takes.
@@ -5324,6 +5433,7 @@ mod tests {
                 assembly_metadata: Vec::new(),
                 assembly_warnings: Vec::new(),
                 assembly_nullable: Vec::new(),
+                assembly_friends: Vec::new(),
             },
             vec![(PathBuf::from("/p/Bag.cs"), bag.to_string())],
             &references,
@@ -5395,6 +5505,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let semantic = Semantic::build(
             project,
@@ -5518,6 +5629,7 @@ mod tests {
             ],
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let semantic = Semantic::build(
             project,
@@ -5579,6 +5691,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let other = "class B { int Get() => 1; }";
         let before = "class A {\n    int x;\n    void M() { x = 1; }\n    void N() { }\n}";

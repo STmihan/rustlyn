@@ -2144,10 +2144,12 @@ fn cref_hits(
     let mut hits = Vec::new();
     for (index, (offset, part)) in parts.iter().enumerate() {
         let (name, arity) = match part.find(['{', '<']) {
-            Some(open) => (
-                part[..open].trim(),
-                split_top_level(&part[open + 1..part.len().saturating_sub(1)], ',').len(),
-            ),
+            Some(open) => {
+                // `Box{` is one still being typed, with nothing to close it.
+                let list = &part[open + 1..];
+                let list = list.strip_suffix(['}', '>']).unwrap_or(list);
+                (part[..open].trim(), split_top_level(list, ',').len())
+            }
             None => (part.trim(), 0),
         };
         let last = index + 1 == parts.len();
@@ -2697,6 +2699,18 @@ mod tests {
         assert_eq!(
             texts["B.cs"],
             "class Game { string Name(Player p) => nameof(Player.life) + p.life; }\n"
+        );
+    }
+
+    /// A `cref` still being typed is anywhere in the project, and does not
+    /// stand in the way of the rename.
+    #[test]
+    fn a_cref_that_is_not_finished_does_not_break_a_rename() {
+        let a = "class Box<T> { }\n/// <see cref=\"Box{\"/> <see cref=\"Box{T\"/> <see cref=\"Box{T}\"/>\nclass User { Box<int> held; }\n";
+        let texts = rename(&[("A.cs", a)], "A.cs", "Box<T>", "Crate");
+        assert_eq!(
+            texts["A.cs"],
+            "class Crate<T> { }\n/// <see cref=\"Crate{\"/> <see cref=\"Crate{T\"/> <see cref=\"Crate{T}\"/>\nclass User { Crate<int> held; }\n"
         );
     }
 

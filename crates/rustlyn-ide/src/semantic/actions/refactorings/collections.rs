@@ -250,6 +250,11 @@ fn to_new(context: &mut Context<'_, '_>, collection: &SyntaxNode) -> Option<Text
     }
     let open = collection.child_token_of_kind(SyntaxKind::OpenBracketToken)?;
     let close = collection.child_token_of_kind(SyntaxKind::CloseBracketToken)?;
+    // The `]` the parser made up for one still to be typed can stand past
+    // the text of the expression.
+    if close.text().is_empty() {
+        return None;
+    }
     let text = collection.text();
     let start = (open.span().end() - collection.span().start()) as usize;
     let end = (close.span().start() - collection.span().start()) as usize;
@@ -322,5 +327,16 @@ mod tests {
             apply(source, "Convert to 'new' expression"),
             "class C\n{\n    int[] b = new int[0];\n}\n"
         );
+    }
+
+    #[test]
+    fn a_collection_expression_without_its_end_is_left_alone() {
+        for source in [
+            "class C\n{\n    int[] b = $$[1, 2;\n}\n",
+            "class C\n{\n    int[] b = $$[1, 2 ",
+            "class C\n{\n    int[] b = $$[ ",
+        ] {
+            refuses(source, "Convert to 'new' expression");
+        }
     }
 }

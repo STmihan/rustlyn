@@ -1514,6 +1514,15 @@ impl BodyBinder<'_> {
         }
     }
 
+    /// Whether a value is a method named without a call where a value of
+    /// `target` is wanted, which no delegate is: `int n = list.First;`.
+    pub(super) fn is_uncalled(&self, value: &BoundExpression, target: &Type) -> bool {
+        matches!(value.kind, BoundExpressionKind::MethodGroup { .. })
+            && !target.is_error()
+            && !self.is_function_target(target)
+            && !self.takes_a_function_type(target, false)
+    }
+
     /// Reports a lambda or a method group that is no `target` for what it is
     /// or takes, on its own or in a tuple: `() => 1` for an `int`, and
     /// `(string s) => 1` for a `Func<int>`. What a lambda returns, and which
@@ -1545,7 +1554,19 @@ impl BodyBinder<'_> {
                 let name = candidates
                     .first()
                     .map(|method| symbols.get(*method).name.clone());
-                (name, value.span, None)
+                // Of `list.First` it is the name.
+                let at = self
+                    .syntax_at(value.span)
+                    .filter(|node| {
+                        matches!(
+                            node.kind(),
+                            SyntaxKind::SimpleMemberAccessExpression
+                                | SyntaxKind::PointerMemberAccessExpression
+                        )
+                    })
+                    .and_then(|node| node.children().last())
+                    .map_or(value.span, |name| name.span());
+                (name, at, None)
             }
             _ => return,
         };

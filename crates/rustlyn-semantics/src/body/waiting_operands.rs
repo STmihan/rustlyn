@@ -71,6 +71,18 @@ impl BodyBinder<'_> {
         self.convert(index, &int)
     }
 
+    /// Reports a method named without a call as the index or the size of an
+    /// array.
+    pub(super) fn check_index(&mut self, index: &BoundExpression) {
+        if matches!(
+            index.kind,
+            crate::bound::BoundExpressionKind::MethodGroup { .. }
+        ) {
+            let int = self.special(SpecialType::Int32);
+            self.check_function(index, &int);
+        }
+    }
+
     fn operands_taken(
         &mut self,
         operator: BinaryOperator,

@@ -1471,6 +1471,13 @@ impl<'a> Checker<'a> {
             for earlier in same_name {
                 let other = symbols.get(*earlier);
                 let location = symbol.locations[0];
+                // A type of one name in two assemblies is two types, each
+                // with its own members, though they are one symbol here.
+                if self.compilation.tree_assembly(location.tree)
+                    != self.compilation.tree_assembly(other.locations[0].tree)
+                {
+                    continue;
+                }
                 match (method, other.as_method()) {
                     (Some(_), Some(earlier_method)) => {
                         if !matches!(

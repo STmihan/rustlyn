@@ -445,7 +445,7 @@ impl BodyBinder<'_> {
                 return call;
             }
         }
-        self.check_condition(node, &bound.ty.clone());
+        self.check_condition(node, &bound);
         bound
     }
 
@@ -510,9 +510,12 @@ impl BodyBinder<'_> {
         operand
     }
 
-    pub(super) fn check_condition(&mut self, node: &SyntaxNode, ty: &Type) {
-        if !self.binder.is_boolean(ty) {
-            let (found, boolean) = (self.display(ty), "bool".to_string());
+    fn check_condition(&mut self, node: &SyntaxNode, value: &BoundExpression) {
+        if matches!(value.kind, BoundExpressionKind::MethodGroup { .. }) {
+            let boolean = self.special(SpecialType::Boolean);
+            self.check_function(value, &boolean);
+        } else if !self.binder.is_boolean(&value.ty) {
+            let (found, boolean) = (self.display(&value.ty), "bool".to_string());
             self.report(
                 ErrorCode::ErrNoImplicitConv,
                 node.span(),
@@ -1310,6 +1313,14 @@ impl BodyBinder<'_> {
                     Some(operand) => {
                         let written = operand.clone();
                         let operand = self.bind_expression(&operand);
+                        let text = match operator {
+                            UnaryOperator::Minus => "-",
+                            UnaryOperator::Plus => "+",
+                            _ => "~",
+                        };
+                        if self.refuses_a_method(text, &operand, span) {
+                            return BoundExpression::error(span);
+                        }
                         if matches!(operand.ty, Type::Dynamic) {
                             let dynamic = match operator {
                                 UnaryOperator::Minus => DynamicUnary::Minus,
@@ -1449,6 +1460,9 @@ impl BodyBinder<'_> {
                 match node.children().next() {
                     Some(operand) => {
                         let target = self.bind_expression(&operand);
+                        if self.assigns_to_a_method(&target) {
+                            return BoundExpression::error(span);
+                        }
                         let ty = target.ty.clone();
                         // A type can change the variable itself (C# 14).
                         if let Some(call) =
@@ -1578,7 +1592,8 @@ impl BodyBinder<'_> {
                         Some(conversion) => {
                             operand = self.operator_call(conversion, operand, boolean.clone());
                         }
-                        None => self.check_condition(&written, &operand.ty.clone()),
+                        None if self.refuses_a_method("!", &operand, span) => {}
+                        None => self.check_condition(&written, &operand),
                     }
                     boolean
                 };

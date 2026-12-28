@@ -105,7 +105,7 @@ pub struct BodyBinder<'a> {
     /// binding them anew for every type asked about would bind what is inside
     /// them twice at each level.
     held_branches: HashMap<TextSpan, own_type::Held>,
-    /// The natural types of a collection expression's plain elements, by
+    /// The natural types of a collection expression's elements, by
     /// the expression's span, for overload resolution to ask whether a
     /// candidate's element type is one they reach.
     collection_types: HashMap<TextSpan, Vec<Type>>,
@@ -185,6 +185,9 @@ pub struct BodyBinder<'a> {
     /// How many lambdas are being bound only to see what they return, one
     /// inside another: what such a binding reports is thrown away.
     probing: usize,
+    /// What an element of a collection expression says of itself, by its span
+    /// and the locals around it (see `element_evidence`).
+    element_types: HashMap<(TextSpan, u64, u64), Option<creation::ElementType>>,
     /// Whether the call being resolved has one candidate to choose among, so
     /// that inferred type arguments breaking its constraints are an error to
     /// report on the call and not a reason to find no method at all.
@@ -384,6 +387,9 @@ enum ElementKind {
     /// An interpolated string that is no constant, which a handler type
     /// takes as well as a string (C# 10).
     Interpolated,
+    /// A collection expression of its own, by its span: its elements are
+    /// noted under that, and it has no type.
+    Collection(TextSpan),
 }
 
 /// An element of a collection expression as overload resolution sees it: its
@@ -512,6 +518,9 @@ struct TupleLiteralElement {
     ty: Type,
     constant: Option<ConstantValue>,
     nested: Option<Vec<TupleLiteralElement>>,
+    /// Where the element is a collection expression, for what was noted of
+    /// its own elements.
+    collection: Option<TextSpan>,
     /// An interpolated string reaches a handler element (C# 10).
     interpolated: Option<Interpolated>,
 }
@@ -707,6 +716,7 @@ impl<'a> BodyBinder<'a> {
             answers_read: std::cell::Cell::new(usize::MAX),
             recover_lambdas: false,
             probing: 0,
+            element_types: HashMap::new(),
             lenient_constraints: std::cell::Cell::new(false),
             lambda_guesses: HashMap::new(),
             local_references: Vec::new(),

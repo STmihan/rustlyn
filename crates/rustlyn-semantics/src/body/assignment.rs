@@ -146,6 +146,9 @@ impl BodyBinder<'_> {
             return self.assign_through(target, value, span);
         }
 
+        if self.assigns_to_a_method(&target) {
+            return BoundExpression::error(span);
+        }
         let rebinds = matches!(value.kind, BoundExpressionKind::RefArgument { .. });
         self.check_writable(&target, &target_node, rebinds);
         self.check_assignable(&value_node, &value, &target.ty.clone());
@@ -159,6 +162,30 @@ impl BodyBinder<'_> {
             ty,
             span,
         )
+    }
+
+    /// Reports a method as the target of an assignment (CS1656), and says
+    /// whether it was one.
+    pub(super) fn assigns_to_a_method(&mut self, target: &BoundExpression) -> bool {
+        let BoundExpressionKind::MethodGroup { candidates, .. } = &target.kind else {
+            return false;
+        };
+        let name = candidates.first().map(|method| {
+            self.binder
+                .compilation()
+                .symbols()
+                .get(*method)
+                .name
+                .clone()
+        });
+        if let Some(name) = name {
+            self.report(
+                ErrorCode::ErrAssgReadonlyLocalCause,
+                target.span,
+                &[&name, "method group"],
+            );
+        }
+        true
     }
 
     /// What is wrong with the left side of `target = value`: a property with
@@ -919,6 +946,18 @@ impl BodyBinder<'_> {
             return target;
         };
         let value = self.bind_expression(&value_node);
+        if self.assigns_to_a_method(&target)
+            || (!target.ty.is_error()
+                && self.refuses_methods(
+                    operator,
+                    &format!("{}=", operator_token_text(operator)),
+                    &target,
+                    &value,
+                    span,
+                ))
+        {
+            return BoundExpression::error(span);
+        }
         // `n ??= 0` on an `int`, which is never null.
         if operator == BinaryOperator::Coalesce && self.wraps_in_nullable(&target.ty) {
             let (shown_left, shown_right) = (self.display(&target.ty), self.display(&value.ty));

@@ -290,6 +290,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let text = "namespace Wrong\n{\n    class Player { }\n}\n";
         let path = PathBuf::from("/nowhere/Shooter/Actors/Heroes/Player.cs");

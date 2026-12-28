@@ -738,6 +738,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let mut sources: Vec<(PathBuf, String)> =
             vec![(PathBuf::from("/p/Morpeh.cs"), MORPEH.to_string())];

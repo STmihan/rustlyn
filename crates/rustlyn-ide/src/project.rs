@@ -126,6 +126,11 @@ pub struct Project {
     /// `#nullable` says (`-nullable:enable`, `<Nullable>enable</Nullable>`),
     /// by index; empty where nothing says, which is no.
     pub assembly_nullable: Vec<bool>,
+    /// The assemblies each of `assemblies` shows its internals to by its
+    /// project file, by name: `<InternalsVisibleTo Include="Game.Tests" />`,
+    /// which the SDK writes the attribute for. Empty where none does; what
+    /// the source says is not here.
+    pub assembly_friends: Vec<Vec<String>>,
 }
 
 /// What a `-nullable:` or `<Nullable>` setting says of annotations:
@@ -284,6 +289,7 @@ impl Project {
                 .assembly_warnings
                 .resize(count, WarningOptions::default());
             project.assembly_nullable.resize(count, false);
+            project.assembly_friends.resize(count, Vec::new());
             let index_of: HashMap<&str, u16> = project
                 .assemblies
                 .iter()
@@ -974,6 +980,20 @@ pub(crate) struct ProjectFile {
     /// Those of them that build its analyzers: referenced with
     /// `OutputItemType="Analyzer"`.
     pub(crate) generator_projects: Vec<PathBuf>,
+    /// Those of them that whoever references this project does not see
+    /// through it: `PrivateAssets="all"`.
+    private_references: Vec<PathBuf>,
+    /// Whether the last item read is one of them: a `<PrivateAssets>`
+    /// inside a package is about the package.
+    at_reference: bool,
+    /// `<DisableTransitiveProjectReferences>`: only the projects it names
+    /// are seen, and not those they name.
+    direct_references_only: bool,
+    /// The assemblies it shows its internals to.
+    friends: Vec<String>,
+    /// Whether the last `<AssemblyAttribute>` read is an
+    /// `InternalsVisibleTo`, whose argument is an element inside it.
+    befriending: bool,
     /// `<Analyzer>` and `<AdditionalFiles>` items.
     pub(crate) analyzers: Vec<PathBuf>,
     pub(crate) additional_files: Vec<PathBuf>,
@@ -1059,6 +1079,15 @@ fn without_this_file_directory(path: &str) -> String {
         path.replace_range(at..at + PROPERTY.len(), "");
     }
     path
+}
+
+/// Whether a `PrivateAssets` keeps what is compiled against to the project
+/// that says it.
+fn keeps_compile(assets: &str) -> bool {
+    assets
+        .split([';', ','])
+        .map(str::trim)
+        .any(|asset| asset.eq_ignore_ascii_case("all") || asset.eq_ignore_ascii_case("compile"))
 }
 
 /// The `Directory.Build.props` or `.targets` MSBuild imports into a project
@@ -1200,6 +1229,9 @@ impl ProjectFile {
             project.frameworks.clear();
         }
         for element in elements {
+            if element.attribute("Include").is_some() {
+                project.at_reference = element.name == "ProjectReference";
+            }
             match element.name {
                 "Project" => {
                     project.sdk = element.attribute("Sdk").map(str::to_string);
@@ -1271,6 +1303,17 @@ impl ProjectFile {
                     if element.attribute("OutputItemType") == Some("Analyzer") {
                         project.last_reference_is_generator();
                     }
+                    if element
+                        .attribute("PrivateAssets")
+                        .is_some_and(keeps_compile)
+                    {
+                        project.last_reference_is_private();
+                    }
+                }
+                "PrivateAssets" => {
+                    if project.at_reference && element.text.as_deref().is_some_and(keeps_compile) {
+                        project.last_reference_is_private();
+                    }
                 }
                 // The same, as an element of its own inside the reference.
                 "OutputItemType" => {
@@ -1308,7 +1351,7 @@ impl ProjectFile {
                     }
                 }
                 "ImplicitUsings" | "Using" => project.read_using(&element),
-                _ => {}
+                _ => project.read_visibility(&element),
             }
         }
         // `Directory.Build.targets` comes after the project, and is where
@@ -1320,11 +1363,57 @@ impl ProjectFile {
         Some(project)
     }
 
+    /// The projects this one is compiled against: those it names, and in the
+    /// SDK format those they name in turn, down to the last. `read` is every
+    /// project file there is, by its path.
+    fn references_seen<'a>(&'a self, read: &HashMap<&Path, &'a Self>) -> Vec<&'a Path> {
+        let mut seen: Vec<&Path> = Vec::new();
+        for reference in &self.project_references {
+            if !seen.contains(&reference.as_path()) {
+                seen.push(reference);
+            }
+        }
+        if self.sdk.is_none() || self.direct_references_only {
+            return seen;
+        }
+        // What builds a generator is no part of what is compiled against.
+        let mut from: Vec<&Path> = seen
+            .iter()
+            .copied()
+            .filter(|path| !self.generator_projects.iter().any(|one| one == path))
+            .collect();
+        while let Some(file) = from.pop() {
+            let Some(file) = read.get(file) else {
+                continue;
+            };
+            for reference in &file.project_references {
+                if reference == &self.path
+                    || seen.contains(&reference.as_path())
+                    || file.generator_projects.contains(reference)
+                    || file.private_references.contains(reference)
+                {
+                    continue;
+                }
+                seen.push(reference);
+                from.push(reference);
+            }
+        }
+        seen
+    }
+
     fn last_reference_is_generator(&mut self) {
         if let Some(reference) = self.project_references.last()
             && !self.generator_projects.contains(reference)
         {
             self.generator_projects.push(reference.clone());
+        }
+    }
+
+    fn last_reference_is_private(&mut self) {
+        if let Some(reference) = self.project_references.last()
+            && !self.private_references.contains(reference)
+        {
+            self.private_references.push(reference.clone());
         }
     }
 
@@ -1384,9 +1473,68 @@ impl ProjectFile {
                     }
                 }
                 "ImplicitUsings" | "Using" => self.read_using(&element),
-                _ => {}
+                _ => self.read_visibility(&element),
             }
         }
+    }
+
+    /// Who sees the internals of the project, and which projects it sees.
+    fn read_visibility(&mut self, element: &Element<'_>) {
+        match element.name {
+            "DisableTransitiveProjectReferences" => {
+                self.direct_references_only = element
+                    .text
+                    .as_deref()
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"));
+            }
+            "InternalsVisibleTo" => {
+                if let Some(include) = element.attribute("Include") {
+                    self.add_friends(include);
+                }
+            }
+            // How it was written before the SDK had an item for it.
+            "AssemblyAttribute" => {
+                self.befriending = element.attribute("Include").is_some_and(|name| {
+                    let name = name.trim();
+                    let name = name.strip_suffix("Attribute").unwrap_or(name);
+                    name.ends_with("InternalsVisibleTo")
+                });
+            }
+            "_Parameter1" if self.befriending => {
+                if let Some(name) = &element.text {
+                    self.add_friends(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `Game.Tests;$(AssemblyName).Benchmarks`, each perhaps with a key.
+    fn add_friends(&mut self, names: &str) {
+        for name in names.split(';') {
+            let name = name.split(',').next().unwrap_or_default().trim();
+            if !name.is_empty() && !self.friends.iter().any(|known| known == name) {
+                self.friends.push(name.to_string());
+            }
+        }
+    }
+
+    /// The names of [`Self::friends`], with the two properties they are
+    /// spelled with; any other needs MSBuild.
+    fn friend_names(&self) -> Vec<String> {
+        let file = self
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.friends
+            .iter()
+            .map(|name| {
+                name.replace("$(AssemblyName)", &self.assembly_name)
+                    .replace("$(MSBuildProjectName)", &file)
+            })
+            .filter(|name| !name.contains("$("))
+            .collect()
     }
 
     /// `<ImplicitUsings>` and the `<Using>` items, which the SDK makes
@@ -1663,6 +1811,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut assembly_symbols: Vec<Vec<String>> = Vec::new();
     let mut assembly_warnings: Vec<WarningOptions> = Vec::new();
     let mut assembly_nullable: Vec<bool> = Vec::new();
+    let mut assembly_friends: Vec<Vec<String>> = Vec::new();
     let mut by_path: HashMap<&Path, u16> = HashMap::new();
     for file in &files {
         let index = assemblies
@@ -1674,6 +1823,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
                 assembly_symbols.push(file.symbols());
                 assembly_warnings.push(file.warnings.clone());
                 assembly_nullable.push(file.nullable);
+                assembly_friends.push(file.friend_names());
                 assemblies.len() - 1
             });
         let Ok(index) = u16::try_from(index) else {
@@ -1686,20 +1836,21 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         }
     }
 
-    // A project's references to others of the solution; one that names none
-    // still sees only itself.
+    // A project's references to others of the solution, and for an SDK one
+    // theirs; one that names none still sees only itself.
+    let read: HashMap<&Path, &ProjectFile> = files
+        .iter()
+        .map(|file| (file.path.as_path(), file))
+        .collect();
     let mut assembly_references: Vec<Vec<u16>> = vec![Vec::new(); assemblies.len()];
     for file in &files {
         let Some(&index) = by_path.get(file.path.as_path()) else {
             continue;
         };
-        for reference in &file.project_references {
+        for reference in file.references_seen(&read) {
             // A reference to a project outside what was read says nothing
             // about which of these it sees.
-            let target = by_path
-                .get(reference.as_path())
-                .copied()
-                .unwrap_or(u16::MAX);
+            let target = by_path.get(reference).copied().unwrap_or(u16::MAX);
             if !assembly_references[usize::from(index)].contains(&target) {
                 assembly_references[usize::from(index)].push(target);
             }
@@ -1728,6 +1879,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         assembly_metadata: Vec::new(),
         assembly_warnings,
         assembly_nullable,
+        assembly_friends,
     }
 }
 
@@ -2800,6 +2952,7 @@ fn unity_project(project: &Path, scan: &UnityScan) -> Project {
         assembly_metadata: Vec::new(),
         assembly_warnings: Vec::new(),
         assembly_nullable: Vec::new(),
+        assembly_friends: Vec::new(),
         assemblies,
         owned_files: Vec::new(),
         owned_folders: Vec::new(),
@@ -3151,6 +3304,7 @@ fn folder_project(_root: &Path) -> Project {
         assembly_metadata: Vec::new(),
         assembly_warnings: Vec::new(),
         assembly_nullable: Vec::new(),
+        assembly_friends: Vec::new(),
     }
 }
 
@@ -3607,6 +3761,104 @@ mod tests {
             project
                 .generated
                 .contains("global using static global::System.Math;")
+        );
+    }
+
+    /// `Top` names `Mid` alone and sees `Low` too, as MSBuild has it: not
+    /// what `Mid` keeps to itself or builds a generator with, not where
+    /// `Top` asks for what it names, and not in the old format.
+    #[test]
+    fn an_sdk_project_sees_the_references_of_its_references() {
+        let dir = TempDir::new("transitive");
+        let sdk = |name: &str, items: &str| {
+            dir.write(
+                &format!("{name}/{name}.csproj"),
+                &format!(
+                    r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>{items}</ItemGroup></Project>"#
+                ),
+            );
+        };
+        for name in ["Low", "Lowest", "Hidden", "Inside", "Maker"] {
+            sdk(name, "");
+        }
+        sdk(
+            "Low",
+            r#"<ProjectReference Include="..\Lowest\Lowest.csproj" />"#,
+        );
+        sdk(
+            "Mid",
+            r#"<ProjectReference Include="..\Low\Low.csproj" />
+               <PackageReference Include="Some.Tool"><PrivateAssets>all</PrivateAssets></PackageReference>
+               <ProjectReference Include="..\Hidden\Hidden.csproj" PrivateAssets="All" />
+               <ProjectReference Include="..\Inside\Inside.csproj"><PrivateAssets>compile; build</PrivateAssets></ProjectReference>
+               <ProjectReference Include="..\Maker\Maker.csproj" OutputItemType="Analyzer" />"#,
+        );
+        sdk("Top", r#"<ProjectReference Include="..\Mid\Mid.csproj" />"#);
+        dir.write(
+            "Direct/Direct.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences></PropertyGroup>
+  <ItemGroup><ProjectReference Include="..\Mid\Mid.csproj" /></ItemGroup>
+</Project>"#,
+        );
+        dir.write(
+            "Old/Old.csproj",
+            r#"<Project><ItemGroup><ProjectReference Include="..\Mid\Mid.csproj" /></ItemGroup></Project>"#,
+        );
+        let project = Project::discover(&dir.0, &[]);
+        let seen = |name: &str| {
+            let index = project
+                .assemblies
+                .iter()
+                .position(|known| known == name)
+                .expect(name);
+            let mut names: Vec<&str> = project.assembly_references[index]
+                .iter()
+                .map(|&one| project.assemblies[usize::from(one)].as_str())
+                .collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(seen("Top"), ["Low", "Lowest", "Mid"]);
+        assert_eq!(seen("Mid"), ["Hidden", "Inside", "Low", "Lowest", "Maker"]);
+        assert_eq!(seen("Direct"), ["Mid"]);
+        assert_eq!(seen("Old"), ["Mid"]);
+        assert_eq!(seen("Lowest"), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_project_names_the_assemblies_that_see_its_internals() {
+        let dir = TempDir::new("friends");
+        dir.write(
+            "Directory.Build.props",
+            r#"<Project><ItemGroup><InternalsVisibleTo Include="Everywhere" /></ItemGroup></Project>"#,
+        );
+        dir.write(
+            "Game/Game.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>The.Game</AssemblyName></PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Game.Tests; Keyed, PublicKey=00aa" />
+    <InternalsVisibleTo Include="$(AssemblyName).Benchmarks;$(MSBuildProjectName).Tool;$(Else)" />
+    <AssemblyAttribute Include="System.Runtime.CompilerServices.InternalsVisibleToAttribute">
+      <_Parameter1>Older</_Parameter1>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadata"><_Parameter1>Key</_Parameter1></AssemblyAttribute>
+  </ItemGroup>
+</Project>"#,
+        );
+        let project = Project::discover(&dir.0, &[]);
+        assert_eq!(project.assemblies, ["The.Game"]);
+        assert_eq!(
+            project.assembly_friends,
+            [[
+                "Everywhere",
+                "Game.Tests",
+                "Keyed",
+                "The.Game.Benchmarks",
+                "Game.Tool",
+                "Older"
+            ]]
         );
     }
 
@@ -4115,6 +4367,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let files = compiled_files(
             &project,

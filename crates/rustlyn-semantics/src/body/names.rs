@@ -1489,6 +1489,19 @@ impl BodyBinder<'_> {
         } else {
             receiver
         };
+        // `list.First.Name`: a method has no members, what it returns does.
+        if let BoundExpressionKind::MethodGroup { candidates, .. } = &receiver.kind {
+            if let Some(&method) = candidates.first() {
+                let shown = crate::checks::member_display(
+                    self.binder.compilation(),
+                    method,
+                    &Default::default(),
+                    None,
+                );
+                self.report(ErrorCode::ErrBadSKunknown, left.span(), &[&shown, "method"]);
+            }
+            return BoundExpression::error(span);
+        }
         let was_value = !matches!(receiver.kind, BoundExpressionKind::TypeExpression(_));
         let receiver_type = receiver.ty.symbol();
         let bound = self.member_on(receiver, &right, &name, span);

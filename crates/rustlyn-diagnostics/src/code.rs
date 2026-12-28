@@ -197,6 +197,8 @@ error_codes! {
     // under the id the attribute gives.
     WrnExperimental = 9204, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates. Suppress this diagnostic to proceed.";
     WrnExperimentalWithMessage = 9268, Error, "'{0}' is for evaluation purposes only and is subject to change or removal in future updates: '{1}'. Suppress this diagnostic to proceed.";
+    ErrBadSKunknown = 119, Error, "'{0}' is a {1}, which is not valid in the given context";
+    ErrAssgReadonlyLocalCause = 1656, Error, "Cannot assign to '{0}' because it is a '{1}'";
     ErrMethGrpToNonDel = 428, Error, "Cannot convert method group '{0}' to non-delegate type '{1}'. Did you intend to invoke the method?";
     ErrAnonMethToNonDel = 1660, Error, "Cannot convert {0} to type '{1}' because it is not a delegate type";
     ErrBadDelArgCount = 1593, Error, "Delegate '{0}' does not take {1} arguments";

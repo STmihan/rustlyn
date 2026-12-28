@@ -4248,3 +4248,123 @@ class C { X x; }",
     );
     assert_eq!(found, Vec::<String>::new());
 }
+
+/// A method named without its `()` where a value is wanted: the errors are
+/// those of `csc`, each of one statement.
+#[test]
+fn a_method_that_is_not_called_is_no_value() {
+    let codes = |statement: &str| -> Vec<String> {
+        let source = format!(
+            "delegate int D(); delegate void V();
+             class C {{
+                 static int M() => 1; static int O() => 1; static int O(int a) => a;
+                 static void Take(int i) {{ }} static void Any(object o) {{ }} static void Give(D d) {{ }}
+                 int F; int P {{ get; set; }}
+                 C Next() => this;
+                 int Body(bool q, int[] a, D d, string s) {{ {statement} }}
+             }}"
+        );
+        let compilation = Compilation::create(vec![parse(SourceText::new("Test.cs", &*source))]);
+        assert!(compilation.source_diagnostics().is_empty(), "{source}");
+        compilation
+            .semantic_diagnostics()
+            .into_iter()
+            .map(|entry| entry.diagnostic)
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| {
+                format!(
+                    "{} {}",
+                    diagnostic.code(),
+                    text_at(&source, diagnostic.span())
+                )
+            })
+            .collect()
+    };
+    for (statement, expected) in [
+        ("int x = M; return x;", "CS0428 M"),
+        ("int x = Next().Next; return 1;", "CS0428 Next"),
+        ("return M;", "CS0428 M"),
+        ("if (M) { } return 1;", "CS0428 M"),
+        ("F = M; return 1;", "CS0428 M"),
+        ("P = (M); return 1;", "CS0428 M"),
+        ("a[0] = M; return 1;", "CS0428 M"),
+        ("a[M] = 1; return 1;", "CS0428 M"),
+        ("a = new int[] { 1, M }; return 1;", "CS0428 M"),
+        ("a = new int[M]; return 1;", "CS0428 M"),
+        ("a = [1, M]; return 1;", "CS0428 M"),
+        ("(int, int) t = (1, M); return 1;", "CS0428 M"),
+        ("return q ? M : 1;", "CS0428 M"),
+        ("M = 5; return 1;", "CS1656 M"),
+        ("M += 5; return 1;", "CS1656 M"),
+        ("M++; return 1;", "CS1656 M"),
+        ("return M + 1;", "CS0019 M + 1"),
+        ("q = M == 1; return 1;", "CS0019 M == 1"),
+        ("q = q && M; return 1;", "CS0019 q && M"),
+        ("F += M; return 1;", "CS0019 F += M"),
+        ("return M ?? 1;", "CS0019 M ?? 1"),
+        ("q = !M; return 1;", "CS0023 !M"),
+        ("return -M;", "CS0023 -M"),
+        ("Take(M); return 1;", "CS1503 M"),
+        ("return Next.F;", "CS0119 Next"),
+        ("return M[0];", "CS0021 M[0]"),
+    ] {
+        assert_eq!(codes(statement), [expected], "{statement}");
+    }
+    // Where a delegate is wanted, or there is one beside it, it is one.
+    for statement in [
+        "D x = M; return x();",
+        "x: d = q ? M : d; return 1;",
+        "d += M; d = d - M; return 1;",
+        "q = d == M; q = M != d; return 1;",
+        "d ??= M; d = d ?? M; return 1;",
+        "Give(M); Give(q ? d : M); return 1;",
+        "D Made() => M; D x = () => M(); D[] y = { M, M }; D[] z = [M]; return 1;",
+        "(D, int) t = (M, 1); return 1;",
+    ] {
+        assert_eq!(codes(statement), Vec::<String>::new(), "{statement}");
+    }
+}
+
+/// `[..]` made into an array says which of its elements the array does not
+/// hold, and an overload that does not hold them is not chosen.
+#[test]
+fn an_element_a_collection_does_not_hold_is_an_error() {
+    let codes = |body: &str| -> Vec<String> {
+        let source = format!(
+            "class C {{ static string S() => null; static int I() => 1;
+                 static void X(int[] a) {{ }} static int Y(int[] a) => 1; static string Y(string[] a) => null;
+                 static void M() {{ {body} }} }}"
+        );
+        let compilation = Compilation::create(vec![parse(SourceText::new("Test.cs", &*source))]);
+        compilation
+            .semantic_diagnostics()
+            .into_iter()
+            .map(|entry| entry.diagnostic)
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| {
+                format!(
+                    "{} {}",
+                    diagnostic.code(),
+                    text_at(&source, diagnostic.span())
+                )
+            })
+            .collect()
+    };
+    assert_eq!(codes("int[] a = [I(), S()];"), ["CS0029 S()"]);
+    assert_eq!(codes("byte[] a = [1, 300];"), ["CS0029 300"]);
+    assert_eq!(codes("X([I(), S()]);"), ["CS0029 S()"]);
+    assert_eq!(codes("int[][] a = [[1], [S()]];"), ["CS0029 S()"]);
+    assert_eq!(
+        codes("string s = Y([S()]); int i = Y([I()]);"),
+        Vec::<String>::new()
+    );
+    assert_eq!(codes("string s = Y([I()]);"), ["CS0029 Y([I()])"]);
+    assert_eq!(
+        codes("byte[] a = [1, 2]; long[] b = [I(), 'c']; string[] c = [null, S(), default];"),
+        Vec::<String>::new()
+    );
+}
+
+fn text_at(source: &str, span: rustlyn_text::TextSpan) -> String {
+    source[span.start() as usize..span.end() as usize].to_string()
+}
