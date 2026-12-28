@@ -1193,6 +1193,21 @@ impl BodyBinder<'_> {
             || self.binder.explicit_operator(element, variable).is_some()
     }
 
+    /// What the `GetEnumerator` a type has of its own gives, which a
+    /// `foreach` over it calls before it looks at any interface (§13.9.5.2).
+    pub(super) fn own_enumerator(&self, collection: &Type) -> Option<Type> {
+        let symbols = self.binder.compilation().symbols();
+        let (method, through) =
+            self.member_through_where(collection, "GetEnumerator", SymbolKind::Method, |method| {
+                self.is_pattern_method(method)
+            })?;
+        let of_an_interface = symbols.get(method).container.is_some_and(|container| {
+            symbols.get(container).type_kind() == Some(TypeKind::Interface)
+        });
+        let enumerator = self.member_type(method, &through);
+        (!of_an_interface && !matches!(enumerator, Type::Void)).then_some(enumerator)
+    }
+
     /// Whether a `GetEnumerator` a type declares is the pattern's
     /// (§13.9.5): public, an instance method, and taking nothing. Anything
     /// else leaves the type without one, and an extension method may still

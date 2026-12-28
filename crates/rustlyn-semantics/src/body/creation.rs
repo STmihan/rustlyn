@@ -24,17 +24,21 @@ use crate::types::Type;
 
 impl BodyBinder<'_> {
     /// Notes the natural types of a collection expression's elements, where
-    /// every element is plain enough to have one on its own: a literal, a
-    /// name, a member, a cast. An element that needs a target — a lambda, a
-    /// nested collection, a conditional — leaves nothing noted, and the
-    /// expression is a candidate for any collection.
+    /// every element has one on its own. An element that needs a target — a
+    /// lambda, `new()` — leaves nothing noted, and the expression is a
+    /// candidate for any collection.
     pub(super) fn note_collection_elements(&mut self, node: &SyntaxNode) {
-        if let Some((types, hints, constants, kinds)) = self.collection_evidence(node) {
-            self.collection_types.insert(node.span(), types);
-            self.collection_kinds.insert(node.span(), kinds);
-            self.collection_constants.insert(node.span(), constants);
-            self.collection_hints.insert(node.span(), hints);
+        if let Some(evidence) = self.collection_evidence(node) {
+            self.keep_evidence(node.span(), evidence);
         }
+    }
+
+    fn keep_evidence(&mut self, at: TextSpan, evidence: CollectionEvidence) {
+        let (types, hints, constants, kinds) = evidence;
+        self.collection_types.insert(at, types);
+        self.collection_kinds.insert(at, kinds);
+        self.collection_constants.insert(at, constants);
+        self.collection_hints.insert(at, hints);
     }
 
     /// The types a collection expression's elements give on their own
@@ -89,7 +93,12 @@ impl BodyBinder<'_> {
                         InferenceArgument::Typed(ty)
                     });
                 }
-                Evidenced::Nested(inner) => hints.push(InferenceArgument::Collection(inner)),
+                Evidenced::Nested(inner) => {
+                    types.push(Type::Error);
+                    constants.push(None);
+                    kinds.push(ElementKind::Collection(expression.span()));
+                    hints.push(InferenceArgument::Collection(inner));
+                }
                 Evidenced::Nothing => {}
             }
         }
@@ -102,31 +111,31 @@ impl BodyBinder<'_> {
         match expression.kind() {
             SyntaxKind::DefaultLiteralExpression => return Some(Evidenced::Nothing),
             SyntaxKind::CollectionExpression => {
-                let (_, inner, _, _) = self.collection_evidence(expression)?;
+                let evidence = self.collection_evidence(expression)?;
+                let inner = evidence.1.clone();
+                self.keep_evidence(expression.span(), evidence);
                 return Some(Evidenced::Nested(inner));
             }
-            SyntaxKind::TupleExpression => {
-                let plain = expression.children().all(|argument| {
-                    argument
-                        .children()
-                        .find(|child| child.kind().is_expression())
-                        .is_some_and(|value| {
-                            is_plain_element(&value) || value.kind() == SyntaxKind::TupleExpression
-                        })
-                });
-                if !plain {
-                    return None;
-                }
-            }
-            _ if !is_plain_element(expression) => return None,
+            _ if is_plain_element(expression) => {}
+            // A collection in an element of a collection is asked again for
+            // each one around it: past a few there is no telling.
+            _ if self.elements_asked >= 6 => return None,
             _ => {}
         }
         // Bound again once the target is known, so nothing said here is
-        // kept: not a diagnostic, and not a type it had no way to have.
-        let floor = self.body.diagnostics.len();
+        // kept: not a diagnostic, not a local, and not a type it had no way
+        // to have.
+        let floor = self.speculation_floor();
+        self.elements_asked += 1;
+        self.probing += 1;
         let bound = self.bind_expression(expression);
-        self.body.diagnostics.truncate(floor);
-        if bound.ty.is_error() {
+        self.probing -= 1;
+        self.elements_asked -= 1;
+        self.unwind_speculation(floor);
+        // `null` is of no type and says which ones it is not.
+        if !matches!(bound.ty, Type::Null)
+            && (matches!(bound.ty, Type::Void) || !has_its_own_type(&bound))
+        {
             return None;
         }
         let constant = self.binder.folded(&bound);
@@ -589,6 +598,29 @@ impl BodyBinder<'_> {
             })
     }
 
+    /// Reports an element that is nothing the collection holds. It is CS0029
+    /// whatever would be said of the same value on its own: `300` for a
+    /// `byte`, and what a cast would take.
+    fn check_element(&mut self, node: &SyntaxNode, value: &BoundExpression, element: &Type) {
+        let before = self.body.diagnostics.len();
+        self.check_assignable(node, value, element);
+        let [(_, found)] = &self.body.diagnostics[before..] else {
+            return;
+        };
+        if found.span() == node.span()
+            && matches!(
+                found.code(),
+                ErrorCode::ErrConstOutOfRange
+                    | ErrorCode::ErrLiteralDoubleCast
+                    | ErrorCode::ErrNoImplicitConvCast
+            )
+        {
+            self.body.diagnostics.truncate(before);
+            let (from, to) = (self.display(&value.ty), self.display(element));
+            self.report(ErrorCode::ErrNoImplicitConv, node.span(), &[&from, &to]);
+        }
+    }
+
     pub(super) fn bind_collection(&mut self, node: &SyntaxNode, target: &Type) -> BoundExpression {
         let span = node.span();
         if let Some(list) = self.mutable_interface_list(target) {
@@ -651,8 +683,8 @@ impl BodyBinder<'_> {
                 Vec::new()
             };
             if let Some(element) = self
-                .collection_element(target)
-                .or_else(|| self.built_element(target))
+                .built_element(target)
+                .or_else(|| self.collection_element(target))
                 && let Some(array) = self.spread_into_array(node, &element, span)
             {
                 if self.binder.converts_implicitly(&array.ty, target) {
@@ -724,6 +756,7 @@ impl BodyBinder<'_> {
                 .iter()
                 .map(|value| {
                     let bound = self.bind_expression(value);
+                    self.check_element(value, &bound, &element);
                     self.convert(bound, &element)
                 })
                 .collect();
@@ -752,6 +785,7 @@ impl BodyBinder<'_> {
                 .iter()
                 .map(|value| {
                     let bound = self.bind_expression(value);
+                    self.check_element(value, &bound, &element);
                     self.convert(bound, &element)
                 })
                 .collect();
@@ -825,14 +859,23 @@ impl BodyBinder<'_> {
             _ => (constructor, arguments),
         };
         let mut initializers = Vec::new();
+        let element = self.held_element(target);
         for value in &written {
             let bound = self.bind_expression(value);
+            if let Some(element) = &element {
+                self.check_element(value, &bound, element);
+            }
             let created =
                 BoundExpression::new(BoundExpressionKind::CreatedObject, target.clone(), span);
-            if let Some(call) = self.bind_add_call(target, created, bound, span)
-                && !self.is_conditioned_out(&call)
-            {
-                initializers.push(call);
+            let nested = matches!(bound.kind, BoundExpressionKind::UnboundCollection(_))
+                .then(|| bound.clone());
+            if let Some(call) = self.bind_add_call(target, created, bound, span) {
+                if !self.is_conditioned_out(&call) {
+                    initializers.push(call);
+                }
+            } else if let Some((nested, element)) = nested.zip(element.as_ref()) {
+                // One of its own elements is wrong, which making it says.
+                self.convert(nested, element);
             }
         }
         BoundExpression::new(
@@ -859,12 +902,13 @@ impl BodyBinder<'_> {
     }
 
     /// What a type that names its builder is built of: what `foreach` walks
-    /// it as, which for a `Map<K, V>` is a pair of its type arguments.
+    /// it as, which for a `Map<K, V>` is a pair of its type arguments, and
+    /// for a `Bag<T> : IEnumerable<Item<T>>` is no `T`.
     fn built_element(&mut self, target: &Type) -> Option<Type> {
         if !self.has_collection_builder(target) {
             return None;
         }
-        self.collection_element(target)
+        self.held_element(target)
             .or_else(|| Some(self.enumerated_element(target)).filter(|element| !element.is_error()))
     }
 
@@ -1552,6 +1596,36 @@ impl BodyBinder<'_> {
         )
     }
 
+    /// What a collection expression's elements have to convert to for a
+    /// target, where that is known for certain: what an array and a span
+    /// hold, and what a `foreach` over anything else gives, by its own
+    /// `GetEnumerator` before its `IEnumerable<T>`. `class Bag<U> :
+    /// IEnumerable<object>` is a bag of objects, whatever `U` is.
+    pub(super) fn held_element(&self, target: &Type) -> Option<Type> {
+        let compilation = self.binder.compilation();
+        let named = |name: &str| {
+            matches!(target, Type::Named { symbol, .. }
+                if compilation.type_by_metadata_name(name) == Some(*symbol))
+        };
+        if matches!(target, Type::Array { .. })
+            || named("System.Span`1")
+            || named("System.ReadOnlySpan`1")
+        {
+            return self.collection_element(target);
+        }
+        if let Some(enumerator) = self.own_enumerator(target) {
+            let (current, through) =
+                self.member_through(&enumerator, "Current", SymbolKind::Property)?;
+            return Some(self.member_type(current, &through));
+        }
+        let enumerable =
+            compilation.type_by_metadata_name("System.Collections.Generic.IEnumerable`1")?;
+        match self.binder.constructed_from(target, enumerable)? {
+            Type::Named { type_arguments, .. } => type_arguments.into_iter().next(),
+            _ => None,
+        }
+    }
+
     pub(super) fn collection_element(&self, target: &Type) -> Option<Type> {
         match target {
             Type::Array { element, rank: 1 } => Some((**element).clone()),
@@ -2095,6 +2169,7 @@ impl BodyBinder<'_> {
         if constructor.is_some()
             || candidates.is_empty()
             || (arguments.is_empty() && self.implicit_struct_constructor(ty, candidates))
+            || self.report_waiting_argument(candidates, arguments, ty, &[])
             || arguments.iter().any(|argument| argument.ty.is_error())
         {
             return;

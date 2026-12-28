@@ -1905,6 +1905,22 @@ impl<'a> Binder<'a> {
         None
     }
 
+    /// The type parameter that says what an override's is held to: the one
+    /// of the method that is no override. Of classes that derive from each
+    /// other, which is an error, it is one of the circle.
+    pub(crate) fn first_declared(&self, parameter: SymbolId) -> SymbolId {
+        let mut seen = vec![parameter];
+        let mut declared = parameter;
+        while let Some(next) = self.overridden_type_parameter(declared) {
+            if seen.contains(&next) {
+                break;
+            }
+            seen.push(next);
+            declared = next;
+        }
+        declared
+    }
+
     /// The same, with what turns the overridden method's constraints into
     /// the override's: the base class's arguments for its type's
     /// parameters, and the override's own type parameters for the

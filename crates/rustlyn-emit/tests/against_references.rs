@@ -33606,3 +33606,210 @@ class P
         "M System.Object\nM System.String\nM System.Int32\nSystem.Object System.Int32 3\nSystem.Object System.Int32 7\nTrue\nn1n2\nl3\n",
     );
 }
+
+/// Which overload takes a collection expression depends on the type of each
+/// element, whatever kind of expression it is: a call, an operator, an
+/// index, a collection of its own. The output is that of `csc`.
+#[test]
+fn the_elements_of_a_collection_choose_the_overload() {
+    check(
+        "collection_overloads",
+        r#"using System; using System.Collections.Generic; using System.Linq; using System.Collections.Immutable;
+class P {
+  static string X(List<int> a) => "List<int>"; static string X(List<string> a) => "List<string>";
+  static string Y(string[] a) => "string[]"; static string Y(int[] a) => "int[]";
+  static string Z(params string[] a) => "params string[]"; static string Z(ImmutableArray<object> a) => "ImmutableArray<object>"; static string Z(IEnumerable<int> a) => "IEnumerable<int>";
+  static string V(ReadOnlySpan<int> a) => "span int"; static string V(ReadOnlySpan<long> a) => "span long"; static string V(ReadOnlySpan<(string, int)> a) => "span tuple";
+  static string W(List<Func<int>> a) => "funcs"; static string W(List<string> a) => "strings";
+  static string G<T>(List<T> a) => typeof(T).Name; static string N(List<List<int>> a) => "ints"; static string N(List<List<string>> a) => "strings";
+  static string S() => "s"; static int I() => 1; static long L() => 2; static bool B() => true; static T Id<T>(T t) => t; static bool Out(out string s) { s = "o"; return true; }
+  static void Main() {
+    string[] x = { "q" }; int[] y = { 1 }; object o = null; string nul = null;
+    Console.WriteLine(X([S()])); Console.WriteLine(X(["a".ToUpper()])); Console.WriteLine(X([S() + "b"])); Console.WriteLine(Y([I()]));
+    Console.WriteLine(X([x[0]])); Console.WriteLine(X([y[0]])); Console.WriteLine(X([B() ? "a" : "b"])); Console.WriteLine(X([B() ? 1 : 2])); Console.WriteLine(X([nul ?? "a"])); Console.WriteLine(X([o as string]));
+    Console.WriteLine(X([.. x.Select(z => z + "1")])); Console.WriteLine(X([.. y.Select(z => z + 1)])); Console.WriteLine(X([new string('a', 2)])); Console.WriteLine(X([-I(), y.Length + 1])); Console.WriteLine(X([Id("a"), null]));
+    Console.WriteLine(Z([S()])); Console.WriteLine(Z([I()])); Console.WriteLine(Z([S(), I()])); Console.WriteLine(V([I()])); Console.WriteLine(V([L()])); Console.WriteLine(V([I(), L()])); Console.WriteLine(V([(S(), 1)]));
+    Console.WriteLine(W([() => 1])); Console.WriteLine(W([S()])); Console.WriteLine(G([S()])); Console.WriteLine(G([I(), L()])); Console.WriteLine(G([.. x.Select(z => z.Length)]));
+    Console.WriteLine(N([[S()]])); Console.WriteLine(N([[I()], []])); Console.WriteLine(N([[], [x[0]]]));
+    Console.WriteLine(X([x switch { null => "a", _ => "b" }])); Console.WriteLine(X([nameof(P)])); Console.WriteLine(X([typeof(P).Name])); Console.WriteLine(X([$"{I()}"])); Console.WriteLine(X([y.Max(), y.Sum(z => z * 2)]));
+    Console.WriteLine(X([Out(out var s) ? s : "n"]) + s);
+    Console.WriteLine(X([X([X([X([X([X([X([X([S()])])])])])])])]));
+  }
+}
+"#,
+        "List<string>
+List<string>
+List<string>
+int[]
+List<string>
+List<int>
+List<string>
+List<int>
+List<string>
+List<string>
+List<string>
+List<int>
+List<string>
+List<int>
+List<string>
+params string[]
+IEnumerable<int>
+ImmutableArray<object>
+span int
+span long
+span long
+span tuple
+funcs
+strings
+String
+Int64
+Int32
+strings
+ints
+strings
+List<string>
+List<string>
+List<string>
+List<string>
+List<int>
+List<string>o
+List<string>
+",
+    );
+}
+
+/// A `default` returned first says nothing of the lambda's type, and a
+/// constant out of order is the constant the parameter takes.
+#[test]
+fn a_lambda_and_a_named_argument_take_the_type_csc_gives_them() {
+    check(
+        "lambda_returns_and_named_constants",
+        r#"using System; using System.Threading.Tasks;
+static class C {
+    static T Call<T>(Func<T> f) => f();
+    static async Task Main() {
+        bool b = DateTime.Now.Year > 1;
+        var t = Call(() => { if (b) return (1, default); return (2, "a"); });
+        Console.WriteLine(t.GetType().ToString().Contains("Int32,System.String") + " " + t);
+        var u = await Task.Run(async () => { await Task.Yield(); if (b) return default; return 5L; });
+        Console.WriteLine(u.GetType() + " " + u);
+        var f = () => { if (!b) return default; return 1.5m; };
+        Console.WriteLine(f.GetType().ToString().Contains("Decimal") + " " + f());
+        Show(second: Say("one"), first: Max * 2);
+    }
+    const int Max = 100;
+    static int Say(string s) { Console.WriteLine(s); return 1; }
+    static void Show(byte first, int second) => Console.WriteLine(first + " " + second);
+}
+"#,
+        "True (1, )
+System.Int64 0
+True 1.5
+one
+200 1
+",
+    );
+}
+
+/// The same for a collection in a tuple literal, which has no type to go by
+/// until its elements are asked: for an overload, and for a conversion
+/// operator that takes a tuple.
+#[test]
+fn a_collection_in_a_tuple_chooses_the_overload_and_the_operator() {
+    check(
+        "collections_in_tuples",
+        r#"using System; using System.Collections.Generic; using System.Collections.Immutable;
+class C {
+    public static implicit operator C((string, List<int>) p) { Console.WriteLine("ints"); return new C(); }
+    public static implicit operator C((string, string[]) p) { Console.WriteLine("strings " + p.Item2.Length); return new C(); }
+}
+static class G {
+    public static void F((string, int[]) p) => Console.WriteLine("F ints");
+    public static void F((string, string[]) p) => Console.WriteLine("F strings");
+    public static void F((int, string[]) p) => Console.WriteLine("F int strings");
+    public static void H((int, int[]) p) => Console.WriteLine("H flat");
+    public static void H((int, int[][]) p) => Console.WriteLine("H nested");
+    public static void N((int, ImmutableArray<int>?) p) => Console.WriteLine("N " + p.Item2!.Value.Length);
+    public static void K<T>((int, List<T>) p) => Console.WriteLine("K " + typeof(T));
+}
+class P {
+  static void Main() {
+    C c = ("a", [null]); C c1 = ("a", [1]); C c2 = ("a", ["x"]);
+    G.F(("a", [1])); G.F(("a", ["x"])); G.F((1, ["x", null])); G.H((1, [1, 2])); G.H((1, [[1], [2]]));
+    G.N((1, [1])); G.K((1, ["a"])); G.K((1, [2]));
+    (int, List<int>) t = (1, [1, 2]); (int, IEnumerable<string>) u = (1, ["a"]); (int, int[]) w = (1, [3]);
+    (int, ImmutableArray<int>?) z = (1, [3]); Console.WriteLine(t.Item2.Count + z.Item2!.Value.Length);
+  }
+}
+"#,
+        "strings 1
+ints
+strings 1
+F ints
+F strings
+F int strings
+H flat
+H nested
+N 1
+K System.String
+K System.Int32
+3
+",
+    );
+}
+
+/// The elements of a collection expression are what a `foreach` over the
+/// target gives: by its own `GetEnumerator` before its `IEnumerable<T>`.
+#[test]
+fn a_collection_holds_what_its_own_enumerator_gives() {
+    check(
+        "collection_own_enumerator",
+        r#"using System; using System.Collections; using System.Collections.Generic;
+class Two : IEnumerable<int> { public List<string> L = new(); public void Add(string s) => L.Add(s); public void Add(int i) { } public IEnumerator<string> GetEnumerator() => L.GetEnumerator(); IEnumerator<int> IEnumerable<int>.GetEnumerator() => throw null; IEnumerator IEnumerable.GetEnumerator() => throw null; }
+class Derived : Two { }
+class Plain : IEnumerable<int> { public void Add(object s) => Console.Write("obj "); public IEnumerator GetEnumerator() => throw null; IEnumerator<int> IEnumerable<int>.GetEnumerator() => throw null; }
+class With : List<int> { public IEnumerator<int> GetEnumerator(int a) => null; }
+class P {
+  static void F(Two t) => Console.WriteLine("Two " + t.L.Count); static void F(List<int> t) => Console.WriteLine("ints");
+  static void G(Two t) => Console.WriteLine("Two"); static void G(List<string> t) => Console.WriteLine("strings");
+  static void Main() { F(["a"]); F([1]); Derived d = ["x", null]; Console.WriteLine(d.L.Count); Plain p = ["s", 1, 2.5]; With w = [1, 2]; Console.WriteLine(w.Count); IList<long> l = [1, 2]; IReadOnlyCollection<object> o = ["a", 1]; Console.WriteLine(l.Count + o.Count); HashSet<byte> h = [1, 2, 2]; Console.WriteLine(h.Count); }
+}
+"#,
+        "Two 1
+ints
+2
+obj obj obj 2
+4
+2
+",
+    );
+}
+
+/// A builder is given what a `foreach` over its collection gives, which for
+/// a `C<T> : IEnumerable<E<T>>` is no `T`.
+#[test]
+fn a_collection_builder_takes_what_the_collection_enumerates() {
+    check(
+        "collection_builder_elements",
+        r#"using System; using System.Collections; using System.Collections.Generic; using System.Collections.Immutable; using System.Runtime.CompilerServices;
+sealed class E<T> { public T V; public E(T t) { V = t; } public override string ToString() => $"E({V})"; }
+[CollectionBuilder(typeof(Builder), "Create")] sealed class C<T> : IEnumerable<E<T>> { public List<E<T>> L; public C(List<E<T>> list) { L = list; } public IEnumerator<E<T>> GetEnumerator() => L.GetEnumerator(); IEnumerator IEnumerable.GetEnumerator() => GetEnumerator(); }
+static class Builder { public static C<T> Create<T>(ReadOnlySpan<E<T>> items) => new C<T>(new List<E<T>>(items.ToArray())); }
+class Container<T> { [CollectionBuilder(typeof(MyBuilder), "Create")] public struct Mine : IEnumerable<int> { public List<int> L; public Mine(List<int> l) { L = l; } public IEnumerator<int> GetEnumerator() => L.GetEnumerator(); IEnumerator IEnumerable.GetEnumerator() => GetEnumerator(); } }
+static class MyBuilder { public static Container<T>.Mine Create<T>(ReadOnlySpan<int> items) => new Container<T>.Mine(new List<int>(items.ToArray())); }
+class P { static void Main() {
+  C<string> x = [null]; Console.WriteLine(x.L.Count); C<int> y = [new E<int>(1), default]; Console.WriteLine(string.Join(",", y));
+  Container<string>.Mine z = [1, 2, 3]; Console.WriteLine(z.L.Count + " " + z.GetType().ToString().Contains("String"));
+  C<int> s = [.. y, new E<int>(5)]; Console.WriteLine(string.Join(",", s)); ImmutableArray<long> i = [1, .. new[] { 2, 3 }]; Console.WriteLine(i.Length); FrozenLike(); 
+} static void FrozenLike() { ImmutableHashSet<object> h = [1, "a"]; Console.WriteLine(h.Count); ImmutableDictionary<int, int>.Empty.ToString(); ImmutableList<Func<int>> f = [() => 3]; Console.WriteLine(f[0]()); } }
+"#,
+        "1
+E(1),
+3 True
+E(1),,E(5)
+3
+2
+3
+",
+    );
+}

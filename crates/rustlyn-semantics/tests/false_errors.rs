@@ -1046,3 +1046,85 @@ fn a_lambda_that_suits_no_instance_method_goes_to_an_extension() {
          }",
     );
 }
+
+// MARK: - what a lambda returns
+
+/// `default`, and a tuple with one in it, have no type: another `return`
+/// says what the lambda gives (§12.6.3.13), wherever it stands.
+#[test]
+fn a_return_without_a_type_leaves_the_lambdas_to_the_others() {
+    let around = |body: &str| {
+        format!(
+            "delegate T Func<T>();
+             static class C {{
+                 static T Call<T>(Func<T> f) => f();
+                 static void M(bool b) {{ {body} }}
+             }}"
+        )
+    };
+    for body in [
+        "var t = Call(() => { if (b) return (1, default); var time = 2; return (1, time); }); int n = t.time;",
+        "var t = Call(() => { if (b) return default; return \"a\"; }); string s = t;",
+        "var t = Call(() => { if (b) return (1, null); return (2, \"a\"); }); string s = t.Item2;",
+        "var t = Call(() => { if (b) return (1, (default, 2)); return (3, (\"a\", 4)); }); string s = t.Item2.Item1;",
+        "var t = Call(() => { if (b) return b ? default : null; return \"a\"; }); string s = t;",
+        "var t = Call(() => { try { return default; } catch { return 5L; } }); long n = t;",
+        "Func<object> f = () => { if (b) return default; return \"a\"; };",
+    ] {
+        clean(&around(body));
+    }
+    // With nothing else to go by there is nothing to infer.
+    assert_eq!(
+        errors(&around("Call(() => { return default; });")),
+        ["CS0411"]
+    );
+}
+
+// MARK: - named arguments
+
+/// An argument out of order is kept in a local ahead of the call where it
+/// does something; a constant does nothing, and stays the constant that
+/// reaches a `uint`.
+#[test]
+fn a_constant_out_of_order_still_reaches_a_narrower_parameter() {
+    clean(
+        "class M { public M(uint limit, int other) { } }
+         class C {
+             const int Own = 20;
+             static int I() => 1;
+             C(int a, uint b) { }
+             C() : this(b: Own * 2, a: I()) { }
+             static void F(byte limit, int other) { }
+             static void Run() {
+                 new M(other: 1, limit: Own * 2);
+                 M m = new(other: I(), limit: Own + 1);
+                 F(other: I(), limit: Own * 2);
+             }
+         }",
+    );
+    assert_eq!(
+        errors(
+            "class M { public M(uint limit, int other) { } }
+             class C { static void Run(int v) { new M(other: 1, limit: v); } }"
+        ),
+        ["CS1503"]
+    );
+}
+
+// MARK: - classes that derive from each other
+
+/// Such classes are an error, but one to come back from: each override is
+/// held to what the other one is, round and round.
+#[test]
+fn an_override_in_a_circle_of_classes_ends() {
+    errors(
+        "using System;
+         class X : Y { public override void M<T>() { Func<object> f = C.Make<T>; } }
+         class Y : X { public override void M<T>() { Func<object> f = C.Make<T>; } }
+         class C { public static N Make<N>() => default(N); }",
+    );
+    errors(
+        "class X : Y { public override void M<T>(T a) { M<T>(a); a.ToString(); T b = null; } }
+         class Y : X { public override void M<T>(T a) { M(a); } }",
+    );
+}

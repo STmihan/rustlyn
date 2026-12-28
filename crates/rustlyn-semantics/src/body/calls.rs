@@ -2442,7 +2442,11 @@ impl BodyBinder<'_> {
             // An interpolated string given to a handler is not a string to
             // keep: the handler it is made into, perhaps with the arguments
             // before it, is made where it stands.
+            // A constant that is more than a literal, `Max * 2`, does nothing
+            // either, and in a local it would be one no more: it would not
+            // reach a `uint`.
             if safe_to_reorder(&argument, &self.body.locals)
+                || self.binder.folded(&argument).is_some()
                 || (argument.is_interpolated_string()
                     && handlers.get(slot).copied().unwrap_or(false))
             {

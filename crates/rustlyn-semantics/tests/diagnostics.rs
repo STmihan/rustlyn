@@ -4248,3 +4248,47 @@ class C { X x; }",
     );
     assert_eq!(found, Vec::<String>::new());
 }
+
+/// `[..]` made into an array says which of its elements the array does not
+/// hold, and an overload that does not hold them is not chosen.
+#[test]
+fn an_element_a_collection_does_not_hold_is_an_error() {
+    let codes = |body: &str| -> Vec<String> {
+        let source = format!(
+            "class C {{ static string S() => null; static int I() => 1;
+                 static void X(int[] a) {{ }} static int Y(int[] a) => 1; static string Y(string[] a) => null;
+                 static void M() {{ {body} }} }}"
+        );
+        let compilation = Compilation::create(vec![parse(SourceText::new("Test.cs", &*source))]);
+        compilation
+            .semantic_diagnostics()
+            .into_iter()
+            .map(|entry| entry.diagnostic)
+            .filter(|diagnostic| diagnostic.is_error())
+            .map(|diagnostic| {
+                format!(
+                    "{} {}",
+                    diagnostic.code(),
+                    text_at(&source, diagnostic.span())
+                )
+            })
+            .collect()
+    };
+    assert_eq!(codes("int[] a = [I(), S()];"), ["CS0029 S()"]);
+    assert_eq!(codes("byte[] a = [1, 300];"), ["CS0029 300"]);
+    assert_eq!(codes("X([I(), S()]);"), ["CS0029 S()"]);
+    assert_eq!(codes("int[][] a = [[1], [S()]];"), ["CS0029 S()"]);
+    assert_eq!(
+        codes("string s = Y([S()]); int i = Y([I()]);"),
+        Vec::<String>::new()
+    );
+    assert_eq!(codes("string s = Y([I()]);"), ["CS0029 Y([I()])"]);
+    assert_eq!(
+        codes("byte[] a = [1, 2]; long[] b = [I(), 'c']; string[] c = [null, S(), default];"),
+        Vec::<String>::new()
+    );
+}
+
+fn text_at(source: &str, span: rustlyn_text::TextSpan) -> String {
+    source[span.start() as usize..span.end() as usize].to_string()
+}

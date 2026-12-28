@@ -492,13 +492,10 @@ impl Binder<'_> {
 
     /// Whether a type parameter is constrained to be a struct, by the
     /// `where` it wrote or the one it inherits.
-    fn is_struct_parameter(&self, mut parameter: SymbolId) -> bool {
-        while let Some(overridden) = self.overridden_type_parameter(parameter) {
-            parameter = overridden;
-        }
+    fn is_struct_parameter(&self, parameter: SymbolId) -> bool {
         self.compilation()
             .symbols()
-            .get(parameter)
+            .get(self.first_declared(parameter))
             .as_type_parameter()
             .is_some_and(|detail| detail.value_type || detail.unmanaged)
     }

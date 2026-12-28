@@ -114,29 +114,7 @@ impl BodyBinder<'_> {
             elements: arguments
                 .iter()
                 .map(|argument| match argument.kind {
-                    BoundExpressionKind::UnboundCollection(at) => {
-                        self.collection_types.get(&at).map(|types| {
-                            let constants = self.collection_constants.get(&at);
-                            let kinds = self.collection_kinds.get(&at);
-                            types
-                                .iter()
-                                .enumerate()
-                                .map(|(index, ty)| {
-                                    (
-                                        ty.clone(),
-                                        constants
-                                            .and_then(|constants| constants.get(index))
-                                            .cloned()
-                                            .flatten(),
-                                        kinds
-                                            .and_then(|kinds| kinds.get(index))
-                                            .copied()
-                                            .unwrap_or(ElementKind::Plain),
-                                    )
-                                })
-                                .collect()
-                        })
-                    }
+                    BoundExpressionKind::UnboundCollection(at) => self.noted_elements(at),
                     _ => None,
                 })
                 .collect(),
@@ -217,6 +195,7 @@ impl BodyBinder<'_> {
                     ty: value.ty.clone(),
                     constant: self.binder.folded(value),
                     nested: self.tuple_literal_elements(value),
+                    collection: collection_at(value),
                     interpolated: value.is_interpolated_string().then(|| Interpolated {
                         lone: matches!(value.kind, BoundExpressionKind::InterpolatedString(_)),
                         constant: self.binder.folded(value).is_some(),
@@ -250,8 +229,21 @@ impl BodyBinder<'_> {
 
     /// Whether one element of a tuple literal, or one arm of a `switch`,
     /// reaches a type: by its type, as the constant it is, as a tuple
-    /// literal itself, or as an interpolated string.
+    /// literal itself, or as an interpolated string. A collection expression
+    /// reaches what holds each of its elements.
     fn element_reaches(&self, element: &TupleLiteralElement, wanted: &Type) -> bool {
+        if let Some(at) = element.collection
+            && !wanted.is_error()
+        {
+            let wanted = self
+                .binder
+                .nullable_underlying(wanted)
+                .unwrap_or_else(|| wanted.clone());
+            return self.takes_a_collection(&wanted)
+                && self
+                    .noted_elements(at)
+                    .is_none_or(|noted| self.noted_reach(&noted, &wanted));
+        }
         self.binder.converts_implicitly(&element.ty, wanted)
             || element
                 .constant
@@ -280,6 +272,7 @@ impl BodyBinder<'_> {
                     ty: value.ty.clone(),
                     constant: self.binder.folded(value),
                     nested: self.tuple_literal_elements(value),
+                    collection: collection_at(value),
                     interpolated: value.is_interpolated_string().then(|| Interpolated {
                         lone: matches!(value.kind, BoundExpressionKind::InterpolatedString(_)),
                         constant: self.binder.folded(value).is_some(),
@@ -305,6 +298,27 @@ impl BodyBinder<'_> {
                         .iter()
                         .all(|arm| arm.ty.is_error() || self.element_reaches(arm, parameter))
             })
+    }
+
+    /// Whether a tuple literal with a collection expression in it is one the
+    /// parameter takes: the collection has no type yet, which reaches any.
+    fn tuple_collections_reach(
+        &self,
+        tuples: &[Option<Vec<TupleLiteralElement>>],
+        index: usize,
+        parameter: &Type,
+    ) -> bool {
+        fn holds_one(elements: &[TupleLiteralElement]) -> bool {
+            elements.iter().any(|element| {
+                element.collection.is_some() || element.nested.as_deref().is_some_and(holds_one)
+            })
+        }
+        let Some(Some(elements)) = tuples.get(index) else {
+            return true;
+        };
+        !holds_one(elements)
+            || self.flat_tuple_element_types(parameter).is_none()
+            || self.tuple_literal_reaches(elements, parameter)
     }
 
     /// Whether the argument at `index` is a tuple literal the parameter
@@ -458,9 +472,33 @@ impl BodyBinder<'_> {
             .is_some_and(|constant| self.constant_reaches(constant, argument, parameter))
     }
 
-    /// Whether every branch of a typeless conditional or `switch` argument
-    /// reaches the parameter; true for any other argument.
-    /// Whether every plain element of a collection expression converts to
+    /// What was noted of the elements of the collection expression at `at`.
+    fn noted_elements(&self, at: TextSpan) -> Option<Vec<super::NotedElement>> {
+        let types = self.collection_types.get(&at)?;
+        let constants = self.collection_constants.get(&at);
+        let kinds = self.collection_kinds.get(&at);
+        Some(
+            types
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| {
+                    (
+                        ty.clone(),
+                        constants
+                            .and_then(|constants| constants.get(index))
+                            .cloned()
+                            .flatten(),
+                        kinds
+                            .and_then(|kinds| kinds.get(index))
+                            .copied()
+                            .unwrap_or(ElementKind::Plain),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether every noted element of a collection expression converts to
     /// what the candidate's collection holds: `Join(", ", [1, 2])` is not
     /// the `params string[]` form, whatever else it might be.
     fn elements_reach(
@@ -469,14 +507,24 @@ impl BodyBinder<'_> {
         index: usize,
         parameter: &Type,
     ) -> bool {
-        let Some(Some(types)) = elements.get(index) else {
-            return true;
-        };
-        let Some(element) = self.collection_element(parameter) else {
+        match elements.get(index) {
+            Some(Some(noted)) => self.noted_reach(noted, parameter),
+            _ => true,
+        }
+    }
+
+    fn noted_reach(&self, noted: &[super::NotedElement], collection: &Type) -> bool {
+        let Some(element) = self.held_element(collection) else {
             return true;
         };
         let symbols = self.binder.compilation().symbols();
-        types.iter().all(|(ty, constant, kind)| {
+        noted.iter().all(|(ty, constant, kind)| {
+            if let ElementKind::Collection(at) = kind {
+                return self.takes_a_collection(&element)
+                    && self
+                        .noted_elements(*at)
+                        .is_none_or(|inner| self.noted_reach(&inner, &element));
+            }
             ty.is_error()
                 || (*kind == ElementKind::Interpolated && self.is_handler_type(&element))
                 || (matches!(ty, Type::Null)
@@ -489,6 +537,8 @@ impl BodyBinder<'_> {
         })
     }
 
+    /// Whether every branch of a typeless conditional or `switch` argument
+    /// reaches the parameter; true for any other argument.
     fn branches_reach(
         &self,
         branches: &[Option<Vec<Type>>],
@@ -1765,10 +1815,7 @@ impl BodyBinder<'_> {
             return true;
         };
         // An override says nothing of the constraints it inherits.
-        let mut symbol = *symbol;
-        while let Some(overridden) = self.binder.overridden_type_parameter(symbol) {
-            symbol = overridden;
-        }
+        let symbol = self.binder.first_declared(*symbol);
         let Some(own) = symbols.get(symbol).as_type_parameter() else {
             return true;
         };
@@ -2412,6 +2459,7 @@ impl BodyBinder<'_> {
                             && (!collections.get(index).copied().unwrap_or(false)
                                 || self.takes_a_collection(parameter))
                             && self.elements_reach(elements, index, parameter)
+                            && self.tuple_collections_reach(tuples, index, parameter)
                             && self.branches_reach(branches, index, parameter)
                             && self.address_reaches(addresses, index, parameter)
                             && self.ref_return_fits(
@@ -2479,6 +2527,7 @@ impl BodyBinder<'_> {
                             && (!collections.get(index).copied().unwrap_or(false)
                                 || self.takes_a_collection(parameter))
                             && self.elements_reach(elements, index, parameter)
+                            && self.tuple_collections_reach(tuples, index, parameter)
                             && self.branches_reach(branches, index, parameter)
                             && self.address_reaches(addresses, index, parameter)
                             && (self.natural_fits(natural, lambdas, index, parameter)
@@ -3030,6 +3079,11 @@ impl BodyBinder<'_> {
                 // handler rather than to what is not one.
                 let better = match kind {
                     ElementKind::Spread => self.better_target_type(&first, &second),
+                    ElementKind::Collection(at) => self.better_collection_type(
+                        &first,
+                        &second,
+                        &self.noted_elements(*at).unwrap_or_default(),
+                    ),
                     ElementKind::Interpolated
                         if self.is_handler_type(&first) || self.is_handler_type(&second) =>
                     {
@@ -4044,5 +4098,13 @@ fn written_type_arguments(evidence: &Evidence, index: usize) -> &[Type] {
     match evidence.inference.get(index) {
         Some(InferenceArgument::Group { explicit, .. }) => explicit,
         _ => &[],
+    }
+}
+
+/// Where a value is a collection expression that waits for a target.
+const fn collection_at(value: &BoundExpression) -> Option<TextSpan> {
+    match value.kind {
+        BoundExpressionKind::UnboundCollection(at) => Some(at),
+        _ => None,
     }
 }
