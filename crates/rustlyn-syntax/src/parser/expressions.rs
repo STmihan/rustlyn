@@ -94,7 +94,7 @@ impl Parser {
             match token {
                 SyntaxKind::QuestionToken if min <= Precedence::Conditional => {
                     let question = self.eat_token();
-                    let when_true = self.parse_sub_expression(Precedence::Expression);
+                    let when_true = self.parse_branch_taken();
                     let colon = self.expect(SyntaxKind::ColonToken);
                     open.push([left, question, when_true, colon]);
                     // What follows the colon is a whole expression, which
@@ -511,9 +511,48 @@ impl Parser {
         expression
     }
 
+    /// What stands between the `?` and the `:` of a conditional.
+    ///
+    /// A `?[` in it may have taken that `:` for its own: `a ? b?[c] : d` can
+    /// be read as `b ? [c] : d` with nothing left for `a`. As in Roslyn, the
+    /// branch is read again then with every `?[` an access, and that reading
+    /// stands if it gets to the `:`.
+    fn parse_branch_taken(&mut self) -> GreenElement {
+        let start = self.mark();
+        let asked = self.bracket_conditionals;
+        let branch = self.parse_sub_expression(Precedence::Expression);
+        if self.at(SyntaxKind::ColonToken)
+            || self.only_accesses
+            || self.too_deep
+            || self.bracket_conditionals == asked
+        {
+            return branch;
+        }
+        let first = self.taken_since(start);
+        self.reset(start);
+        self.only_accesses = true;
+        let again = self.parse_sub_expression(Precedence::Expression);
+        self.only_accesses = false;
+        if self.at(SyntaxKind::ColonToken) || self.too_deep {
+            return again;
+        }
+        self.reset(start);
+        self.take_again(&first);
+        branch
+    }
+
     /// Whether the `?` at the cursor opens a conditional expression, told by
     /// whether a `:` follows the branch after it.
     fn question_starts_a_conditional(&mut self) -> bool {
+        if self.only_accesses {
+            return false;
+        }
+        let answer = self.question_has_its_colon();
+        self.bracket_conditionals += usize::from(answer);
+        answer
+    }
+
+    fn question_has_its_colon(&mut self) -> bool {
         let key = (self.index, self.query_depth, self.pattern_precedence);
         if let Some(&known) = self.conditionals.get(&key) {
             return known;

@@ -773,6 +773,22 @@ impl Parser {
 
     /// Splits `IFoo.Bar` into the interface it implements and the member name.
     fn parse_member_name(&mut self) -> (Option<GreenElement>, GreenElement) {
+        let explicit = self.parse_explicit_interface();
+
+        // `IFoo.this[int i]` has no identifier of its own, and neither has
+        // `I<C>.operator +(…)`: the operator is read by the caller.
+        let identifier = if self.at(SyntaxKind::ThisKeyword) {
+            self.eat_token()
+        } else if explicit.is_some() && self.at(SyntaxKind::OperatorKeyword) {
+            Self::missing(SyntaxKind::IdentifierToken)
+        } else {
+            self.expect_identifier()
+        };
+        (explicit, identifier)
+    }
+
+    /// `IFoo<int>.` in front of a member that implements one of its own.
+    fn parse_explicit_interface(&mut self) -> Option<GreenElement> {
         let mut qualifier: Option<GreenElement> = None;
         let mut dot: Option<GreenElement> = None;
 
@@ -809,24 +825,13 @@ impl Parser {
             dot = Some(self.eat_token());
         }
 
-        let explicit = match (qualifier, dot) {
+        match (qualifier, dot) {
             (Some(name), Some(separator)) => Some(node(
                 SyntaxKind::ExplicitInterfaceSpecifier,
                 vec![name, separator],
             )),
             _ => None,
-        };
-
-        // `IFoo.this[int i]` has no identifier of its own, and neither has
-        // `I<C>.operator +(…)`: the operator is read by the caller.
-        let identifier = if self.at(SyntaxKind::ThisKeyword) {
-            self.eat_token()
-        } else if explicit.is_some() && self.at(SyntaxKind::OperatorKeyword) {
-            Self::missing(SyntaxKind::IdentifierToken)
-        } else {
-            self.expect_identifier()
-        };
-        (explicit, identifier)
+        }
     }
 
     fn parse_constructor(
@@ -907,13 +912,9 @@ impl Parser {
         children.extend(modifiers);
         children.push(self.eat_token()); // `implicit` or `explicit`
         // `static explicit IConv<C>.operator int(C c)`: an interface's
-        // conversion implemented explicitly (C# 11).
-        if self.at(SyntaxKind::IdentifierToken) {
-            let (explicit, _) = self.parse_member_name();
-            if let Some(explicit) = explicit {
-                children.push(explicit);
-            }
-        }
+        // conversion implemented explicitly (C# 11). Of `implicit C`, where
+        // `operator` is still to be written, the name is the type.
+        children.extend(self.parse_explicit_interface());
         children.push(self.expect(SyntaxKind::OperatorKeyword));
         if let Some(checked) = self.eat_if(SyntaxKind::CheckedKeyword) {
             children.push(checked);
