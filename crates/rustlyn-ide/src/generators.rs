@@ -534,6 +534,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let user = "[Scellecs.Morpeh.IncludeStash(typeof(Hp))] partial class S { int M() => _hp; }";
         let generation = Generation {

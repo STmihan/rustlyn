@@ -490,7 +490,7 @@ impl Session {
                     let absolute = self.root.join(&index.files().get(file as usize)?.path);
                     self.document(&absolute)
                         .map(|document| document.text().to_owned())
-                        .or_else(|| std::fs::read_to_string(&absolute).ok())
+                        .or_else(|| crate::document::read_source(&absolute).ok())
                 })
                 .clone()
         };

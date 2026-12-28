@@ -854,7 +854,7 @@ impl Session {
         let text = self
             .document(&absolute)
             .map(|document| document.text().to_owned())
-            .or_else(|| std::fs::read_to_string(&absolute).ok())?;
+            .or_else(|| crate::document::read_source(&absolute).ok())?;
 
         let mut start = entry.declaration.name_span.start() as usize;
         if start > text.len() {
@@ -1755,7 +1755,7 @@ impl Session {
         }
         self.document(path)
             .map(|document| document.text().to_owned())
-            .or_else(|| std::fs::read_to_string(path).ok())
+            .or_else(|| crate::document::read_source(path).ok())
     }
 
     /// A place the compiler found, as a location in the editor's units.
@@ -2564,6 +2564,44 @@ mod tests {
             &units[target.character as usize..(target.character + target.length) as usize],
         );
         assert_eq!(found, "Health");
+    }
+
+    /// The offsets of the index are without the mark: a closed file is read
+    /// the same way to count its lines, or a name at the start of one is
+    /// found at the end of the line before.
+    #[test]
+    fn a_byte_order_mark_does_not_move_what_is_found_in_a_closed_file() {
+        let dir = TempDir::new("marked");
+        let text = "namespace Game;\nclass Pawn { public int Health; }\n";
+        let (session, paths) = project(
+            &dir,
+            &[
+                ("Marked.cs", &format!("\u{FEFF}{text}")),
+                (
+                    "Use.cs",
+                    "namespace Game;\nclass Use { void M(Pawn p) { var n = p.Health; } }\n",
+                ),
+            ],
+        );
+        let found = |name: &str| {
+            let results = session
+                .search(name, crate::search::SearchKind::All, 10)
+                .expect("it is indexed");
+            let result = results
+                .iter()
+                .find(|result| !result.is_file && result.name == name)
+                .expect("it is found");
+            (result.location.line, result.location.character)
+        };
+        assert_eq!(found("Pawn"), (1, 6));
+        assert_eq!(found("Health"), (1, 24));
+
+        session.open(&paths[1]).expect("open");
+        let used = std::fs::read_to_string(&paths[1]).expect("read");
+        let offset = used.find("Health").expect("Health") as u32;
+        let definition = session.definition(&paths[1], offset).expect("it resolves");
+        let target = &definition.targets[0];
+        assert_eq!((target.line, target.character), (1, 24));
     }
 
     #[test]

@@ -62,7 +62,9 @@ never replaces one a project names itself by `HintPath` — and the symbols and
 `global using`s the SDK would add for `ImplicitUsings` and `<Using>` (with `Alias`,
 `Static` and `Remove`), including from `Directory.Build.props` and
 `Directory.Build.targets` above an SDK project and what they import through
-`$(MSBuildThisFileDirectory)`. A condition like `'$(TargetFramework)' == '…'` is
+`$(MSBuildThisFileDirectory)`. An SDK project sees the projects its references
+reference too, except through `PrivateAssets` and where it asks for
+`DisableTransitiveProjectReferences`. A condition like `'$(TargetFramework)' == '…'` is
 compared with the project's framework; anything not understood counts as false. A Unity
 project without project files is assembled from the editor it was opened with
 (`Library/EditorInstance.json`), its packages and plugins. All of this takes
@@ -89,11 +91,11 @@ language is C# 9. Package scripts from `Library/PackageCache` are compiled for t
 assemblies Unity built; test assemblies without an `.rsp` are not.
 
 It is all one compilation, but each assembly sees only what it references: other
-projects; `internal` members of references only through `[InternalsVisibleTo]` (the
-assembly name compared case-insensitively, as in .NET, without triggering false `CS0433`
-ambiguities in assemblies that cannot see the internal type); of two DLLs with the same
-type, the one in its `.rsp` (Burst carries its own copy of Cecil next to the shared
-one). A
+projects; `internal` members of references only through `[InternalsVisibleTo]`, in a
+source or as an item of the project file (the assembly name compared case-insensitively,
+as in .NET, without triggering false `CS0433` ambiguities in assemblies that cannot see
+the internal type); of two DLLs with the same type, the one in its `.rsp` (Burst carries
+its own copy of Cecil next to the shared one). A
 type with the same name in two projects is not a duplicate. Unity's built copy of an
 assembly (`Library/ScriptAssemblies/*.dll`) that is compiled here from source is not
 treated as a reference. Warnings follow `-warn:`/`-nowarn:` from the `.rsp` or the

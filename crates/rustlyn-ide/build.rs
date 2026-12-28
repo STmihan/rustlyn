@@ -23,8 +23,10 @@ fn main() {
         .map(Path::to_path_buf);
 
     let mut files = Vec::new();
+    let mut root = manifest.clone();
     match &crates {
         Some(crates) if crates.file_name().is_some_and(|name| name == "crates") => {
+            root = workspace.clone().unwrap_or_else(|| crates.clone());
             for entry in read_dir(crates) {
                 let source = entry.join("src");
                 if source.is_dir() {
@@ -55,10 +57,16 @@ fn main() {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     };
+    // Named from the workspace, and without what a checkout makes of the
+    // separators and of the ends of lines: the same source is the same
+    // program wherever it was built.
     for file in &files {
-        let relative = file.strip_prefix(&manifest).unwrap_or(file);
-        feed(relative.to_string_lossy().as_bytes());
-        feed(&std::fs::read(file).unwrap_or_default());
+        let relative = file.strip_prefix(&root).unwrap_or(file);
+        feed(relative.to_string_lossy().replace('\\', "/").as_bytes());
+        let text = std::fs::read(file).unwrap_or_default();
+        for line in text.split(|&byte| byte == b'\r') {
+            feed(line);
+        }
     }
     feed(
         std::env::var("CARGO_PKG_VERSION")

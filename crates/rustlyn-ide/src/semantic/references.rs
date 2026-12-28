@@ -1864,6 +1864,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
 
         let built = Semantic::build(
@@ -1972,6 +1973,7 @@ mod tests {
             assembly_metadata: Vec::new(),
             assembly_warnings: Vec::new(),
             assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
         };
         let texts = files
             .iter()
