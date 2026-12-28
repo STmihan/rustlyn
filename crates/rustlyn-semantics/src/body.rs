@@ -185,9 +185,9 @@ pub struct BodyBinder<'a> {
     /// How many lambdas are being bound only to see what they return, one
     /// inside another: what such a binding reports is thrown away.
     probing: usize,
-    /// How many elements of collection expressions are being bound only to
-    /// see what type they have, one inside another.
-    elements_asked: usize,
+    /// What an element of a collection expression says of itself, by its span
+    /// and the locals around it (see `element_evidence`).
+    element_types: HashMap<(TextSpan, u64, u64), Option<creation::ElementType>>,
     /// Whether the call being resolved has one candidate to choose among, so
     /// that inferred type arguments breaking its constraints are an error to
     /// report on the call and not a reason to find no method at all.
@@ -716,7 +716,7 @@ impl<'a> BodyBinder<'a> {
             answers_read: std::cell::Cell::new(usize::MAX),
             recover_lambdas: false,
             probing: 0,
-            elements_asked: 0,
+            element_types: HashMap::new(),
             lenient_constraints: std::cell::Cell::new(false),
             lambda_guesses: HashMap::new(),
             local_references: Vec::new(),

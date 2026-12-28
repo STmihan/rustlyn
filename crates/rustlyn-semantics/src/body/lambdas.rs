@@ -2060,7 +2060,7 @@ impl BodyBinder<'_> {
 
     /// Two independent 64-bit hashes of every local as it stands: its
     /// name, type, place and how it is held.
-    fn locals_fingerprint(&self) -> (u64, u64) {
+    pub(super) fn locals_fingerprint(&self) -> (u64, u64) {
         use std::hash::{Hash, Hasher};
         let mut first = std::collections::hash_map::DefaultHasher::new();
         let mut second = std::collections::hash_map::DefaultHasher::new();

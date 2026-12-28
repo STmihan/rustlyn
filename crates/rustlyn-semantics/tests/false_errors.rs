@@ -1128,3 +1128,33 @@ fn an_override_in_a_circle_of_classes_ends() {
          class Y : X { public override void M<T>(T a) { M(a); } }",
     );
 }
+
+// MARK: - collections in collections
+
+/// Each element is bound to see what type it has and again to be made, and
+/// what is inside it is not asked anew for each level around it.
+#[test]
+fn calls_with_collections_inside_each_other_are_bound_in_time() {
+    let around = |open: &str, close: &str| {
+        format!(
+            "using System; using System.Collections.Generic;
+             class C {{
+                 static string S() => null;
+                 static string X(List<int> a) => null; static string X(List<string> a) => null;
+                 static string T((int, List<int>) a) => null; static string T((int, List<string>) a) => null;
+                 static string F(Func<List<int>> f) => null; static string F(Func<List<string>> f) => null;
+                 static void M() {{ var s = {}S(){}; }}
+             }}",
+            open.repeat(24),
+            close.repeat(24)
+        )
+    };
+    for (open, close) in [
+        ("X([", "])"),
+        ("X([null, S() + ", "])"),
+        ("T((1, [", "]))"),
+        ("F(() => [", "])"),
+    ] {
+        clean(&around(open, close));
+    }
+}

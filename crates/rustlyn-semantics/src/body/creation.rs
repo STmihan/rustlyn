@@ -56,6 +56,7 @@ impl BodyBinder<'_> {
         // 1]` reaches a `byte[]` though an `int` does not.
         let mut constants = Vec::new();
         let mut kinds = Vec::new();
+        let mut locals = None;
         for element in node.children().filter(|child| {
             matches!(
                 child.kind(),
@@ -65,7 +66,7 @@ impl BodyBinder<'_> {
             let expression = element
                 .children()
                 .find(|child| child.kind().is_expression())?;
-            let evidence = self.element_evidence(&expression)?;
+            let evidence = self.element_evidence(&expression, &mut locals)?;
             // A spread gives what walking it gives (§12.8.24).
             if element.kind() == SyntaxKind::SpreadElement {
                 let Evidenced::Typed(spread, ..) = evidence else {
@@ -107,7 +108,17 @@ impl BodyBinder<'_> {
 
     /// What one element says about the element type, if it can be asked
     /// without a target: `None` for one that cannot be asked.
-    fn element_evidence(&mut self, expression: &SyntaxNode) -> Option<Evidenced> {
+    ///
+    /// The answer is kept, as [`Self::probe_lambda`] keeps its own. The
+    /// element is bound once to be asked and once to be made, and so is a
+    /// collection inside it, each time: `X([X([X([…` would take twice as long
+    /// with each level. `locals` is the fingerprint of the locals around the
+    /// collection, taken when an element first needs it.
+    fn element_evidence(
+        &mut self,
+        expression: &SyntaxNode,
+        locals: &mut Option<(u64, u64)>,
+    ) -> Option<Evidenced> {
         match expression.kind() {
             SyntaxKind::DefaultLiteralExpression => return Some(Evidenced::Nothing),
             SyntaxKind::CollectionExpression => {
@@ -116,21 +127,41 @@ impl BodyBinder<'_> {
                 self.keep_evidence(expression.span(), evidence);
                 return Some(Evidenced::Nested(inner));
             }
-            _ if is_plain_element(expression) => {}
-            // A collection in an element of a collection is asked again for
-            // each one around it: past a few there is no telling.
-            _ if self.elements_asked >= 6 => return None,
+            _ if is_plain_element(expression) => {
+                let (ty, constant, kind) = self.element_type(expression)?;
+                return Some(Evidenced::Typed(ty, constant, kind));
+            }
             _ => {}
         }
+        let (first, second) = *locals.get_or_insert_with(|| self.locals_fingerprint());
+        let key = (expression.span(), first, second);
+        let found = match self.element_types.get(&key) {
+            Some(found) => found.clone(),
+            None => {
+                let depth = self.lambda_answers.borrow().len();
+                let outer = self.answers_read.replace(usize::MAX);
+                let found = self.element_type(expression);
+                let read = self.answers_read.get();
+                self.answers_read.set(outer.min(read));
+                if read >= depth {
+                    self.element_types.insert(key, found.clone());
+                }
+                found
+            }
+        };
+        let (ty, constant, kind) = found?;
+        Some(Evidenced::Typed(ty, constant, kind))
+    }
+
+    /// The type an element has on its own, what it folds to and its kind.
+    fn element_type(&mut self, expression: &SyntaxNode) -> Option<ElementType> {
         // Bound again once the target is known, so nothing said here is
         // kept: not a diagnostic, not a local, and not a type it had no way
         // to have.
         let floor = self.speculation_floor();
-        self.elements_asked += 1;
         self.probing += 1;
         let bound = self.bind_expression(expression);
         self.probing -= 1;
-        self.elements_asked -= 1;
         self.unwind_speculation(floor);
         // `null` is of no type and says which ones it is not.
         if !matches!(bound.ty, Type::Null)
@@ -144,7 +175,7 @@ impl BodyBinder<'_> {
         } else {
             ElementKind::Plain
         };
-        Some(Evidenced::Typed(bound.ty, constant, kind))
+        Some((bound.ty, constant, kind))
     }
 
     /// What `{ X = 1, Y = 2 }` or `{ 1, 2 }` does to the object just made.
@@ -2484,6 +2515,10 @@ type CollectionEvidence = (
     Vec<Option<ConstantValue>>,
     Vec<ElementKind>,
 );
+
+/// The type an element of a collection expression has on its own, what it
+/// folds to where it is a constant, and its kind.
+pub(super) type ElementType = (Type, Option<ConstantValue>, ElementKind);
 
 /// What an element of a collection expression says about the element type.
 enum Evidenced {
