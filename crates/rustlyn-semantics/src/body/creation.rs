@@ -2251,8 +2251,11 @@ impl BodyBinder<'_> {
                     // `new[] { 1, null }`: each value has to be one of them.
                     for (element, node) in elements.iter().zip(&written) {
                         if !has_its_own_type(element) {
+                            let before = self.body.diagnostics.len();
                             self.check_assignable(node, element, &best);
-                            self.check_function(element, &best);
+                            if self.body.diagnostics.len() == before {
+                                self.check_function(element, &best);
+                            }
                         }
                     }
                     best
@@ -2308,6 +2311,7 @@ impl BodyBinder<'_> {
                         } else if super::own_type::waits_for_a_type(&bound) {
                             self.as_array_index(bound)
                         } else {
+                            self.check_index(&bound);
                             bound
                         }
                     })

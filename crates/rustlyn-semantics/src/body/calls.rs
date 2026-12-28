@@ -1688,7 +1688,8 @@ impl BodyBinder<'_> {
                 arguments[index] = made;
                 continue;
             }
-            if !self.reaches_by_branches(&arguments[index], wanted)
+            if (self.is_uncalled(&arguments[index], wanted)
+                || !self.reaches_by_branches(&arguments[index], wanted))
                 && let Some(shown) = self.described(&arguments[index])
             {
                 let at = arguments[index].span;

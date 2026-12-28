@@ -446,6 +446,15 @@ impl BodyBinder<'_> {
         span: TextSpan,
     ) -> BoundExpression {
         names.resize(indices.len(), None);
+        if matches!(receiver.kind, BoundExpressionKind::MethodGroup { .. }) {
+            self.report(ErrorCode::ErrBadIndexLHS, span, &["method group"]);
+            return BoundExpression::error(span);
+        }
+        if matches!(receiver.ty, Type::Array { .. }) {
+            for index in &indices {
+                self.check_index(index);
+            }
+        }
         // `a[^1]` and `a[1..3]` are not indexing by an `Index` or a `Range`
         // unless the type says it can be: everything else is counted, and the
         // language turns the one into the other. The receiver is evaluated

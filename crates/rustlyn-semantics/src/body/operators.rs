@@ -1252,6 +1252,9 @@ impl BodyBinder<'_> {
         let (Some(left), Some(right)) = (left, right) else {
             return BoundExpression::error(span);
         };
+        if self.refuses_methods(operator, operator_token_text(operator), &left, &right, span) {
+            return BoundExpression::error(span);
+        }
         let (left, right) = match self.operands_with_types(operator, left, right, span) {
             Some(operands) => operands,
             None => return BoundExpression::error(span),
@@ -1271,6 +1274,112 @@ impl BodyBinder<'_> {
             return compared;
         }
         self.bind_binary_on(operator, left, right, span)
+    }
+
+    /// Reports a unary operator on a method named without a call (CS0023),
+    /// and says whether it was one.
+    pub(super) fn refuses_a_method(
+        &mut self,
+        operator: &str,
+        operand: &BoundExpression,
+        span: TextSpan,
+    ) -> bool {
+        let refused = matches!(operand.kind, BoundExpressionKind::MethodGroup { .. });
+        if refused {
+            self.report(ErrorCode::ErrBadUnaryOp, span, &[operator, "method group"]);
+        }
+        refused
+    }
+
+    /// Reports an operator no overload of which takes a method named without
+    /// a call (CS0019), `list.Any && ready`, and says whether it was one.
+    /// Beside a delegate the method is one too, and where the other operand
+    /// is wrong in itself that has been said.
+    pub(super) fn refuses_methods(
+        &mut self,
+        operator: BinaryOperator,
+        text: &str,
+        left: &BoundExpression,
+        right: &BoundExpression,
+        span: TextSpan,
+    ) -> bool {
+        let method =
+            |value: &BoundExpression| matches!(value.kind, BoundExpressionKind::MethodGroup { .. });
+        if !method(left) && !method(right) {
+            return false;
+        }
+        let takes_it = |this: &Self, other: &BoundExpression| {
+            this.is_function_target(&other.ty)
+                || matches!(other.ty, Type::Dynamic)
+                || this.takes_a_function_type(&other.ty, false)
+        };
+        // `"text" + Method` takes the method as the `object` it is by itself
+        // (C# 10).
+        if operator == BinaryOperator::Add {
+            let (one, other) = if method(left) {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if self.binder.special_of(&other.ty) == Some(SpecialType::String)
+                && self
+                    .language_version()
+                    .at_least(rustlyn_syntax::LanguageVersion::CSharp10)
+                && self.natural_function_type(one).is_some()
+            {
+                return false;
+            }
+        }
+        // A type may declare an operator that takes a delegate, `query >>
+        // Map`: of a number, a `bool` and a `string` it is known that none
+        // does.
+        let may_take_it = |this: &Self, other: &BoundExpression| {
+            let ty = this
+                .binder
+                .nullable_underlying(&other.ty)
+                .unwrap_or_else(|| other.ty.clone());
+            !method(other)
+                && !matches!(ty, Type::Null)
+                && !typeless(other)
+                && this.binder.enum_underlying(&ty).is_none()
+                && this.binder.special_of(&ty).is_none()
+        };
+        if !matches!(
+            operator,
+            BinaryOperator::Coalesce | BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr
+        ) && (may_take_it(self, left) || may_take_it(self, right))
+        {
+            return false;
+        }
+        let fits = match operator {
+            BinaryOperator::Coalesce => method(right) && takes_it(self, left),
+            // Two of them, and one and `null`, are looked at as what they
+            // are on their own.
+            BinaryOperator::Equality | BinaryOperator::Inequality => {
+                let plain = |value: &BoundExpression| {
+                    method(value) || matches!(value.ty, Type::Null) || typeless(value)
+                };
+                (plain(left) && plain(right)) || takes_it(self, left) || takes_it(self, right)
+            }
+            BinaryOperator::Add | BinaryOperator::Subtract => {
+                (method(left) && method(right)) || takes_it(self, left) || takes_it(self, right)
+            }
+            _ => false,
+        };
+        if fits {
+            return false;
+        }
+        // `Make<int> = 1` is read as a comparison with an `int`, and is wrong
+        // before it is that.
+        let a_type =
+            |value: &BoundExpression| matches!(value.kind, BoundExpressionKind::TypeExpression(_));
+        if !a_type(left)
+            && !a_type(right)
+            && let Some((left, right)) = self.described(left).zip(self.described(right))
+        {
+            self.report(ErrorCode::ErrBadBinaryOps, span, &[text, &left, &right]);
+        }
+        true
     }
 
     /// The operands of `operator`, given types where they wait for one:

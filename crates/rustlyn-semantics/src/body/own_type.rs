@@ -287,8 +287,13 @@ impl BodyBinder<'_> {
                 .last()
                 .zip(parameters.last())
                 .is_some_and(|(argument, parameter)| {
-                    // A lambda has no type yet, and is never the collection.
-                    !matches!(argument.kind, BoundExpressionKind::UnboundLambda(_))
+                    // A lambda or a method has no type yet, and is never the
+                    // collection.
+                    !matches!(
+                        argument.kind,
+                        BoundExpressionKind::UnboundLambda(_)
+                            | BoundExpressionKind::MethodGroup { .. }
+                    )
                         // `flag ? null : 1` is the array only if all it may
                         // be is one.
                         && self
@@ -354,7 +359,11 @@ impl BodyBinder<'_> {
     ) -> bool {
         if !arguments.iter().any(|argument| {
             waits_for_a_type(argument)
-                || matches!(argument.kind, BoundExpressionKind::UnboundCollection(_))
+                || matches!(
+                    argument.kind,
+                    BoundExpressionKind::MethodGroup { .. }
+                        | BoundExpressionKind::UnboundCollection(_)
+                )
         }) {
             return false;
         }
@@ -382,7 +391,8 @@ impl BodyBinder<'_> {
                         return true;
                     }
                 }
-                if !self.reaches_by_branches(argument, wanted)
+                if (self.is_uncalled(argument, wanted)
+                    || !self.reaches_by_branches(argument, wanted))
                     && let Some(shown) = self.described(argument)
                 {
                     let position = (index + 1).to_string();
@@ -545,5 +555,6 @@ const fn is_a_conversion_error(code: ErrorCode) -> bool {
             | ErrorCode::ErrValueCantBeNull
             | ErrorCode::ErrTypeVarCantBeNull
             | ErrorCode::ErrBadRetType
+            | ErrorCode::ErrMethGrpToNonDel
     )
 }
