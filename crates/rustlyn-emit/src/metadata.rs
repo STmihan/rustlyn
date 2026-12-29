@@ -629,7 +629,11 @@ impl Metadata {
     /// assembly sees more than before, and what Unity serializes — public
     /// fields and `[SerializeField]` ones — is the same. A private virtual
     /// method, an explicit interface implementation, is left as it is.
-    pub(crate) fn widen_for_patches(&mut self, unity_owned: &std::collections::HashSet<u32>) {
+    pub(crate) fn widen_for_patches(
+        &mut self,
+        unity_owned: &std::collections::HashSet<u32>,
+        of_burst: &std::collections::HashSet<u32>,
+    ) {
         const ACCESS: u16 = 0x0007;
         let widened = |access: u16| match access {
             1 => 3,     // private -> assembly
@@ -643,7 +647,9 @@ impl Metadata {
         // writing, nor from an instance field of what Unity serializes — a
         // Unity object, a `[Serializable]` type: an editor reloading keeps
         // the fields of its objects, read back expecting the ones it wrote,
-        // and a build without `initonly` there has fields csc's has not.
+        // and a build without `initonly` there has fields csc's has not. Nor
+        // from a static field that Burst reads, which it takes for a constant
+        // (see `hot::burst`).
         // `literal` stays.
         const INIT_ONLY: u16 = 0x0020;
         const STATIC: u16 = 0x0010;
@@ -672,7 +678,7 @@ impl Metadata {
                 && (field.flags & ACCESS == PUBLIC
                     || unity_owned.contains(&row)
                     || serializable_owned.contains(&row));
-            if !serialized {
+            if !serialized && !of_burst.contains(&row) {
                 field.flags &= !INIT_ONLY;
             }
             field.flags = (field.flags & !ACCESS) | widened(field.flags & ACCESS);

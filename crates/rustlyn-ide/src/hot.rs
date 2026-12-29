@@ -23,8 +23,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
-use rustlyn_emit::hot::{PATCH_ACCESS, Session as Patches, TAIL_SUPPORT, Tails};
-use rustlyn_semantics::{Compilation, Trees};
+use rustlyn_emit::hot::{PATCH_ACCESS, Session as Patches, TAIL_SUPPORT, Tails, tree_named};
+use rustlyn_semantics::Compilation;
 use rustlyn_syntax::{ParseOptions, SyntaxTree, parse_with};
 use rustlyn_text::SourceText;
 
@@ -219,7 +219,16 @@ pub fn in_assembly_csharp(project: &Path, path: &Path) -> bool {
     }) {
         return false;
     }
-    if folders.iter().any(|folder| *folder == "Editor") {
+    // Unity imports nothing from a hidden folder, nor from one like `Samples~`.
+    let ignored = |name: &std::ffi::OsStr| {
+        let name = name.to_string_lossy();
+        name.starts_with('.') || name.ends_with('~')
+    };
+    if folders
+        .iter()
+        .any(|folder| *folder == "Editor" || ignored(folder))
+        || path.file_name().is_some_and(ignored)
+    {
         return false;
     }
     let mut folder = path.parent();
@@ -423,15 +432,19 @@ fn disagreeing(one: &[String], other: &[String]) -> HashSet<String> {
         .collect()
 }
 
-/// The file named `name` among `trees`, found by the names alone: a large
-/// compilation lets its trees go, and asking each for its name would parse
-/// the project, file after file, at every save.
-fn named(trees: &Trees, name: &str) -> Option<usize> {
-    (0..trees.len()).find(|&index| {
-        trees
-            .source(index)
-            .is_some_and(|source| source.name() == name)
-    })
+/// `path` as the first of `compilations` that has the file names it, and as
+/// it is where none does: a patch is worked out by the names of the trees,
+/// and whoever saved the file may write its path another way.
+fn spelled(path: &Path, compilations: [&Compilation; 2]) -> String {
+    let given = path.display().to_string();
+    compilations
+        .iter()
+        .find_map(|compilation| {
+            let trees = compilation.trees();
+            let source = trees.source(tree_named(trees, &given)?)?;
+            Some(source.name().to_string())
+        })
+        .unwrap_or(given)
 }
 
 /// The IDE's trees of `base` by file name, for [`build_whole`] to take
@@ -635,10 +648,12 @@ impl Hot {
             .map(|path| project.join(path))
             .collect();
         let mut patches = patches;
+        let trees = base.compilation().trees();
         patches.set_assembly_files(
-            members
-                .iter()
-                .map(|path| path.display().to_string())
+            (0..trees.len())
+                .filter_map(|index| trees.source(index))
+                .filter(|source| members.contains(Path::new(source.name())))
+                .map(|source| source.name().to_string())
                 .collect(),
         );
         Ok(Self {
@@ -670,7 +685,7 @@ impl Hot {
     pub fn base_text(&self, path: &Path) -> Option<String> {
         let name = path.display().to_string();
         let trees = self.base.compilation().trees();
-        let source = trees.source(named(trees, &name)?)?;
+        let source = trees.source(tree_named(trees, &name)?)?;
         Some(source.text().to_string())
     }
 
@@ -712,7 +727,7 @@ impl Hot {
     fn read_otherwise(&self, current: &Semantic, paths: &[String]) -> Option<String> {
         let trees = current.compilation().trees();
         for path in paths {
-            let Some(tree) = named(trees, path).and_then(|index| trees.get(index)) else {
+            let Some(tree) = tree_named(trees, path).and_then(|index| trees.get(index)) else {
                 continue;
             };
             let disagree = disagreeing(tree.defined(), &self.response.defines);
@@ -738,6 +753,7 @@ impl Hot {
         saved: &[PathBuf],
         generated: &[String],
     ) -> Answer {
+        let compilations = [current.compilation(), self.base.compilation()];
         // A file added since the editor's build is Assembly-CSharp's where
         // Unity would put it there.
         for path in saved {
@@ -746,21 +762,33 @@ impl Hot {
                 && in_assembly_csharp(&self.project, path)
             {
                 self.members.insert(path.clone());
-                self.patches.add_assembly_file(path.display().to_string());
+                self.patches.add_assembly_file(spelled(path, compilations));
             }
         }
         if saved.iter().all(|path| !self.members.contains(path)) {
             return Answer::Outside;
         }
+        // A file of the assembly that is not there to compare is no file
+        // without a change.
+        if let Some(missing) = saved.iter().find(|path| {
+            self.members.contains(*path)
+                && path.exists()
+                && tree_named(current.compilation().trees(), &path.display().to_string()).is_none()
+        }) {
+            return Answer::Reload(format!(
+                "{} is not among the files compiled: a whole build carries it",
+                missing.display()
+            ));
+        }
         let mut paths: Vec<String> = saved
             .iter()
-            .map(|path| path.display().to_string())
+            .map(|path| spelled(path, compilations))
             .collect();
         paths.extend(
             generated
                 .iter()
                 .filter(|path| !path.starts_with('-'))
-                .cloned(),
+                .map(|path| spelled(Path::new(path), compilations)),
         );
         if let Some(why) = rustlyn_emit::hot::broken(current.compilation(), &paths) {
             return Answer::Broken(why);
@@ -845,13 +873,58 @@ mod tests {
                 .count()
         };
         let before = parsed();
-        let found = named(trees, "79.cs").expect("it is there");
+        let found = tree_named(trees, "79.cs").expect("it is there");
         assert_eq!(
             trees.source(found).map(|source| source.text()),
             Some("class C79 { }")
         );
-        assert_eq!(named(trees, "80.cs"), None);
+        assert_eq!(tree_named(trees, "80.cs"), None);
         assert_eq!(parsed(), before);
+    }
+
+    /// The project's root joined to a path in it has separators of both
+    /// kinds on Windows, and a save says the path with one.
+    #[test]
+    fn a_saved_file_is_named_as_its_tree_is() {
+        let root = Path::new(if cfg!(windows) { "C:/game" } else { "/game" });
+        let named = root.join("Assets/A.cs").display().to_string();
+        let compilation = Compilation::parse_with_references(
+            vec![SourceText::new(named.clone(), "class A { }")],
+            &ParseOptions::default(),
+            &[],
+        );
+        let empty = Compilation::parse_with_references(Vec::new(), &ParseOptions::default(), &[]);
+        let mut said = vec![format!("{}/Assets/A.cs", root.display())];
+        if cfg!(windows) {
+            said.push(r"C:\game\Assets\A.cs".to_string());
+        }
+        for path in said {
+            assert_eq!(spelled(Path::new(&path), [&empty, &compilation]), named);
+        }
+        let other = root.join("Assets/AA.cs");
+        assert_eq!(
+            spelled(&other, [&empty, &compilation]),
+            other.display().to_string()
+        );
+    }
+
+    #[test]
+    fn a_folder_unity_ignores_is_not_in_the_assembly() {
+        let project = Path::new("/game");
+        for (path, compiled) in [
+            ("Assets/Scripts/A.cs", true),
+            ("Assets/Launcher~/A.cs", false),
+            ("Assets/Game/Launcher~/In/A.cs", false),
+            ("Assets/.hidden/A.cs", false),
+            ("Assets/Scripts/.A.cs", false),
+            ("Assets/Scripts/Editor/A.cs", false),
+        ] {
+            assert_eq!(
+                in_assembly_csharp(project, &project.join(path)),
+                compiled,
+                "{path}"
+            );
+        }
     }
 
     #[test]

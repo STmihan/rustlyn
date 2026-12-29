@@ -9226,6 +9226,11 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 self.emit_statement(declaration)?;
                 continue;
             };
+            if self.is_string(&value.ty) && !self.string_gives_its_reference() {
+                let pinned = self.emit_fixed_string(value, *local)?;
+                pins.push((pinned, true));
+                continue;
+            }
             let element_sig = self.emitter.sig_type(element)?;
             let pinned = self.locals.len() as u16;
             self.locals
@@ -9233,7 +9238,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     element_sig,
                 )))));
             self.local_types.push(Type::Error);
-            pins.push(pinned);
+            pins.push((pinned, false));
 
             let done = self.stream.label();
             let nothing = self.stream.label();
@@ -9255,13 +9260,70 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // collector to move what it pointed at. A body that always returns
         // has no way out to unpin on.
         if self.stream.end_reachable() {
-            for pinned in pins {
-                self.stream.emit(Instruction::LoadInt32(0));
-                self.stream.emit(Instruction::ConvertU);
+            for (pinned, object) in pins {
+                if object {
+                    self.stream.emit(Instruction::LoadNull);
+                } else {
+                    self.stream.emit(Instruction::LoadInt32(0));
+                    self.stream.emit(Instruction::ConvertU);
+                }
                 self.stream.emit(Instruction::StoreLocal(pinned));
             }
         }
         Ok(())
+    }
+
+    /// Whether `string` has the `GetPinnableReference` that .NET Core added:
+    /// .NET Standard and Unity's .NET Framework do not.
+    fn string_gives_its_reference(&self) -> bool {
+        let compilation = self.emitter.compilation;
+        compilation
+            .type_by_metadata_name("System.String")
+            .is_none_or(|string| {
+                !compilation
+                    .symbols()
+                    .lookup(string, "GetPinnableReference")
+                    .is_empty()
+            })
+    }
+
+    /// `fixed (char* p = text)` where `string` does not give the reference:
+    /// the string itself is pinned, and its characters are
+    /// `RuntimeHelpers.OffsetToStringData` after its start, as `csc` has it.
+    fn emit_fixed_string(
+        &mut self,
+        value: &BoundExpression,
+        pointer: LocalId,
+    ) -> Result<u16, EmitError> {
+        let pinned = self.locals.len() as u16;
+        self.locals
+            .push(SigType::Pinned(Box::new(SigType::Primitive(
+                ElementType::String,
+            ))));
+        self.local_types.push(Type::Error);
+        self.emit_expression(value, true)?;
+        self.stream.emit(Instruction::StoreLocal(pinned));
+        self.begin_store(pointer);
+        self.stream.emit(Instruction::LoadLocal(pinned));
+        self.stream.emit(Instruction::ConvertI);
+        self.end_store(pointer);
+        let done = self.stream.label();
+        self.load_local(pointer);
+        self.stream.emit(Instruction::BranchIfFalse(done));
+        self.begin_store(pointer);
+        self.load_local(pointer);
+        let offset = self.emitter.framework_member(
+            "System.Runtime.CompilerServices.RuntimeHelpers",
+            "get_OffsetToStringData",
+            false,
+            &SigType::Primitive(ElementType::I4),
+            &[],
+        );
+        self.stream.call_effect(Instruction::Call(offset), 0, 1);
+        self.stream.emit(Instruction::Add);
+        self.end_store(pointer);
+        self.stream.mark(done);
+        Ok(pinned)
     }
 
     /// Pins what one `fixed` declaration names into `pinned`, branching to

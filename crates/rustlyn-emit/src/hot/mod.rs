@@ -18,6 +18,7 @@ macro_rules! trace {
     };
 }
 
+pub(crate) mod burst;
 pub(crate) mod diff;
 pub(crate) mod patch;
 pub(crate) mod tails;
@@ -677,24 +678,41 @@ pub fn broken(compilation: &Compilation, paths: &[String]) -> Option<String> {
 }
 
 /// The tree read from `path`: by its name as listed, or else by the file it
-/// names — which asks the file system about every tree, so it comes second.
+/// names — which asks the file system about every file of that name, so it
+/// comes second.
 pub fn find_tree(compilation: &Compilation, path: &str) -> Option<usize> {
     let trees = compilation.trees();
-    let named = |index: usize, wanted: &dyn Fn(&str) -> bool| {
-        trees
-            .source(index)
-            .is_some_and(|source| wanted(source.name()))
-    };
-    (0..trees.len())
-        .find(|&index| named(index, &|name| name == path))
-        .or_else(|| {
-            let given = std::fs::canonicalize(path).ok()?;
-            (0..trees.len()).find(|&index| {
-                named(index, &|name| {
-                    std::fs::canonicalize(name).is_ok_and(|listed| listed == given)
-                })
+    tree_named(trees, path).or_else(|| {
+        let given = std::fs::canonicalize(path).ok()?;
+        let file = given.file_name()?.to_ascii_lowercase();
+        (0..trees.len()).find(|&index| {
+            trees.source(index).is_some_and(|source| {
+                let name = Path::new(source.name());
+                name.file_name()
+                    .is_some_and(|name| name.to_ascii_lowercase() == file)
+                    && std::fs::canonicalize(name).is_ok_and(|listed| listed == given)
             })
         })
+    })
+}
+
+/// The tree whose name is `path`, by the names alone: a large compilation
+/// lets its trees go, and asking each for its name would parse the project.
+///
+/// Names are compared as paths. On Windows `C:/game\Assets/A.cs`, as a root
+/// joined to a path in it is written, is `C:/game/Assets/A.cs` of whoever
+/// saved the file.
+#[must_use]
+pub fn tree_named(trees: &rustlyn_semantics::Trees, path: &str) -> Option<usize> {
+    let name = |index: usize| trees.source(index).map(rustlyn_text::SourceText::name);
+    if let Some(found) = (0..trees.len()).find(|&index| name(index) == Some(path)) {
+        return Some(found);
+    }
+    let path = Path::new(path);
+    let file = path.file_name()?.to_str()?;
+    (0..trees.len()).find(|&index| {
+        name(index).is_some_and(|name| name.ends_with(file) && Path::new(name) == path)
+    })
 }
 
 /// Writes the assembly beside its place and moves it there, so that a

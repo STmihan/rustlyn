@@ -51,8 +51,8 @@ references.Add(built);
 if (args.Length > 5)
     sources = File.ReadAllLines(args[5]).Select(line => line.Trim()).Where(line => line.EndsWith(".cs")).ToList();
 // What the generators wrote is theirs to write again, not something they read.
-var generatedRoot = Path.GetFullPath(output);
-sources = sources.Where(path => File.Exists(path) && !Path.GetFullPath(path).StartsWith(generatedRoot)).ToList();
+var outputFolder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(output)) + Path.DirectorySeparatorChar;
+sources = sources.Where(path => File.Exists(path) && !Path.GetFullPath(path).StartsWith(outputFolder)).ToList();
 
 var parseOptions = new CSharpParseOptions(LanguageVersion.CSharp9, preprocessorSymbols: defines);
 var metadata = references.AsParallel().Select(path => (MetadataReference)MetadataReference.CreateFromFile(path)).ToList();
@@ -61,8 +61,7 @@ SyntaxTree Parse(string path) =>
     CSharpSyntaxTree.ParseText(SourceText.From(new MemoryStream(File.ReadAllBytes(path)), Encoding.UTF8), parseOptions, path);
 // What the generators wrote is not a source of the types it is about: the
 // output folder by where it is, and `/gen/` as the daemon has named it.
-var outputFolder = Path.GetFullPath(output).TrimEnd('/') + "/";
-bool Written(string path) => path.Contains("/gen/") || Path.GetFullPath(path, root).StartsWith(outputFolder);
+bool Written(string path) => path.Replace('\\', '/').Contains("/gen/") || Path.GetFullPath(path, root).StartsWith(outputFolder);
 var contextFiles = sources.AsParallel().Where(path => context.IsMatch(File.ReadAllText(path))).ToList();
 var contextTrees = contextFiles.Select(Parse).ToList();
 
@@ -111,10 +110,13 @@ static string Stem(string file)
     var underscore = name.LastIndexOf('_');
     return underscore > 0 ? name.Substring(0, underscore + 1) : name;
 }
+// The folder is as the file system spells it: a path put together here and one
+// it listed differ in their separators on Windows.
+static (string folder, string stem) KeyOf(string file) => (Path.GetDirectoryName(Path.GetFullPath(file)), Stem(file));
 var existing = new Dictionary<(string folder, string stem), List<string>>();
 foreach (var file in Directory.EnumerateFiles(output, "*.cs", SearchOption.AllDirectories))
 {
-    var key = (Path.GetDirectoryName(file), Stem(file));
+    var key = KeyOf(file);
     if (!existing.TryGetValue(key, out var list)) existing[key] = list = new List<string>();
     list.Add(file);
 }
@@ -169,7 +171,7 @@ List<(string target, string text, bool changed)> Generate(string path)
             if (!own.Any(name => hint.StartsWith(name + ".") || hint.StartsWith(name + "_")))
                 continue;
             var text = source.SourceText.ToString();
-            var key = (folder, Stem(source.HintName));
+            var key = KeyOf(Path.Combine(folder, source.HintName));
             string target = null;
             if (existing.TryGetValue(key, out var candidates))
             {
@@ -222,7 +224,7 @@ while ((line = Console.ReadLine()) != null)
             existing.Clear();
             foreach (var file in Directory.EnumerateFiles(output, "*.cs", SearchOption.AllDirectories))
             {
-                var key = (Path.GetDirectoryName(file), Stem(file));
+                var key = KeyOf(file);
                 if (!existing.TryGetValue(key, out var list)) existing[key] = list = new List<string>();
                 list.Add(file);
             }
@@ -276,7 +278,7 @@ while ((line = Console.ReadLine()) != null)
             }
             Directory.CreateDirectory(Path.GetDirectoryName(target));
             File.WriteAllText(target, text, new UTF8Encoding(false));
-            var key = (Path.GetDirectoryName(target), Stem(target));
+            var key = KeyOf(target);
             if (!existing.TryGetValue(key, out var list)) existing[key] = list = new List<string>();
             if (!list.Contains(target)) list.Add(target);
             written.Add(target);

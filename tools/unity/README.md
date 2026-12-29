@@ -100,8 +100,9 @@ process (edits of every kind in a row on a running editor; all about
 
 Also patched, each checked on a running editor: a static field's changed
 initializer and a changed static constructor, run once more when the patch
-is applied (the editor's build keeps `initonly` only on a public instance
-field, which serializers read, and on the instance fields of a Unity object or
+is applied (the editor's build keeps `initonly` only on a static field a
+Burst job reads, whose value is in the job's native code and takes a reload,
+on a public instance field, which serializers read, and on the instance fields of a Unity object or
 a `[Serializable]` type: an editor reloading writes what its objects hold and
 reads it back expecting the fields it wrote, and a build whose readonly
 fields are not readonly has fields csc's has not — "The file 'MemoryStream'

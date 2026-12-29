@@ -458,11 +458,7 @@ fn field_assignments(
 fn declarations(compilation: &Compilation, path: &str) -> BTreeMap<String, Declaration> {
     let mut found = BTreeMap::new();
     let trees = compilation.trees();
-    let Some(index) = (0..trees.len()).find(|&index| {
-        trees
-            .source(index)
-            .is_some_and(|source| source.name() == path)
-    }) else {
+    let Some(index) = super::tree_named(trees, path) else {
         return found;
     };
     let Some(tree) = trees.get(index) else {

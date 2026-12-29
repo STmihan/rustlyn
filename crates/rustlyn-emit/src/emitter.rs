@@ -1114,7 +1114,12 @@ fn incremental_here<'a>(
     emitter.write_rows(&plans, &bodies)?;
     if options.widen_for_patches {
         let unity_owned = emitter.unity_object_fields();
-        emitter.metadata.widen_for_patches(&unity_owned);
+        let of_burst: std::collections::HashSet<u32> = crate::hot::burst::fields_read(compilation)
+            .iter()
+            .filter_map(|field| emitter.fields.get(field))
+            .map(|token| token.0 & 0x00FF_FFFF)
+            .collect();
+        emitter.metadata.widen_for_patches(&unity_owned, &of_burst);
     }
     free_beside(std::mem::take(&mut emitter.bodies));
 
