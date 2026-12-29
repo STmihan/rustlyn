@@ -1319,8 +1319,7 @@ impl Emitter<'_> {
         self.display_generics = inherited.clone();
         for (number, parameter) in inherited.iter().enumerate() {
             let name = self.compilation.symbols().get(*parameter).name.clone();
-            let flags = crate::emitter::generic_param_flags(self.compilation.symbols(), *parameter)
-                & !0x0003u16;
+            let flags = crate::emitter::generic_param_flags(&self.binder, *parameter) & !0x0003u16;
             self.metadata
                 .add_generic_param(number as u16, flags, generic_owner, &name);
             let written = self.write_constraints(generic_owner, number as u16, *parameter);

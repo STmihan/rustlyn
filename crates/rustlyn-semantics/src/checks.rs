@@ -2191,8 +2191,9 @@ impl<'a> Checker<'a> {
         // `void IShape.Draw()`: an explicit implementation, in the type, in
         // a base, or in an interface that gives it a body. The interface is
         // told by its name, or — `Type.Method` where `using Type =
-        // Interface;` — by what the name resolves to.
-        let explicit = |owner: SymbolId| {
+        // Interface;` — by what the name resolves to. One that takes
+        // something else, as `T?` without `where T : class` does, is none.
+        let explicit = |owner: SymbolId, owner_frame: &Frame| {
             symbols.get(owner).members.iter().any(|candidate| {
                 let found = symbols.get(*candidate);
                 found.kind == wanted.kind
@@ -2205,10 +2206,23 @@ impl<'a> Checker<'a> {
                                     .and_then(|ty| ty.symbol())
                                     == Some(interface))
                     })
+                    && (found.kind != SymbolKind::Method
+                        || self.same_parameters(*candidate, owner_frame, member, frame)
+                            != Some(false)
+                        // `I<T>.M` where this is the `M` of an `I`: whether a
+                        // compiled `I<T>` implements that one itself is not
+                        // to be seen.
+                        || self
+                            .binder
+                            .explicit_interface(*candidate)
+                            .and_then(|ty| ty.symbol())
+                            .is_none_or(|named| {
+                                named != interface && self.compilation.is_from_metadata(named)
+                            }))
             })
         };
-        if levels.iter().any(|(level, _)| explicit(*level))
-            || interfaces.iter().any(|(other, _)| explicit(*other))
+        if levels.iter().any(|(level, own)| explicit(*level, own))
+            || interfaces.iter().any(|(other, own)| explicit(*other, own))
         {
             return Implementation::Found;
         }

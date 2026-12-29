@@ -500,7 +500,7 @@ impl Emitter<'_> {
         self.display_generics = class.parameters.clone();
         for (number, parameter) in class.parameters.iter().enumerate() {
             let name = self.compilation.symbols().get(*parameter).name.clone();
-            let flags = generic_param_flags(self.compilation.symbols(), *parameter) & !0x0003u16;
+            let flags = generic_param_flags(&self.binder, *parameter) & !0x0003u16;
             self.metadata
                 .add_generic_param(number as u16, flags, owner, &name);
             self.write_constraints(owner, number as u16, *parameter)?;

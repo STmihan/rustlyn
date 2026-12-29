@@ -103,6 +103,10 @@ impl BodyBinder<'_> {
                     _ => None,
                 })
                 .collect(),
+            branch_tuples: arguments
+                .iter()
+                .map(|argument| self.branch_tuples(argument))
+                .collect(),
             functions: arguments
                 .iter()
                 .map(|argument| self.branch_functions(argument))
@@ -321,6 +325,43 @@ impl BodyBinder<'_> {
             || self.tuple_literal_reaches(elements, parameter)
     }
 
+    /// The tuple literals among the branches of a conditional or a `switch`
+    /// that waits for a type.
+    fn branch_tuples(&self, argument: &BoundExpression) -> Vec<Option<Vec<TupleLiteralElement>>> {
+        let (BoundExpressionKind::UnboundConditional(at) | BoundExpressionKind::UnboundSwitch(at)) =
+            argument.kind
+        else {
+            return Vec::new();
+        };
+        let Some(held) = self.held_branches.get(&at) else {
+            return Vec::new();
+        };
+        held.value
+            .branches()
+            .flat_map(|branch| {
+                if waits_for_a_type(branch) {
+                    self.branch_tuples(branch)
+                } else {
+                    vec![self.tuple_literal_elements(branch)]
+                }
+            })
+            .filter(Option::is_some)
+            .collect()
+    }
+
+    /// The same as [`Self::tuple_collections_reach`] of each tuple literal
+    /// among the branches of the argument at `index`.
+    fn branch_tuples_reach(
+        &self,
+        tuples: &[Vec<Option<Vec<TupleLiteralElement>>>],
+        index: usize,
+        parameter: &Type,
+    ) -> bool {
+        tuples.get(index).is_none_or(|tuples| {
+            (0..tuples.len()).all(|at| self.tuple_collections_reach(tuples, at, parameter))
+        })
+    }
+
     /// Whether the argument at `index` is a tuple literal the parameter
     /// takes.
     fn tuple_at(
@@ -511,6 +552,19 @@ impl BodyBinder<'_> {
             Some(Some(noted)) => self.noted_reach(noted, parameter),
             _ => true,
         }
+    }
+
+    /// Whether a collection expression given to a `params` parameter is one
+    /// element of it: `[1, 2]` for a `params List<int>[]` is the list.
+    pub(super) fn is_one_element(&self, argument: &BoundExpression, parameter: &Type) -> bool {
+        collection_at(argument)
+            .and_then(|at| self.noted_elements(at))
+            .is_some_and(|noted| {
+                !self.noted_reach(&noted, parameter)
+                    && self.held_element(parameter).is_some_and(|element| {
+                        self.takes_a_collection(&element) && self.noted_reach(&noted, &element)
+                    })
+            })
     }
 
     fn noted_reach(&self, noted: &[super::NotedElement], collection: &Type) -> bool {
@@ -2258,6 +2312,7 @@ impl BodyBinder<'_> {
             collections,
             elements,
             branches,
+            branch_tuples,
             functions,
             extension,
             natural,
@@ -2460,6 +2515,7 @@ impl BodyBinder<'_> {
                                 || self.takes_a_collection(parameter))
                             && self.elements_reach(elements, index, parameter)
                             && self.tuple_collections_reach(tuples, index, parameter)
+                            && self.branch_tuples_reach(branch_tuples, index, parameter)
                             && self.branches_reach(branches, index, parameter)
                             && self.address_reaches(addresses, index, parameter)
                             && self.ref_return_fits(
@@ -2528,6 +2584,7 @@ impl BodyBinder<'_> {
                                 || self.takes_a_collection(parameter))
                             && self.elements_reach(elements, index, parameter)
                             && self.tuple_collections_reach(tuples, index, parameter)
+                            && self.branch_tuples_reach(branch_tuples, index, parameter)
                             && self.branches_reach(branches, index, parameter)
                             && self.address_reaches(addresses, index, parameter)
                             && (self.natural_fits(natural, lambdas, index, parameter)

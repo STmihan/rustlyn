@@ -358,6 +358,7 @@ impl Compilation {
             tree_ranks,
             adopted: Vec::new(),
             base_types: crate::compilation::SymbolCache::new(metadata_floor),
+            overridden_parameters: crate::compilation::SymbolCache::new(metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
             extension_members: HashMap::new(),

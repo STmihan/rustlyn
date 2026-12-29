@@ -9585,7 +9585,7 @@ class P
         MyC y = [..sp];
         Console.WriteLine(y);
         dynamic d = new List<int> { 1 };
-        MyC z = [..d];
+        MyC z = [..(List<int>)d];
         Console.WriteLine(z);
         Bag<object> x = new() { 1 };
         Bag<int> e = [];
@@ -33811,5 +33811,315 @@ E(1),,E(5)
 2
 3
 ",
+    );
+}
+
+/// In an override and an explicit implementation `T?` is a `Nullable<T>` where
+/// the method they stand for says `where T : struct`, though they do not say
+/// it, and the assembly restates the constraints: without them the runtime
+/// refuses the type. The output is that of `csc`.
+#[test]
+fn a_constraint_is_that_of_the_method_overridden() {
+    check(
+        "inherited_struct_constraints",
+        r#"using System; using System.Collections.Generic; using System.Threading.Tasks;
+interface I { void M<T>(T t) where T : struct; IEnumerable<T?> It<T>(T? t) where T : struct; Task<T?> As<T>(T? t) where T : struct; void Un<T>(T t) where T : unmanaged; }
+class X : I {
+  void I.M<T>(T t) { T? n = t; Action a = () => { n = null; Console.WriteLine(n.HasValue); }; a(); Console.WriteLine(n is null); Console.WriteLine(t is T); T z = new T(); Console.WriteLine(z); }
+  IEnumerable<T?> I.It<T>(T? t) { yield return t; yield return null; }
+  async Task<T?> I.As<T>(T? t) { await Task.Yield(); return t; }
+  void I.Un<T>(T t) { unsafe { T* p = &t; Console.WriteLine(*p); Console.WriteLine(sizeof(T)); } }
+}
+abstract class A { public abstract void M<T>(T t) where T : struct; public abstract IEnumerable<T?> It<T>(T? t) where T : struct; public abstract Task<T?> As<T>(T? t) where T : struct; public abstract void Un<T>(T t) where T : unmanaged; public virtual string Over<T>(T? t) where T : struct => "A struct"; public virtual string Over<T>(T? t) where T : class => "A class"; public virtual string K<T>(T t) where T : class, IDisposable, new() => "k"; }
+class B : A {
+  public override void M<U>(U t) { U? n = t; Action a = () => { n = null; Console.WriteLine(n.HasValue); }; a(); Console.WriteLine(n is null); static U? L(U? q) => q; Console.WriteLine(L(t)); Func<U?, U> g = static q => q.Value; Console.WriteLine(g(t)); }
+  public override IEnumerable<T?> It<T>(T? t) { yield return t; yield return null; }
+  public override async Task<T?> As<T>(T? t) { await Task.Yield(); return t; }
+  public override unsafe void Un<T>(T t) { T* p = &t; Console.WriteLine(*p); }
+  public override string Over<T>(T? t) => "B struct"; public override string Over<T>(T? t) where T : class => "B class";
+  public override string K<V>(V t) { using (var v = new V()) return "K" + (v == null); }
+}
+class C : B { public override void M<T>(T t) { T? n = null; Console.WriteLine(n ?? t); Func<T?> f = () => n; Console.WriteLine(f() == null); } public override string Over<T>(T? t) => "C struct" + (t is null); public override string Over<T>(T? t) where T : class => "C class"; public override string K<V>(V t) => base.K(t) + "C"; }
+class D : IDisposable { public void Dispose() { } }
+class P { static void Main() {
+  void Try(Action a) { try { a(); } catch (Exception e) { Console.WriteLine(e.GetType() + e.Message); } }
+  Try(() => { I i = new X(); i.M(3); foreach (var x in i.It<int>(4)) Console.WriteLine(x); Console.WriteLine(i.As<int>(4).Result); i.Un(5L); });
+  foreach (var make in new Func<A>[] { () => new B(), () => new C() }) Try(() => { A i = make(); i.M(3); foreach (var x in i.It<int>(4)) Console.WriteLine(x); Console.WriteLine(i.As<int>(4).Result); i.Un(5L); Console.WriteLine(i.Over<int>(null) + i.Over("s") + i.K(new D())); });
+  Try(() => { foreach (var t in new[] { typeof(X), typeof(B), typeof(C) }) foreach (var m in t.GetMethods((System.Reflection.BindingFlags)62)) if (m.IsGenericMethod && !m.Name.Contains("<")) foreach (var g in m.GetGenericArguments()) Show(t + "." + m, g); });
+  static void Show(string s, Type g) { Console.WriteLine(s + " " + g.Name + " " + g.GenericParameterAttributes + " " + string.Join(",", (object[])g.GetGenericParameterConstraints()) + " " + g.CustomAttributes.ToString().Length); }
+} }
+"#,
+        r#"False
+True
+True
+0
+4
+
+4
+5
+8
+False
+True
+3
+3
+4
+
+4
+5
+B structB classKFalse
+3
+True
+4
+
+4
+5
+C structTrueC classKFalseC
+X.Void I.M[T](T) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+X.System.Collections.Generic.IEnumerable`1[System.Nullable`1[T]] I.It[T](System.Nullable`1[T]) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+X.System.Threading.Tasks.Task`1[System.Nullable`1[T]] I.As[T](System.Nullable`1[T]) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+X.Void I.Un[T](T) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 90
+B.Void M[U](U) U NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+B.System.Collections.Generic.IEnumerable`1[System.Nullable`1[T]] It[T](System.Nullable`1[T]) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+B.System.Threading.Tasks.Task`1[System.Nullable`1[T]] As[T](System.Nullable`1[T]) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+B.Void Un[T](T) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 90
+B.System.String Over[T](System.Nullable`1[T]) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+B.System.String Over[T](T) T ReferenceTypeConstraint  39
+B.System.String K[V](V) V ReferenceTypeConstraint, DefaultConstructorConstraint System.IDisposable 39
+C.Void M[T](T) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+C.System.String Over[T](System.Nullable`1[T]) T NotNullableValueTypeConstraint, DefaultConstructorConstraint System.ValueType 39
+C.System.String Over[T](T) T ReferenceTypeConstraint  39
+C.System.String K[V](V) V ReferenceTypeConstraint, DefaultConstructorConstraint System.IDisposable 39
+"#,
+    );
+}
+
+/// What an explicit implementation says is found among overloads by its
+/// parameters.
+#[test]
+fn an_explicit_implementation_has_the_constraints_of_the_interface() {
+    check(
+        "explicit_struct_constraints",
+        r#"using System;
+interface I { void M<T>(T t) where T : struct; T? N<T>(T? t) where T : struct; T? O<T>(T? t) where T : class; T? Q<T>(T? t); }
+class X : I {
+  void I.M<T>(T t) { T? n = null; Console.WriteLine(n.HasValue); n = t; Console.WriteLine(n.Value); object o = n; Console.WriteLine(o); }
+  T? I.N<T>(T? t) { Console.WriteLine(t.HasValue); T? k = t; Func<T?> f = () => k; return f(); }
+  T? I.O<T>(T? t) where T : class { Console.WriteLine(t == null); return t; }
+  T? I.Q<T>(T? t) where T : default { Console.WriteLine(t == null); return t; }
+}
+abstract class A { public abstract void M<T>(T t) where T : struct; public abstract T? N<T>(T? t) where T : struct; }
+class B : A {
+  public override void M<T>(T t) { T? n = t; Console.WriteLine(n); T?[] a = { n, null }; Console.WriteLine(a.Length); Console.WriteLine(typeof(T?)); Console.WriteLine(a is Array); }
+  public override T? N<T>(T? t) { T? L(T? x) => x ?? default(T); return L(t); }
+}
+class Bn<U> { public virtual void M<T>(T t) where T : struct { } }
+class Cn : Bn<string> { public override void M<T>(T t) { T? n = t; Console.WriteLine(n is null); if (n is T v) Console.WriteLine(v); } }
+class P { static void Main() {
+  foreach (Action a in new Action[] {
+   () => ((I)new X()).M(3), () => Console.WriteLine(((I)new X()).N<int>(4)), () => ((I)new X()).O("s"), () => ((I)new X()).Q(5),
+   () => new B().M(DayOfWeek.Friday), () => Console.WriteLine(new B().N<int>(null)), () => new Cn().M(7) })
+   try { a(); } catch (Exception e) { Console.WriteLine(e.GetType()); }
+} }
+"#,
+        r#"False
+3
+3
+True
+4
+False
+False
+Friday
+2
+System.Nullable`1[System.DayOfWeek]
+True
+0
+False
+7
+"#,
+    );
+}
+
+/// `x.E += h(ref x)` on a `T` subscribes on what `x` was before the handler
+/// was worked out where that is a class, and on `x` itself where it is a
+/// struct, as a call does. The output is that of `csc`.
+#[test]
+fn an_event_of_a_type_parameter_is_of_the_receiver_as_it_was() {
+    check(
+        "event_receivers",
+        r#"using System;
+interface I { event Action E; int this[int i] { get; set; } int V { get; set; } void Go(Action a); }
+class C : I { public string N; public C(string n) { N = n; } public event Action E { add { Console.WriteLine("add " + N); } remove { Console.WriteLine("remove " + N); } } public int this[int i] { get => 1; set => Console.WriteLine("set " + N); } public int V { get { Console.WriteLine("get " + N); return 1; } set => Console.WriteLine("v " + N + value); } public void Go(Action a) => Console.WriteLine("go " + N); }
+struct S : I { public string N; public S(string n) { N = n; } public event Action E { add { N += "+"; Console.WriteLine("add " + N); } remove { Console.WriteLine("remove " + N); } } public int this[int i] { get => 1; set => Console.WriteLine("set " + N); } public int V { get { Console.WriteLine("get " + N); return 1; } set => Console.WriteLine("v " + N + value); } public void Go(Action a) => Console.WriteLine("go " + N); }
+class P {
+  static Action Swap<T>(ref T x, T y) { x = y; return () => { }; } static int SwapI<T>(ref T x, T y) { x = y; return 0; }
+  static void T1<T>(T x, T y) where T : I { x.E += Swap(ref x, y); }
+  static void T2<T>(T x, T y) where T : class, I { x.E -= Swap(ref x, y); }
+  static void T3<T>(T x, T y) where T : I { x.V = SwapI(ref x, y); }
+  static void T4<T>(T x, T y) where T : I { x[SwapI(ref x, y)] = 1; }
+  static void T5<T>(T x, T y) where T : I { x.V += SwapI(ref x, y); }
+  static void T6<T>(T x, T y) where T : I { x.Go(Swap(ref x, y)); }
+  static void T7<T>(ref T x, T y) where T : I { x.E += Swap(ref x, y); }
+  static void T8<T>(T[] x, T y) where T : I { x[0].E += Swap(ref x[0], y); }
+  static void T9<T>(T x) where T : I { x.E += () => { }; }
+  static async System.Threading.Tasks.Task T10<T>(T x, T y) where T : I { x.E += await System.Threading.Tasks.Task.FromResult(Swap(ref x, y)); }
+  static void T11<T>(T x, T y) where T : I { x.E += Swap(ref x, y); Action a = () => x.E -= Swap(ref x, y); a(); }
+  static void T12(S x, S y) { x.E += Swap(ref x, y); Console.WriteLine(x.N); }
+  static void T13(C x, C y) { x.E += Swap(ref x, y); }
+  static void All<T>(T a, T b) where T : I { T1(a, b); T3(a, b); T4(a, b); T5(a, b); T6(a, b); var c = a; T7(ref c, b); T8(new[] { a }, b); T9(a); T10(a, b).Wait(); T11(a, b); }
+  static void Main() { All(new C("old"), new C("new")); T2(new C("old"), new C("new")); All(new S("old"), new S("new")); T12(new S("old"), new S("new")); T13(new C("old"), new C("new")); }
+}
+"#,
+        r#"add old
+v old0
+set old
+get old
+v old1
+go old
+add old
+add old
+add old
+add old
+add old
+remove new
+remove old
+add new+
+v new0
+set new
+get old
+v new1
+go new
+add new+
+add new+
+add old+
+add new+
+add new+
+remove new
+add new+
+new+
+add old
+"#,
+    );
+}
+
+/// Tuples with a collection, a lambda or a `null` in them have no type, and a
+/// conditional or a `switch` of them waits for one. The output is that of
+/// `csc`.
+#[test]
+fn branches_that_are_tuples_without_a_type_wait_for_one() {
+    check(
+        "typeless_tuple_branches",
+        r#"using System; using System.Collections.Generic;
+class P {
+  static void F((string, int[]) p) => Console.WriteLine("F " + p.Item1 + p.Item2?.Length);
+  static void G((string, List<int>) p) => Console.WriteLine("G ints"); static void G((string, List<string>) p) => Console.WriteLine("G strings");
+  static void H((string, (int[], object)) p) => Console.WriteLine("H " + p.Item2.Item1.Length);
+  static void J((int, Func<int, int>) p) => Console.WriteLine("J " + p.Item2(p.Item1));
+  static void K(string s, (string, int[])? p) => Console.WriteLine("K " + p.HasValue);
+  static string S() => "s"; static int I() => 1;
+  static (string, int[]) R(bool q) => q switch { true => ("r", [1]), _ => ("b", []) };
+  static void Main() {
+    bool q = Environment.TickCount != 0; object o = 5;
+    F(q switch { true => ("a", [1]), _ => ("b", [2]) });
+    F(q ? ("a", [1]) : ("b", [2, 3]));
+    H(q switch { true => ("a", ([1], null)), _ => ("b", ([2], 1)) });
+    H(q ? ("a", ([1], null)) : ("b", ([2], 1)));
+    (string, int[]) t = q switch { true => ("a", [1, 2]), _ => ("b", [2]) }; F(t);
+    F(q switch { true => q switch { true => ("n", []), _ => ("m", [1]) }, _ => ("b", [2]) });
+    F(q ? q ? ("n", []) : ("m", [1]) : ("b", [2]));
+    F(q switch { true => ("a", null), _ => ("b", [2]) });
+    G(q switch { true => ("a", [S()]), _ => ("b", [S()]) });
+    G(q ? ("a", [I()]) : ("b", [I()]));
+    J(q switch { true => (1, x => x + 1), _ => (2, x => x * 2) });
+    J(q ? (1, x => x + 1) : (2, x => x * 2));
+    K("", q switch { true => ("a", [1]), _ => ("b", [2]) });
+    K("", q switch { true => ("a", [1]), _ => null });
+    F(o switch { int n => ("i", [n, n, n]), string s => (s, [s.Length]), _ => throw new Exception() });
+    F(q switch { true => ("a", null), _ => ("b", null) }); F(q ? ("a", null) : ("b", null)); F(q switch { true => ("a", null), _ => t });
+    F(R(q)); F(q switch { true => t, _ => ("b", [2]) }); F(q ? ("z", [2]) : t);
+    var l = new List<(string, int[])> { q switch { true => ("a", [1]), _ => ("b", [2]) } }; F(l[0]);
+    (string, int[])[] arr = [q ? ("a", [1]) : ("b", [2, 3])]; F(arr[0]);
+    Func<(string, int[])> f = () => q switch { true => ("fn", [1]), _ => ("b", [2]) }; F(f());
+  }
+}
+"#,
+        r#"F a1
+F a1
+H 1
+H 1
+F a2
+F n0
+F n0
+F a
+G strings
+G ints
+J 2
+J 2
+K True
+K True
+F i3
+F a
+F a
+F a
+F r1
+F a2
+F z1
+F a1
+F a1
+F fn1
+"#,
+    );
+}
+
+/// What a spread gives is converted to what the collection holds. The output
+/// is that of `csc`.
+#[test]
+fn a_spread_gives_what_walking_it_gives() {
+    check(
+        "spread_elements",
+        r#"using System; using System.Collections; using System.Collections.Generic; using System.Collections.Immutable; using System.Linq;
+struct M { public static implicit operator M(int i) => new M(); public static implicit operator int(M i) => 7; }
+class Own : IEnumerable<string> { public IEnumerator<int> GetEnumerator() { yield return 1; } IEnumerator<string> IEnumerable<string>.GetEnumerator() => null; IEnumerator IEnumerable.GetEnumerator() => null; }
+class Bag : IEnumerable<int> { List<int> l = new(); public void Add(int i) => l.Add(i); public void Add(string s) => l.Add(s.Length); public IEnumerator<int> GetEnumerator() => l.GetEnumerator(); IEnumerator IEnumerable.GetEnumerator() => null; }
+static class Ext { public static IEnumerator<int> GetEnumerator(this DateTime d) { yield return 3; } }
+class P {
+  static void Show<T>(IEnumerable<T> t) => Console.WriteLine(typeof(T) + ": " + string.Join(",", t));
+  static void G<T>(IEnumerable<T> t) where T : struct { List<T> l = [.. t]; List<T?> n = [.. t, null]; object[] o = [.. t]; Show(l); Show(n); Show(o); }
+  static void H<T, C>(C t) where C : IEnumerable<T> { List<T> l = [.. t]; Show(l); }
+  static void Main() {
+    Show((long[])[.. new[] { 1 }]); Show((List<M>)[.. new[] { 1, 2 }]); Show((int[])[.. new M[2]]); Show((List<int>)[.. new Own()]);
+    Show((List<object>)[.. new[] { 1 }, "a", .. "bc", null]); G(new[] { 1, 2 }); H<int, int[]>([1, 2]); Bag bag = [.. new[] { 1 }, 5]; Show(bag);
+    Show((int[])[.. DateTime.Now]); Show((ImmutableArray<object>)[.. new[] { "x" }]); Show((HashSet<IComparable>)[.. new[] { "x" }, 1]);
+    dynamic d = new[] { 1, 2 }; Show((int[])[.. new dynamic[] { 4 }]); Show((List<Func<int>>)[.. new Func<int>[1]]);
+    Span<int> s = [1, 2]; Show((int[])[.. s, 3]); ReadOnlySpan<char> r = "ab"; Show((List<int>)[.. r]); Show((List<(long, object)>)[.. new[] { (1, "a") }]);
+    Show((int?[])[.. new[] { 1 }, null]); Show((List<IEnumerable<object>>)[.. new[] { new[] { "q" } }]); Show((byte[])[1, .. new byte[1], 255]); Show((object[])[.. new ArrayList { 1, "x" }]);
+    int[,] m = { { 1, 2 } }; Show((int[])[.. m]); Show((string[])[.. from x in new[] { 1 } select x + "!"]);
+  }
+}
+"#,
+        r#"System.Int64: 1
+M: M,M
+System.Int32: 7,7
+System.Int32: 1
+System.Object: 1,a,b,c,
+System.Int32: 1,2
+System.Nullable`1[System.Int32]: 1,2,
+System.Object: 1,2
+System.Int32: 1,2
+System.Int32: 1,5
+System.Int32: 3
+System.Object: x
+System.IComparable: x,1
+System.Int32: 4
+System.Func`1[System.Int32]: 
+System.Int32: 1,2,3
+System.Int32: 97,98
+System.ValueTuple`2[System.Int64,System.Object]: (1, a)
+System.Nullable`1[System.Int32]: 1,
+System.Collections.Generic.IEnumerable`1[System.Object]: System.String[]
+System.Byte: 1,0,255
+System.Object: 1,x
+System.Int32: 1,2
+System.String: 1!
+"#,
     );
 }

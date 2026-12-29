@@ -360,6 +360,7 @@ impl Compilation {
             tree_ranks: self.tree_ranks.clone(),
             adopted: self.adopted.clone(),
             base_types: SymbolCache::new(self.metadata_floor),
+            overridden_parameters: SymbolCache::new(self.metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: self.extensions.clone(),
             extension_members: self.extension_members.clone(),

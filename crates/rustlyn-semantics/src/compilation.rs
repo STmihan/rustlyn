@@ -120,6 +120,10 @@ pub struct Compilation {
     ///
     /// [`Binder`]: crate::Binder
     pub(crate) base_types: SymbolCache<Vec<Type>>,
+    /// For a type parameter of a method, the one it stands in for in the
+    /// method that is overridden or implemented (see
+    /// `Binder::overridden_type_parameter`).
+    pub(crate) overridden_parameters: SymbolCache<Option<SymbolId>>,
     /// The types whose base types are being worked out right now, which is how
     /// `class A : A` stops instead of recursing.
     ///
@@ -547,6 +551,7 @@ impl Compilation {
             tree_ranks: Vec::new(),
             adopted: Vec::new(),
             base_types: SymbolCache::new(metadata_floor),
+            overridden_parameters: SymbolCache::new(metadata_floor),
             resolving: Mutex::new(HashSet::new()),
             extensions: HashMap::new(),
             extension_members: HashMap::new(),

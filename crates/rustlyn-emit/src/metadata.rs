@@ -347,9 +347,9 @@ impl Metadata {
             strings: Heap::new(),
             user_strings: Heap::new(),
             blobs: Heap::new(),
-            // A module identifier has to be *a* GUID; it does not have to be a
-            // fresh one, and a fixed value makes the output reproducible.
-            guid: *b"rustlyn-module\0\0",
+            // Of the image as a whole, and written into it once it is there
+            // (see `pe::write`).
+            guid: [0; 16],
             module_name: 0,
             type_refs: Vec::new(),
             type_defs: Vec::new(),
@@ -1025,6 +1025,24 @@ impl Metadata {
             .iter()
             .find(|(number, _)| *number == table)
             .map_or(0, |(_, rows)| *rows)
+    }
+
+    /// Where the module identifier is in a root [`Self::write`] made.
+    pub(crate) fn module_identifier_at(root: &[u8]) -> Option<usize> {
+        let word = |at: usize| -> Option<usize> {
+            let bytes = root.get(at..at + 4)?;
+            Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
+        };
+        // After the version string, two bytes of flags and the count.
+        let mut at = 16 + word(12)? + 4;
+        while let Some(name) = root.get(at + 8..) {
+            let length = name.iter().position(|&byte| byte == 0)?;
+            if &name[..length] == b"#GUID" {
+                return word(at);
+            }
+            at += 8 + align4(length + 1);
+        }
+        None
     }
 
     /// Serialises the whole metadata root: the header, the stream headers and

@@ -6,7 +6,9 @@ use rustlyn_syntax::{LanguageVersion, SyntaxKind, SyntaxNode, TokenValue};
 use rustlyn_text::TextSpan;
 
 use super::own_type::HeldValue;
-use super::{BodyBinder, binary_operator, compound_operator, identifier_text, typeless};
+use super::{
+    BodyBinder, binary_operator, compound_operator, holds_a_waiting, identifier_text, typeless,
+};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundAwaiting, BoundExpression, BoundExpressionKind, BoundPattern, BoundPatternKind,
@@ -216,8 +218,12 @@ impl BodyBinder<'_> {
                 }
             },
         };
-        // `(1, null)` has no type either, and two of them no more.
-        if holds_a_null(&ty) {
+        // `(1, null)` and `(1, [2])` have no type either, and two of them no
+        // more.
+        if holds_a_null(&ty)
+            || (contains_error(&ty)
+                && (holds_a_waiting(&consequence) || holds_a_waiting(&alternative)))
+        {
             return self.waiting_conditional(span, condition, consequence, alternative);
         }
         // A method group has no type of its own and no syntax that says so:
@@ -350,7 +356,7 @@ impl BodyBinder<'_> {
             }
             // Neither has a type, unless what is wrong was reported.
             (true, true) => {
-                return (!holds_a_typeless(consequence) && !holds_a_typeless(alternative))
+                return (!holds_a_waiting(consequence) && !holds_a_waiting(alternative))
                     .then(|| first.clone());
             }
             (false, false) => {}
@@ -2420,12 +2426,6 @@ fn lacks_a_type(value: &BoundExpression) -> bool {
     typeless(value) || value.ty.is_error() && branches_of(value).any(lacks_a_type)
 }
 
-/// Whether a value is a tuple with an element that has no type of its own.
-fn holds_a_typeless(value: &BoundExpression) -> bool {
-    matches!(&value.kind, BoundExpressionKind::TupleCreation(elements)
-        if elements.iter().any(|element| typeless(element) || holds_a_typeless(element)))
-}
-
 /// Whether a value is a method group, or has one among its branches.
 fn holds_a_group(value: &BoundExpression) -> bool {
     matches!(value.kind, BoundExpressionKind::MethodGroup { .. })
@@ -2450,7 +2450,7 @@ fn branches_of(value: &BoundExpression) -> impl Iterator<Item = &BoundExpression
 
 /// Whether a type is a tuple with a `null` for an element, which is no type
 /// a value can have.
-fn holds_a_null(ty: &Type) -> bool {
+pub(super) fn holds_a_null(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(elements) if elements
         .iter()
         .any(|element| matches!(element.ty, Type::Null) || holds_a_null(&element.ty)))

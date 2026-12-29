@@ -1082,6 +1082,7 @@ impl BodyBinder<'_> {
         let span = node.span();
         let made = self.declare_synthetic_local("collection", target.clone());
         let read = BoundExpression::new(BoundExpressionKind::Local(made), target.clone(), span);
+        let held = element.cloned().or_else(|| self.held_element(target));
         // Every element is bound before any is walked, in the order written.
         let mut parts: Vec<(SyntaxNode, bool, BoundExpression)> = Vec::new();
         for child in node.children() {
@@ -1090,6 +1091,19 @@ impl BodyBinder<'_> {
             };
             let bound = self.bind_expression(&value);
             let spread = child.kind() == SyntaxKind::SpreadElement;
+            if let Some(held) = &held {
+                if !spread {
+                    self.check_element(&value, &bound, held);
+                } else if let Some(item) = match bound.ty {
+                    Type::Dynamic => Some(self.special(SpecialType::Object)),
+                    _ => self.held_element(&bound.ty),
+                } {
+                    // What walking it gives is what goes in.
+                    let item =
+                        BoundExpression::new(BoundExpressionKind::AccessedValue, item, bound.span);
+                    self.check_element(&value, &item, held);
+                }
+            }
             parts.push((child, spread, bound));
         }
         // `[..xs]` is the list `new List<T>(xs)` makes (Roslyn calls

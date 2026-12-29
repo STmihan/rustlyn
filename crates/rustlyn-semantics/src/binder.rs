@@ -1865,50 +1865,143 @@ impl<'a> Binder<'a> {
     /// `public override SyntaxList<TNode> VisitList<TNode>(SyntaxList<TNode>
     /// list)` may not restate `where TNode : SyntaxNode`; the constraint is
     /// the overridden method's, found by name and shape in the class the
-    /// override's type derives from.
+    /// override's type derives from. The same of an explicit implementation
+    /// and the interface it names.
     #[must_use]
     pub fn overridden_type_parameter(&self, ty: SymbolId) -> Option<SymbolId> {
         let symbols = self.compilation.symbols();
-        let method = symbols.get(ty).container?;
-        let detail = symbols.get(method).as_method()?;
-        if !symbols.get(method).modifiers.contains(Modifiers::OVERRIDE) {
+        let method = symbols.get(symbols.get(ty).container?);
+        if !may_inherit_constraints(method) {
             return None;
         }
-        let index = detail
-            .type_parameters
-            .iter()
-            .position(|parameter| *parameter == ty)?;
-        let (arity, parameters) = (detail.type_parameters.len(), detail.parameters.len());
-        let name = symbols.get(method).name.clone();
-        let mut base = self.base_class_of(symbols.get(method).container?);
-        let mut depth = 0;
-        while let Some(current) = base.as_ref().and_then(Type::symbol) {
-            if depth > 32 {
-                break;
-            }
-            let found = symbols
-                .lookup(current, &name)
-                .iter()
-                .copied()
-                .filter_map(|candidate| symbols.get(candidate).as_method())
-                .find(|candidate| {
-                    candidate.type_parameters.len() == arity
-                        && candidate.parameters.len() == parameters
-                })
-                .and_then(|candidate| candidate.type_parameters.get(index).copied());
-            if found.is_some() {
-                return found;
-            }
-            base = self.base_class_of(current);
-            depth += 1;
+        // Asked at every `T` of every body, and the same each time. A file as
+        // an editor has it may say something else.
+        let kept = self.ephemeral.is_none();
+        if kept && let Some(known) = self.compilation.overridden_parameters.get(ty) {
+            return known;
         }
-        None
+        let found = self
+            .overridden_type_parameter_mapped(ty)
+            .map(|(overridden, _)| overridden);
+        if kept {
+            self.compilation.overridden_parameters.insert(ty, found);
+        }
+        found
+    }
+
+    /// What `T?` is in the signature of an override or an explicit
+    /// implementation, where `T` is a type parameter of the method: a
+    /// `Nullable<T>`, unless the method says `where T : class` or `where T :
+    /// default`. The signature is what the overridden method is found by, so
+    /// it cannot wait for the constraint that method has. `None` anywhere
+    /// else, the body included.
+    fn nullable_in_override(&self, node: &SyntaxNode, parameter: SymbolId) -> Option<bool> {
+        let symbols = self.compilation.symbols();
+        let named = symbols.get(parameter);
+        if symbols.get(named.container?).kind != SymbolKind::Method {
+            return None;
+        }
+        let method = node
+            .ancestors()
+            .take_while(|ancestor| {
+                ancestor.kind().is_type_node()
+                    || matches!(
+                        ancestor.kind(),
+                        SyntaxKind::TypeArgumentList
+                            | SyntaxKind::TupleElement
+                            | SyntaxKind::Parameter
+                            | SyntaxKind::ParameterList
+                            | SyntaxKind::FunctionPointerParameter
+                            | SyntaxKind::FunctionPointerParameterList
+                            | SyntaxKind::MethodDeclaration
+                    )
+            })
+            .find(|ancestor| ancestor.kind() == SyntaxKind::MethodDeclaration)?;
+        let inherits = method
+            .child_of_kind(SyntaxKind::ExplicitInterfaceSpecifier)
+            .is_some()
+            || method
+                .child_tokens()
+                .any(|token| token.kind() == SyntaxKind::OverrideKeyword);
+        if !inherits {
+            return None;
+        }
+        let annotated = method
+            .children()
+            .filter(|child| child.kind() == SyntaxKind::TypeParameterConstraintClause)
+            .find(|clause| {
+                clause
+                    .child_tokens()
+                    .find(|token| token.kind() == SyntaxKind::IdentifierToken)
+                    .is_some_and(|token| token.value_text() == named.name)
+            })
+            .is_some_and(|clause| {
+                clause.children().any(|constraint| {
+                    matches!(
+                        constraint.kind(),
+                        SyntaxKind::ClassConstraint | SyntaxKind::DefaultConstraint
+                    )
+                })
+            });
+        Some(!annotated)
+    }
+
+    /// Of methods of one name, the one with the type parameters and the
+    /// parameters of `method`; `map` says what the type parameters of the
+    /// type they are in stand for. The types are looked at only where the
+    /// counts leave a choice.
+    #[must_use]
+    pub fn method_like(
+        &self,
+        method: SymbolId,
+        candidates: &[SymbolId],
+        map: &std::collections::HashMap<SymbolId, Type>,
+    ) -> Option<SymbolId> {
+        let symbols = self.compilation.symbols();
+        let own = symbols.get(method).as_method()?;
+        let shaped: Vec<SymbolId> = candidates
+            .iter()
+            .copied()
+            .filter(|candidate| {
+                symbols.get(*candidate).as_method().is_some_and(|detail| {
+                    detail.type_parameters.len() == own.type_parameters.len()
+                        && detail.parameters.len() == own.parameters.len()
+                })
+            })
+            .collect();
+        if shaped.len() < 2 {
+            return shaped.first().copied();
+        }
+        let mut sink = Diagnostics::new();
+        let mine: Vec<Type> = own
+            .parameters
+            .iter()
+            .map(|parameter| self.canonical(self.type_of(*parameter, &mut sink).value()))
+            .collect();
+        shaped
+            .iter()
+            .copied()
+            .find(|candidate| {
+                let Some(detail) = symbols.get(*candidate).as_method() else {
+                    return false;
+                };
+                let mut map = map.clone();
+                for (theirs, mine) in detail.type_parameters.iter().zip(&own.type_parameters) {
+                    map.insert(*theirs, Type::TypeParameter(*mine));
+                }
+                detail.parameters.iter().zip(&mine).all(|(theirs, mine)| {
+                    let theirs = self.type_of(*theirs, &mut Diagnostics::new());
+                    self.canonical(&theirs.value().substitute(&map)) == *mine
+                })
+            })
+            .or_else(|| shaped.first().copied())
     }
 
     /// The type parameter that says what an override's is held to: the one
     /// of the method that is no override. Of classes that derive from each
     /// other, which is an error, it is one of the circle.
-    pub(crate) fn first_declared(&self, parameter: SymbolId) -> SymbolId {
+    #[must_use]
+    pub fn first_declared(&self, parameter: SymbolId) -> SymbolId {
         let mut seen = vec![parameter];
         let mut declared = parameter;
         while let Some(next) = self.overridden_type_parameter(declared) {
@@ -1931,13 +2024,15 @@ impl<'a> Binder<'a> {
     ) -> Option<(SymbolId, std::collections::HashMap<SymbolId, Type>)> {
         let symbols = self.compilation.symbols();
         let method = symbols.get(ty).container?;
+        if !may_inherit_constraints(symbols.get(method)) {
+            return None;
+        }
         let detail = symbols.get(method).as_method()?;
         let index = detail
             .type_parameters
             .iter()
             .position(|parameter| *parameter == ty)?;
         let own = detail.type_parameters.clone();
-        let (arity, parameters) = (own.len(), detail.parameters.len());
         let name = symbols.get(method).name.clone();
         // An explicit implementation writes no constraints either, and has
         // the interface method's: `void IVisitor.Visit<TList, TElement>()`
@@ -1946,17 +2041,10 @@ impl<'a> Binder<'a> {
             && let Some(interface) = self.explicit_interface(method)
             && let Some(interface_symbol) = interface.symbol()
         {
-            let found = symbols
-                .lookup(interface_symbol, short)
-                .iter()
-                .copied()
-                .filter_map(|candidate| symbols.get(candidate).as_method())
-                .find(|candidate| {
-                    candidate.type_parameters.len() == arity
-                        && candidate.parameters.len() == parameters
-                })?;
-            let overridden = found.type_parameters.get(index).copied()?;
             let mut map = self.type_substitution(&interface);
+            let found = self.method_like(method, symbols.lookup(interface_symbol, short), &map)?;
+            let found = symbols.get(found).as_method()?;
+            let overridden = found.type_parameters.get(index).copied()?;
             for (theirs, mine) in found.type_parameters.iter().zip(&own) {
                 map.insert(*theirs, Type::TypeParameter(*mine));
             }
@@ -1975,15 +2063,9 @@ impl<'a> Binder<'a> {
                 break;
             }
             let substitution = self.type_substitution(&current_type);
-            let found = symbols
-                .lookup(current, &name)
-                .iter()
-                .copied()
-                .filter_map(|candidate| symbols.get(candidate).as_method())
-                .find(|candidate| {
-                    candidate.type_parameters.len() == arity
-                        && candidate.parameters.len() == parameters
-                });
+            let found = self
+                .method_like(method, symbols.lookup(current, &name), &substitution)
+                .and_then(|found| symbols.get(found).as_method());
             if let Some(found) = found
                 && let Some(overridden) = found.type_parameters.get(index).copied()
             {
@@ -2536,7 +2618,9 @@ impl<'a> Binder<'a> {
                 // `T?` is `Nullable<T>` only under `where T : struct`;
                 // otherwise it is the annotation, which this does not track.
                 let annotation = match &underlying {
-                    Type::TypeParameter(symbol) => !self.is_struct_constrained(*symbol),
+                    Type::TypeParameter(symbol) => !self
+                        .nullable_in_override(node, *symbol)
+                        .unwrap_or_else(|| self.is_struct_constrained(*symbol)),
                     other => other.is_reference_type(self.compilation.symbols()),
                 };
                 if annotation {
@@ -3420,6 +3504,13 @@ fn identifier_text(node: &SyntaxNode) -> Option<String> {
     node.child_tokens()
         .find(|token| token.kind() == SyntaxKind::IdentifierToken)
         .map(|token| token.value_text().to_string())
+}
+
+/// Whether a method is an override or, by its name, an explicit
+/// implementation: one that has the constraints of another.
+fn may_inherit_constraints(method: &crate::symbol::Symbol) -> bool {
+    method.kind == SymbolKind::Method
+        && (method.modifiers.contains(Modifiers::OVERRIDE) || method.name.contains('.'))
 }
 
 /// How many type arguments a name was written with.

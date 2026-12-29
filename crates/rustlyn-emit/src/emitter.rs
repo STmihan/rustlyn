@@ -8876,8 +8876,7 @@ impl Emitter<'_> {
                     // The same constraints the enclosing type wrote: the class
                     // holds values of that parameter, and a construction of it
                     // has to be one the enclosing type would accept.
-                    let flags =
-                        generic_param_flags(self.compilation.symbols(), *parameter) & !0x0003u16;
+                    let flags = generic_param_flags(&self.binder, *parameter) & !0x0003u16;
                     self.metadata
                         .add_generic_param(number as u16, flags, owner, &name);
                     self.write_constraints(owner, number as u16, *parameter)?;
@@ -9067,7 +9066,7 @@ impl Emitter<'_> {
             };
             for (number, parameter) in parameters.iter().enumerate() {
                 let name = self.compilation.symbols().get(*parameter).name.clone();
-                let flags = generic_param_flags(self.compilation.symbols(), *parameter);
+                let flags = generic_param_flags(&self.binder, *parameter);
                 self.metadata
                     .add_generic_param(number as u16, flags, owner, &name);
                 let written = self.write_constraints(owner, number as u16, *parameter)?;
@@ -9523,16 +9522,8 @@ impl Emitter<'_> {
 
                 // A `TypeOrMethodDef` owner tagged 1 is a `MethodDef`.
                 let owner = ((token.0 & 0x00FF_FFFF) << 1) | 1;
-                // C# forbids an override from restating the constraints it
-                // inherits, so the source says nothing and the row would be
-                // weaker than the one it overrides — which the runtime
-                // refuses. They come from the method being overridden.
+                // A forwarder's are named as the interface names them.
                 let inherited_from = match method.source {
-                    MethodSource::Declared(symbol) => self
-                        .overridden_method(symbol)
-                        .and_then(|base| self.compilation.symbols().get(base).as_method())
-                        .map(|detail| detail.type_parameters.clone()),
-                    // A forwarder's are named as the interface names them.
                     MethodSource::Forwarding { member, .. }
                     | MethodSource::InheritedForwarding { member, .. } => self
                         .compilation
@@ -9554,8 +9545,7 @@ impl Emitter<'_> {
                         .unwrap_or_else(|| symbol.name.clone());
                     // A method's own type parameter is never variant; its
                     // constraints are its own like any other's.
-                    let flags =
-                        generic_param_flags(self.compilation.symbols(), *parameter) & !0x0003u16;
+                    let flags = generic_param_flags(&self.binder, *parameter) & !0x0003u16;
                     self.metadata
                         .add_generic_param(number as u16, flags, owner, &name);
                     // The constraint types are the overridden method's said
@@ -10524,34 +10514,45 @@ impl Emitter<'_> {
         }
         let name = symbols.get(method).name.clone();
         let base_of = |symbol: SymbolId| {
-            self.binder
-                .base_types_of(symbol)
-                .into_iter()
-                .find_map(|base| {
-                    base.symbol().filter(|found| {
-                        symbols.get(*found).type_kind() != Some(TypeKind::Interface)
-                    })
+            self.binder.base_types_of(symbol).into_iter().find(|base| {
+                base.symbol().is_some_and(|found| {
+                    symbols.get(found).type_kind() != Some(TypeKind::Interface)
                 })
+            })
         };
         let mut current = base_of(symbols.get(method).container?);
         let mut depth = 0;
-        while let Some(at) = current {
+        while let Some(base) = current {
+            let at = base.symbol()?;
             if depth > 16 {
                 return None;
             }
+            let through = self.binder.type_substitution(&base);
             // A base's private member is no one's to override: `private new
             // string P` in between is passed over for the `P` beyond it.
-            if let Some(found) = symbols.lookup(at, &name).iter().copied().find(|candidate| {
-                symbols.get(*candidate).accessibility != rustlyn_semantics::Accessibility::Private
-                    && self.same_signature(method, *candidate)
-                    && (self.same_ref_kinds(method, *candidate)
-                        || self.compilation.is_from_metadata(*candidate))
-                    && self.same_modifiers(method, *candidate)
-            }) {
+            let alike: Vec<SymbolId> = symbols
+                .lookup(at, &name)
+                .iter()
+                .copied()
+                .filter(|candidate| {
+                    symbols.get(*candidate).accessibility
+                        != rustlyn_semantics::Accessibility::Private
+                        && self.same_signature(method, *candidate)
+                        && (self.same_ref_kinds(method, *candidate)
+                            || self.compilation.is_from_metadata(*candidate))
+                        && self.same_modifiers(method, *candidate)
+                })
+                .collect();
+            // `M<T>(T?)` under `struct` and under `class` are two methods.
+            if let Some(found) = self
+                .binder
+                .method_like(method, &alike, &through)
+                .or_else(|| alike.first().copied())
+            {
                 return Some(found);
             }
             depth += 1;
-            current = base_of(at);
+            current = base_of(at).map(|next| next.substitute(&through));
         }
         None
     }
@@ -10880,25 +10881,16 @@ impl Emitter<'_> {
             .as_type_parameter()
             .map(|detail| detail.constraints.clone())
             .unwrap_or_default();
-        // An override writes no constraints and has the overridden
-        // method's, which the runtime checks it restates: in terms of the
-        // override's own type parameters and of what its class says the
-        // base class's are.
-        if references.is_empty()
-            && let Some(inherited) = self.inherited_constraints(parameter)
-        {
-            for ty in inherited {
-                let coded = self.type_coded(&ty.substitute(&substitution))?;
-                self.metadata
-                    .add_generic_param_constraint(owner, number, coded);
-                written.push(None);
-            }
-            return Ok(written);
-        }
+        // An override and an explicit implementation write no constraints and
+        // have those of the method they stand for, which the runtime checks
+        // they restate: in terms of their own type parameters and of what
+        // their class says the other's are.
+        let declared = self.binder.first_declared(parameter);
+        let inherits = references.is_empty() && declared != parameter;
         let (value_type, unmanaged) = self
             .compilation
             .symbols()
-            .get(parameter)
+            .get(declared)
             .as_type_parameter()
             .map_or((false, false), |detail| {
                 (detail.value_type, detail.unmanaged)
@@ -10948,8 +10940,9 @@ impl Emitter<'_> {
                 .add_generic_param_constraint(owner, number, coded);
             written.push(Some(reference));
         }
-        // A method read from metadata has its constraints as types already.
-        if self.compilation.is_from_metadata(parameter) {
+        // A method read from metadata has its constraints as types already,
+        // and so has one that inherits them.
+        if inherits || self.compilation.is_from_metadata(parameter) {
             for ty in self.binder.base_types_of(parameter) {
                 let restated = ty.symbol().is_some_and(|symbol| {
                     self.compilation.symbols().qualified_name(symbol) == "System.ValueType"
@@ -10975,46 +10968,6 @@ impl Emitter<'_> {
             written.push(None);
         }
         Ok(written)
-    }
-
-    /// The constraints an override's type parameter has from the method it
-    /// overrides, substituted into the override's terms.
-    fn inherited_constraints(&self, parameter: SymbolId) -> Option<Vec<Type>> {
-        let overridden = self.binder.overridden_type_parameter(parameter)?;
-        let symbols = self.compilation.symbols();
-        let method = symbols.get(parameter).container?;
-        let base_method = symbols.get(overridden).container?;
-        let base_type = symbols.get(base_method).container?;
-        let own_type = symbols.get(method).container?;
-        let mut substitution = std::collections::HashMap::new();
-        let own = symbols.get(method).as_method()?.type_parameters.clone();
-        let theirs = symbols
-            .get(base_method)
-            .as_method()?
-            .type_parameters
-            .clone();
-        for (their, mine) in theirs.iter().zip(&own) {
-            substitution.insert(*their, Type::TypeParameter(*mine));
-        }
-        let construction = self
-            .own_construction(own_type)
-            .unwrap_or(Type::named(own_type));
-        if let Some(Type::Named { type_arguments, .. }) =
-            self.binder.constructed_from(&construction, base_type)
-            && let Some(detail) = symbols.get(base_type).as_named_type()
-        {
-            for (their, argument) in detail.type_parameters.iter().zip(type_arguments) {
-                substitution.insert(*their, argument);
-            }
-        }
-        let inherited = self.binder.base_types_of(overridden);
-        Some(
-            inherited
-                .iter()
-                .filter(|ty| !ty.is_error())
-                .map(|ty| ty.substitute(&substitution))
-                .collect(),
-        )
     }
 
     /// The `TypeDefOrRef` coded index of what a type extends.
@@ -14340,11 +14293,16 @@ fn encode_constant(value: &ConstantValue) -> (u8, Vec<u8>) {
 /// The runtime checks every construction against these. `where T : class` is
 /// what makes `Interlocked.CompareExchange<T>` callable with it, and without
 /// the bit the call is refused where the source says it is fine.
-pub(crate) fn generic_param_flags(
-    symbols: &rustlyn_semantics::Symbols,
-    parameter: SymbolId,
-) -> u16 {
-    let Some(detail) = symbols.get(parameter).as_type_parameter() else {
+///
+/// An override and an explicit implementation write none of them and have
+/// those of the method they stand for, as does everything made for their
+/// bodies: a class with a field of `T?` cannot be loaded without `struct`.
+pub(crate) fn generic_param_flags(binder: &Binder<'_>, parameter: SymbolId) -> u16 {
+    let symbols = binder.compilation().symbols();
+    let Some(detail) = symbols
+        .get(binder.first_declared(parameter))
+        .as_type_parameter()
+    else {
         return 0;
     };
     let variance = match detail.variance {

@@ -257,10 +257,7 @@ impl BodyBinder<'_> {
     fn is_value_type(&self, ty: &Type) -> bool {
         let symbols = self.binder.compilation().symbols();
         match ty {
-            Type::TypeParameter(symbol) => symbols
-                .get(*symbol)
-                .as_type_parameter()
-                .is_some_and(|detail| detail.value_type),
+            Type::TypeParameter(symbol) => self.binder.is_struct_constrained(*symbol),
             Type::Tuple(_) => true,
             Type::Named { symbol, .. } => matches!(
                 symbols.get(*symbol).type_kind(),

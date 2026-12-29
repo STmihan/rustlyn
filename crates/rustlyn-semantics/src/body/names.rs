@@ -1680,10 +1680,7 @@ impl BodyBinder<'_> {
         let symbols = self.binder.compilation().symbols();
         match ty {
             Type::TypeParameter(parameter) => {
-                !symbols
-                    .get(*parameter)
-                    .as_type_parameter()
-                    .is_some_and(|detail| detail.value_type)
+                !self.binder.is_struct_constrained(*parameter)
                     && !self.binder.is_reference_type_parameter(*parameter)
             }
             Type::Named { symbol, .. } => symbols

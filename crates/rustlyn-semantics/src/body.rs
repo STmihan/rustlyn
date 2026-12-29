@@ -438,6 +438,9 @@ struct Evidence {
     /// whose branches could not agree on a type: it reaches a parameter
     /// every branch reaches, and no other (§12.18).
     branches: Vec<Option<Vec<Type>>>,
+    /// The tuple literals among those branches: `("a", [1])` reaches what
+    /// each of its elements does.
+    branch_tuples: Vec<Vec<Option<Vec<TupleLiteralElement>>>>,
     /// The branches of an argument that is a conditional with a lambda or a
     /// method group among them: `reverse ? (x, y) => f(y, x) : f` reaches a
     /// parameter each of those reaches — a delegate — and no `IComparer<T>`
@@ -1149,6 +1152,13 @@ fn typeless(value: &BoundExpression) -> bool {
             | BoundExpressionKind::UnboundConditional(_)
             | BoundExpressionKind::UnboundSwitch(_)
     )
+}
+
+/// Whether a value is a tuple literal with an element still waiting to be told
+/// what it is, however deep, and so has no type itself.
+fn holds_a_waiting(value: &BoundExpression) -> bool {
+    matches!(&value.kind, BoundExpressionKind::TupleCreation(elements)
+        if elements.iter().any(|element| typeless(element) || holds_a_waiting(element)))
 }
 
 /// Whether a value is of some type before anything says what it is given to:

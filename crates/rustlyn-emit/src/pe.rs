@@ -11,6 +11,8 @@
 //! different, so an address in the file is not an address in memory. Every
 //! offset the metadata stores is a virtual one.
 
+use crate::metadata::Metadata;
+
 /// Where things are once the file is mapped.
 const SECTION_ALIGNMENT: u32 = 0x2000;
 const FILE_ALIGNMENT: u32 = 0x200;
@@ -90,6 +92,12 @@ pub(crate) fn write(layout: &PeLayout) -> Vec<u8> {
         resources,
     ));
 
+    if let Some(at) = Metadata::module_identifier_at(&layout.metadata) {
+        let at = metadata_offset + at;
+        let identifier = module_identifier(&text);
+        text[at..at + identifier.len()].copy_from_slice(&identifier);
+    }
+
     let raw_size = align(text_size, FILE_ALIGNMENT);
     let headers_size = align(HEADERS_SIZE, FILE_ALIGNMENT);
 
@@ -107,6 +115,23 @@ pub(crate) fn write(layout: &PeLayout) -> Vec<u8> {
     file.extend_from_slice(&text);
     file.resize((headers_size + raw_size) as usize, 0);
     file
+}
+
+/// The identifier of a module made of `text`, as `csc -deterministic` has it:
+/// the same for the same assembly and another for another. What keeps
+/// something for an assembly goes by it, as Burst does the code it compiled.
+fn module_identifier(text: &[u8]) -> [u8; 16] {
+    /// Hashed at once by one thread.
+    const PART: usize = 1 << 20;
+    let parts: Vec<&[u8]> = text.chunks(PART).collect();
+    let digests = rustlyn_semantics::parallel::map(&parts, |part| rustlyn_semantics::sha256(part));
+    let digest = rustlyn_semantics::sha256(&digests.concat());
+    let mut identifier = [0; 16];
+    identifier.copy_from_slice(&digest[..16]);
+    // A random GUID by its form (RFC 4122, version 4).
+    identifier[7] = identifier[7] & 0x0F | 0x40;
+    identifier[8] = identifier[8] & 0x3F | 0x80;
+    identifier
 }
 
 const CLI_HEADER_SIZE: u32 = 72;
@@ -355,6 +380,32 @@ mod tests {
             u32::from_le_bytes(file[offset + 20..offset + 24].try_into().unwrap()),
             0x0600_0001
         );
+    }
+
+    /// What keeps something for an assembly goes by the identifier of its
+    /// module: another body is another module.
+    #[test]
+    fn a_module_is_identified_by_what_is_in_it() {
+        let identifier = |il: Vec<u8>| {
+            let metadata = Metadata::new("A.dll", "A").write(il_rva(0));
+            let at = Metadata::module_identifier_at(&metadata).expect("the stream");
+            let file = write(&PeLayout {
+                data: Vec::new(),
+                il,
+                resources: Vec::new(),
+                metadata: metadata.clone(),
+                entry_point: 0,
+            });
+            let root = file
+                .windows(4)
+                .position(|bytes| bytes == b"BSJB")
+                .expect("the metadata");
+            file[root + at..root + at + 16].to_vec()
+        };
+        let one = identifier(vec![0x2A]);
+        assert_ne!(one, [0; 16]);
+        assert_eq!(one, identifier(vec![0x2A]));
+        assert_ne!(one, identifier(vec![0x00, 0x2A]));
     }
 
     #[test]

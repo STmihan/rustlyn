@@ -598,13 +598,9 @@ impl BodyEmitter<'_, '_> {
             // Roslyn does for anything whose type is not a value type: a
             // `null` in it prints as nothing rather than throwing.
             let struct_only = match &ty {
-                Type::TypeParameter(parameter) => self
-                    .emitter
-                    .compilation
-                    .symbols()
-                    .get(*parameter)
-                    .as_type_parameter()
-                    .is_some_and(|detail| detail.value_type),
+                Type::TypeParameter(parameter) => {
+                    self.emitter.binder.is_struct_constrained(*parameter)
+                }
                 _ => self.emitter.is_value_type(&ty),
             };
             self.stream.emit(Instruction::LoadArgument(1));

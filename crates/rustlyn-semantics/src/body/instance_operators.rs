@@ -250,10 +250,7 @@ impl BodyBinder<'_> {
         let held = self.declare_synthetic_local("target", ty.clone());
         let held = local(self, held);
         steps.push(assign(held.clone(), place.clone()));
-        let either = matches!(&ty, Type::TypeParameter(parameter) if symbols
-            .get(*parameter)
-            .as_type_parameter()
-            .is_some_and(|detail| !detail.value_type));
+        let either = matches!(&ty, Type::TypeParameter(parameter) if !self.binder.is_struct_constrained(*parameter));
         if either {
             // A type parameter is stored back only where it is a struct: a
             // class's reference is the one the call changed, and the

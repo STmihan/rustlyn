@@ -518,10 +518,7 @@ impl BodyBinder<'_> {
         // `c2.M(c2 = default, $"...")` still calls `M` on the old `c2`
         // (Roslyn's `ReferToTempIfReferenceTypeReceiver`).
         let either = match &ty {
-            Type::TypeParameter(parameter) => symbols
-                .get(*parameter)
-                .as_type_parameter()
-                .is_some_and(|detail| !detail.value_type),
+            Type::TypeParameter(parameter) => !self.binder.is_struct_constrained(*parameter),
             _ => false,
         };
         if by_reference && either {
