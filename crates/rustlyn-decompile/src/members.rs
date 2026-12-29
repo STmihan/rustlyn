@@ -1454,6 +1454,46 @@ impl<'a> Writer<'a> {
         };
         constraint_clauses(self.resolver, is_method, row, generics, inherited)
     }
+
+    /// What an override or an explicit implementation says of its type
+    /// parameters: `T?` in it is a `Nullable<T>` unless there is a `where T :
+    /// class` or, of a `T` that is held to neither, a `where T : default`.
+    fn annotated_type_params(&self, method_row: u32, header: &str, generics: &Generics) -> String {
+        let mut out = String::new();
+        for (name, flags, param_row) in self.resolver.generic_param_rows(true, method_row) {
+            if flags & 0x08 != 0 || !has_annotated(header, &name) {
+                continue;
+            }
+            let of_a_class = self
+                .resolver
+                .constraints_of(param_row)
+                .into_iter()
+                .any(|token| {
+                    let ty = self.resolver.token_sig(token);
+                    matches!(ty, TypeSig::Class(_) | TypeSig::Generic { .. })
+                        && !self.resolver.is_interface(&ty)
+                        && !matches!(
+                            self.resolver.type_name(&ty, generics).as_str(),
+                            "Enum" | "System.Enum" | "ValueType" | "System.ValueType"
+                        )
+                });
+            let clause = if flags & 0x04 != 0 || of_a_class {
+                "class"
+            } else {
+                "default"
+            };
+            let _ = write!(out, " where {name} : {clause}");
+        }
+        out
+    }
+}
+
+/// Whether `name?` stands in a signature as a type of its own.
+fn has_annotated(header: &str, name: &str) -> bool {
+    let part_of_a_name = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.' | '@');
+    header.match_indices(name).any(|(at, _)| {
+        !header[..at].ends_with(part_of_a_name) && header[at + name.len()..].starts_with('?')
+    })
 }
 
 /// The `where` clauses of a type's or method's type parameters, past the
@@ -2491,7 +2531,10 @@ impl<'a> Writer<'a> {
         }
         // An override or an explicit implementation takes its constraints
         // from the method it implements, and may not say them again.
-        if !(header.contains("override ") || explicit.is_some() || block.is_some()) {
+        if header.contains("override ") || explicit.is_some() {
+            let clauses = self.annotated_type_params(method_row, &header, &generics);
+            header.push_str(&clauses);
+        } else if block.is_none() {
             header.push_str(&self.constraints(true, method_row, &generics));
         }
 

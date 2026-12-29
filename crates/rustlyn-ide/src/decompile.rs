@@ -1039,7 +1039,8 @@ impl Cacheable for AssemblySurface {
     // kept is shown for as long as the assembly stays what it is.
     // 2: the text is decompiled C# with bodies, not the surface alone.
     // 3: the decompiler writes better text.
-    const VERSION: u32 = 3;
+    // 4: overrides say `where T : class` and `default`.
+    const VERSION: u32 = 4;
 
     fn encode(&self, writer: &mut Writer) {
         writer.str(&self.name);
@@ -1114,7 +1115,7 @@ mod tests {
     /// version, or what the last one wrote stays on screen.
     #[test]
     fn another_text_takes_another_version() {
-        const WRITTEN: (u32, u64) = (3, 9_384_584_039_876_253_875);
+        const WRITTEN: (u32, u64) = (4, 9_384_584_039_876_253_875);
         let mut text = String::new();
         for name in ["sample", "features", "modern", "stores", "receivers"] {
             let file = format!(

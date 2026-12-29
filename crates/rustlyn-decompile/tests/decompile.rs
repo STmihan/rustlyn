@@ -1759,3 +1759,58 @@ fn what_roslyn_calls_members_on_can_be_compiled() {
     );
     assert!(!text.contains("Unsafe.NullRef"), "{text}");
 }
+
+/// `T?` in an override and an explicit implementation is a `Nullable<T>`
+/// unless they say `class` or `default`, which is all they may say. And a
+/// local function in a class made for the closures around it has the type
+/// parameters of the method, by their names there.
+#[test]
+fn overrides_say_what_a_nullable_type_parameter_is() {
+    let Some(text) = roundtrip(
+        r#"
+#nullable enable
+using System;
+interface I { T? Any<T>(T? t); T Plain<T>(T t) where T : class; }
+abstract class A
+{
+    public virtual string Over<T>(T? t) where T : struct => "A struct";
+    public virtual string Over<T>(T? t) where T : class => "A class";
+    public virtual T? Of<T>(T? t) where T : A => t;
+    public virtual T? Disposed<T>(T? t) where T : IDisposable => t;
+}
+class B : A, I
+{
+    T? I.Any<T>(T? t) where T : default => t;
+    T I.Plain<T>(T t) => t;
+    public override string Over<T>(T? t) => "B struct";
+    public override string Over<T>(T? t) where T : class => "B class";
+    public override T? Of<T>(T? t) where T : class => t;
+    public override T? Disposed<T>(T? t) where T : default => t;
+    public static U Local<U>(U u)
+    {
+        U kept = u;
+        Action a = () => Console.WriteLine(kept);
+        a();
+        static U Same(U q) { U r = q; Console.WriteLine(r); return r; }
+        return Same(kept);
+    }
+}
+class P { static void Main() { } }"#,
+        None,
+    ) else {
+        return;
+    };
+    expect(
+        &text,
+        &[
+            "T? I.Any<T>(T? t) where T : default",
+            "T I.Plain<T>(T t)\n",
+            "string Over<T>(T? t)\n",
+            "string Over<T>(T? t) where T : class\n",
+            "T? Of<T>(T? t) where T : class\n",
+            "T? Disposed<T>(T? t) where T : default\n",
+            "U Same(U q)",
+        ],
+    );
+    compiles_again(&text);
+}
