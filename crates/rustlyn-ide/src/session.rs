@@ -939,6 +939,16 @@ impl Session {
         } else {
             paths.iter().map(|path| self.root.join(path)).collect()
         };
+        // A file saved this moment may be one nobody has listed yet.
+        let new: Vec<PathBuf> = from_disk
+            .iter()
+            .filter(|path| !known.contains(path) && path.is_file())
+            .map(|path| {
+                self.root
+                    .join(path.strip_prefix(&self.root).unwrap_or(path))
+            })
+            .collect();
+        known.extend(new);
         // An editor that lists Unity's generated code (to show it) does not
         // bring it back in either.
         known.retain(|path| {
@@ -2402,6 +2412,12 @@ mod tests {
             text(&session).contains("=> 2"),
             "a hot round's saved file is read from disk"
         );
+        // One added since the project was indexed is compiled with the rest.
+        let added = dir.write("Added.cs", "class Added { }");
+        session.compile_with(&[], std::slice::from_ref(&added));
+        let semantic = session.semantic().expect("compiled");
+        assert!(semantic.tree_index(&added).is_some());
+        assert!(semantic.tree_index(&path).is_some());
     }
 
     /// A session over a small project, indexed.

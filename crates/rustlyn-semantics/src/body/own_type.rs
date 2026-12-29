@@ -7,7 +7,7 @@ use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
 use super::patterns::arm_values;
-use super::{BodyBinder, typeless};
+use super::{BodyBinder, holds_a_waiting, typeless};
 use crate::bound::{BoundExpression, BoundExpressionKind, BoundSwitchArm, LocalId};
 use crate::symbol::SymbolId;
 use crate::types::Type;
@@ -41,6 +41,17 @@ pub(super) enum HeldValue {
         /// again with the type it is given.
         scopes: Vec<(usize, std::collections::HashMap<String, LocalId>)>,
     },
+}
+
+impl HeldValue {
+    /// What the whole may turn out to be, in the order written.
+    pub(super) fn branches(&self) -> impl Iterator<Item = &BoundExpression> {
+        let (pair, arms): (&[BoundExpression], &[BoundSwitchArm]) = match self {
+            Self::Conditional(parts) => (&parts[1..], &[]),
+            Self::Switch { arms, .. } => (&[], arms),
+        };
+        pair.iter().chain(arms.iter().map(|arm| &arm.value))
+    }
 }
 
 impl Held {
@@ -186,7 +197,9 @@ impl BodyBinder<'_> {
                 let second = self.bind_expression(second);
                 let shown = self.described(&first).zip(self.described(&second));
                 let has_a_type = |branch: &BoundExpression| {
-                    !typeless(branch) && !matches!(branch.ty, Type::Null)
+                    !typeless(branch)
+                        && !holds_a_waiting(branch)
+                        && !matches!(branch.ty, Type::Null)
                 };
                 let code = if has_a_type(&first)
                     && has_a_type(&second)
@@ -294,6 +307,7 @@ impl BodyBinder<'_> {
                         BoundExpressionKind::UnboundLambda(_)
                             | BoundExpressionKind::MethodGroup { .. }
                     )
+                        && !self.is_one_element(argument, parameter)
                         // `flag ? null : 1` is the array only if all it may
                         // be is one.
                         && self

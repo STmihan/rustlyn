@@ -172,6 +172,20 @@ impl Rule for Flags<'_, '_, '_, '_> {
         Join::All
     }
 
+    fn state(&self) -> Vec<String> {
+        let results = self
+            .results
+            .iter()
+            .map(|(local, flag)| format!("{local}:{flag}"));
+        let bound = self
+            .bound
+            .iter()
+            .map(|(flag, locals)| format!("{flag}={}", locals.join(",")));
+        let mut state: Vec<String> = results.chain(bound).collect();
+        state.sort_unstable();
+        state
+    }
+
     fn after(&mut self, node: &SyntaxNode, facts: &mut Facts) {
         match node.kind() {
             K::VariableDeclarator => {
@@ -336,6 +350,18 @@ impl Stale<'_, '_, '_, '_> {
 impl Rule for Stale<'_, '_, '_, '_> {
     fn join(&self) -> Join {
         Join::Any
+    }
+
+    fn state(&self) -> Vec<String> {
+        let mut state: Vec<String> = self
+            .refs
+            .iter()
+            .map(|(local, (component, entity))| {
+                format!("{local}:{:?}{}|{entity}", component.symbol, component.label)
+            })
+            .collect();
+        state.sort_unstable();
+        state
     }
 
     fn after(&mut self, node: &SyntaxNode, facts: &mut Facts) {

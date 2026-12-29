@@ -224,12 +224,7 @@ impl Emitter<'_> {
                 }
             }
             Type::TypeParameter(parameter) => {
-                let value_type = self
-                    .compilation
-                    .symbols()
-                    .get(*parameter)
-                    .as_type_parameter()
-                    .is_some_and(|detail| detail.value_type);
+                let value_type = self.binder.is_struct_constrained(*parameter);
                 out.push(flag(value_type));
             }
             Type::Dynamic => out.push(flag(false)),
@@ -463,6 +458,19 @@ impl Emitter<'_> {
         let Some(location) = symbols.get(parameter).locations.first().copied() else {
             return OBLIVIOUS;
         };
+        // An override has the constraints of the method it overrides, and what
+        // they say of `null`.
+        let declared = self.binder.first_declared(parameter);
+        if declared != parameter && detail.constraints.is_empty() && !detail.reference_type {
+            if !self.compilation.is_from_metadata(declared) {
+                return self.type_parameter_nullable_value(declared);
+            }
+            if self.binder.is_struct_constrained(declared)
+                || !self.binder.base_types_of(declared).is_empty()
+            {
+                return OBLIVIOUS;
+            }
+        }
         let clause = self.constraint_clause(parameter);
         if detail.reference_type {
             let class = clause.as_ref().and_then(|clause| {

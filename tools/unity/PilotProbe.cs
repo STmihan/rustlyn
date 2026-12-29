@@ -82,6 +82,10 @@ static class PilotProbe
 
     static PilotProbe()
     {
+        // Unity imports assets in processes of their own, which load the
+        // editor's scripts too: the commands are not for them, and a "started"
+        // of theirs reads as a reload of the editor.
+        if (AssetDatabase.IsAssetImportWorkerProcess()) return;
         constructed = DateTime.UtcNow;
         System.IO.Directory.CreateDirectory(Directory);
         AssemblyReloadEvents.beforeAssemblyReload += () =>
@@ -326,6 +330,7 @@ static class PilotProbe
         File.Delete(target + ".previous");
         SessionState.SetString(StartedKey, begun.Ticks.ToString());
         Answer($"reloading {path} ({new FileInfo(target).Length} bytes)");
+        TellBurst();
         // Our own reload goes through; the new domain holds again.
         if (holding) { EditorApplication.UnlockReloadAssemblies(); holding = false; }
         if (partial)
@@ -339,6 +344,34 @@ static class PilotProbe
         {
             EditorUtility.RequestScriptReload();
         }
+    }
+
+    // Burst compiles its jobs when Unity's own compile of the scripts says that
+    // it is done, and this assembly came past it: the jobs would go on running
+    // native code made for the build before, where the components are of another
+    // size. So Burst is told what it hears of such a compile. None of it is
+    // public; without it the game runs, and its jobs may not.
+    static void TellBurst()
+    {
+        var burst = AppDomain.CurrentDomain.GetAssemblies()
+            .FirstOrDefault(assembly => assembly.GetName().Name == "Unity.Burst");
+        if (burst == null) return;
+        const BindingFlags any = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
+        try
+        {
+            var compiler = burst.GetType("Unity.Burst.BurstCompiler", true);
+            var disabling = burst.GetType("Unity.Burst.Editor.BurstAssemblyDisable", true);
+            var folders = burst.GetType("Unity.Burst.Editor.BurstLoader", true)
+                .GetMethod("GetAssemblyFolders", any).Invoke(null, null);
+            var forEditor = Enum.Parse(disabling.GetNestedType("DisableType", BindingFlags.NonPublic | BindingFlags.Public), "Editor");
+            var disabled = disabling.GetMethod("GetDisabledAssemblies", any).Invoke(null, new[] { forEditor, "" });
+            var defines = UnityEditor.Compilation.CompilationPipeline.GetAssemblies(UnityEditor.Compilation.AssembliesType.Editor)
+                .First(assembly => assembly.name == "Assembly-CSharp").defines;
+            compiler.GetMethod("NotifyCompilationStarted", any).Invoke(null, new[] { folders, disabled });
+            compiler.GetMethod("NotifyAssemblyCompilationFinished", any).Invoke(null, new object[] { "Assembly-CSharp", defines });
+            compiler.GetMethod("NotifyCompilationFinished", any).Invoke(null, null);
+        }
+        catch (Exception error) { Answer($"burst was not told of the new build: {(error.InnerException ?? error).Message}"); }
     }
 
     static void Verify()

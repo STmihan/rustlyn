@@ -506,7 +506,8 @@ impl Pass<'_, '_, '_> {
             // A function of a display class reached otherwise than through
             // a local holding it is the enclosing method's to fold.
             let foreign = receiver_local.is_none() && self.display_row(&method.declaring).is_some();
-            if !foreign && self.local_function(row, &name, receiver_local, &[], &[]) {
+            let declaring = method.declaring.clone();
+            if !foreign && self.local_function(row, &name, &declaring, receiver_local, &[], &[]) {
                 let mut renamed = method.clone();
                 renamed.name = name;
                 renamed.declaring = match &self.typer.ctx.this_type {
@@ -591,7 +592,8 @@ impl Pass<'_, '_, '_> {
                 })
                 .map(|(at, _)| at)
                 .collect();
-            if self.local_function(row, &name, receiver_local, args, &display_args) {
+            let declaring = method.declaring.clone();
+            if self.local_function(row, &name, &declaring, receiver_local, args, &display_args) {
                 let mut kept: Vec<Expr> = Vec::new();
                 for (at, arg) in args.iter().enumerate() {
                     if !display_args.contains(&at) {
@@ -695,7 +697,9 @@ impl Pass<'_, '_, '_> {
         found.dedup_by_key(|(row, _)| *row);
         for (row, receiver) in found {
             if let Some(name) = local_function_name(name_of(row)) {
-                self.changed |= self.local_function(row, &name, receiver, &[], &[]);
+                let declaring = receiver.and_then(|local| self.typer.type_of(&Expr::Local(local)));
+                let declaring = declaring.unwrap_or(TypeSig::Object);
+                self.changed |= self.local_function(row, &name, &declaring, receiver, &[], &[]);
             }
         }
     }
@@ -706,6 +710,7 @@ impl Pass<'_, '_, '_> {
         &mut self,
         method_row: u32,
         name: &str,
+        declaring: &TypeSig,
         receiver_local: Option<u16>,
         args: &[Expr],
         display_args: &[usize],
@@ -759,13 +764,20 @@ impl Pass<'_, '_, '_> {
         // its body calls.
         let slot = self.local_functions.len();
         self.local_functions.push((method_row, Stmt::Break));
+        // A display class is generic in the enclosing method's type
+        // parameters, as it is around a lambda: its own stand for them.
+        let class_args: Vec<TypeSig> = match declaring {
+            TypeSig::Generic { arguments, .. } => arguments.clone(),
+            _ => Vec::new(),
+        };
+        let in_method = |ty: &TypeSig| crate::stack::substitute_with(ty, &class_args, &[]);
         let owner = self.resolver.method_owner(method_row).unwrap_or(0);
         let this_display = self.display_row(&self.resolver.declared_type_sig(owner));
         let inner_slots = inner.slots_in_order();
         let mut stmts = inner.stmts;
         let mut locals: HashMap<u16, u16> = HashMap::new();
         for (at, ty) in inner.ctx.locals.iter().enumerate() {
-            let local = self.typer.new_local(ty.clone());
+            let local = self.typer.new_local(in_method(ty));
             if inner.zeroed.contains(&Place::Local(at as u16)) {
                 self.typer.zeroed.borrow_mut().insert(Place::Local(local));
             }
@@ -806,7 +818,7 @@ impl Pass<'_, '_, '_> {
                 arg_map.insert(at as u16, inner_arg);
                 continue;
             }
-            let local = self.typer.new_local(ty.clone());
+            let local = self.typer.new_local(in_method(ty));
             if let Some(param_name) = inner.param_names.get(at)
                 && !param_name.starts_with("P_")
             {
@@ -821,7 +833,7 @@ impl Pass<'_, '_, '_> {
         }
         let mut slots: HashMap<u32, u16> = HashMap::new();
         for (id, ty) in inner_slots {
-            let local = self.typer.new_local(ty.clone());
+            let local = self.typer.new_local(in_method(&ty));
             if inner.zeroed.contains(&Place::Slot(id)) {
                 self.typer.zeroed.borrow_mut().insert(Place::Local(local));
             }
@@ -861,8 +873,11 @@ impl Pass<'_, '_, '_> {
         crate::ir::renumber_binders(&mut stmts, &mut |local| {
             locals.get(&local).copied().unwrap_or(local)
         });
+        if !class_args.is_empty() {
+            crate::ir::map_types(&mut stmts, &in_method);
+        }
         self.rewrite(&mut stmts);
-        let returns = inner.ctx.returns.clone();
+        let returns = in_method(&inner.ctx.returns);
         self.options
             .consumed
             .borrow_mut()

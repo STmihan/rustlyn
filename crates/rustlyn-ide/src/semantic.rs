@@ -549,9 +549,9 @@ impl Semantic {
             source_friends(&project, &sources, &owners)
         };
         drop(befriending);
-        let implied = usize::from(!project.generated.is_empty());
+        let implied = implied_sources(&project).count();
         let quick = previous
-            .and_then(|previous| previous.edited_to(&sources, &owners, &options, implied == 1));
+            .and_then(|previous| previous.edited_to(&sources, &owners, &options, implied != 0));
         // Which tree each of `sources` is.
         let (source_paths, mut compilation, places, edited) = match quick {
             Some((compilation, places, edited)) => (
@@ -573,9 +573,9 @@ impl Semantic {
                     source_paths.push(path);
                     paired.push((SourceText::new(name, text), options[&owner].clone()));
                 }
-                if implied == 1 {
+                for (_, usings) in implied_sources(&project) {
                     paired.push((
-                        SourceText::new("<generated>", project.generated.as_str()),
+                        SourceText::new("<generated>", usings),
                         Arc::new(project.parse_options(u16::MAX)),
                     ));
                 }
@@ -597,6 +597,10 @@ impl Semantic {
             let mut by_tree = vec![u16::MAX; compilation.trees().len()];
             for (&place, &owner) in places.iter().zip(&owners) {
                 by_tree[place] = owner;
+            }
+            let last = by_tree.len() - implied;
+            for (place, (owner, _)) in by_tree[last..].iter_mut().zip(implied_sources(&project)) {
+                *place = owner;
             }
             compilation.set_tree_assemblies(by_tree);
             compilation.set_assembly_references(project.assembly_references.clone());
@@ -726,7 +730,7 @@ impl Semantic {
                 return Some((compilation, places(&[]), edited));
             }
         } else if implied {
-            // The source every file sees stays the last.
+            // The source nobody wrote stays the last.
             return None;
         }
         let edits = differing
@@ -882,12 +886,13 @@ impl Semantic {
             generation.generators.fingerprint()
         };
         let files = trees.len();
-        if !project.generated.is_empty() {
+        for (_, usings) in implied_sources(&project) {
             trees.push(parse_with(
-                SourceText::new("<generated>", project.generated.as_str()),
+                SourceText::new("<generated>", usings),
                 &project.parse_options(u16::MAX),
             ));
         }
+        let implied = trees.len() - files;
 
         // Pre-compute `source_friends` and drop the raw source `String`s before
         // building the compilation (every tree already owns its `SourceText`).
@@ -914,7 +919,7 @@ impl Semantic {
                 return None;
             }
             let earlier = previous.compilation.trees();
-            let offset = earlier.len() - files - usize::from(!project.generated.is_empty());
+            let offset = earlier.len() - files - implied;
             let mut edited = Vec::new();
             for (index, path) in source_paths.iter().enumerate() {
                 if previous.paths.get(&(offset + index)) != Some(path) {
@@ -935,13 +940,14 @@ impl Semantic {
             }
             None => Compilation::create(trees),
         };
-        let offset = compilation.trees().len() - files - usize::from(!project.generated.is_empty());
+        let offset = compilation.trees().len() - files - implied;
         // Which project each file is of: a reference's internals are for the
         // code of the assemblies it names in an `[InternalsVisibleTo]`.
         if !project.assemblies.is_empty() {
             let mut by_tree = vec![u16::MAX; compilation.trees().len()];
-            for (index, owner) in owners.iter().enumerate() {
-                by_tree[offset + index] = *owner;
+            let implied = implied_sources(&project).map(|(owner, _)| owner);
+            for (index, owner) in owners.iter().copied().chain(implied).enumerate() {
+                by_tree[offset + index] = owner;
             }
             compilation.set_tree_assemblies(by_tree);
             compilation.set_assembly_references(project.assembly_references.clone());
@@ -3222,10 +3228,13 @@ impl<'a> View<'a> {
                 }
             }
         }
-        // `global using` from every file, the SDK's generated ones among them.
+        // `global using` from every file of the same assembly, the SDK's
+        // generated ones among them.
+        let assembly = compilation.tree_assembly(self.tree);
         for tree in compilation
             .global_using_trees()
             .iter()
+            .filter(|&&index| compilation.global_usings_reach(index, assembly))
             .filter_map(|&index| compilation.trees().get(index))
         {
             for using in tree
@@ -3416,7 +3425,11 @@ fn write_project(out: &mut Writer, project: &Project) {
     out.u8(u8::from(project.everything));
     paths(out, &project.references);
     out.seq(&project.symbols, |out, symbol| out.str(symbol));
-    out.str(&project.generated);
+    out.seq(&project.assembly_usings, |out, usings| out.str(usings));
+    out.seq(&project.removed, |out, (folder, patterns)| {
+        out.str(&folder.to_string_lossy());
+        out.seq(patterns, |out, pattern| out.str(pattern));
+    });
     out.seq(&project.assemblies, |out, name| out.str(name));
     for owned in [&project.owned_files, &project.owned_folders] {
         out.seq(owned, |out, (path, index)| {
@@ -3470,7 +3483,9 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
     let everything = input.u8()? != 0;
     let references = paths(input)?;
     let symbols = input.seq(Reader::string)?;
-    let generated = input.string()?;
+    let assembly_usings = input.seq(Reader::string)?;
+    let removed =
+        input.seq(|input| Some((PathBuf::from(input.string()?), input.seq(Reader::string)?)))?;
     let assemblies = input.seq(Reader::string)?;
     let owned = |input: &mut Reader<'_>| {
         input.seq(|input| {
@@ -3509,7 +3524,8 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         everything,
         references,
         symbols,
-        generated,
+        assembly_usings,
+        removed,
         assemblies,
         owned_files,
         owned_folders,
@@ -3524,6 +3540,15 @@ fn read_project(input: &mut Reader<'_>) -> Option<Project> {
         assembly_nullable,
         assembly_friends,
     })
+}
+
+/// The sources nobody wrote, with the assembly each is of: its project's
+/// `global using`s. They stand after every file.
+fn implied_sources(project: &Project) -> impl Iterator<Item = (u16, &str)> {
+    (0u16..)
+        .zip(&project.assembly_usings)
+        .filter(|(_, usings)| !usings.is_empty())
+        .map(|(owner, usings)| (owner, usings.as_str()))
 }
 
 /// Which assemblies each project shows its internals to, by index into its
@@ -4132,7 +4157,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: Vec::new(),
             owned_files: Vec::new(),
             owned_folders: Vec::new(),
@@ -4342,7 +4368,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: vec!["Game".into(), "Links".into(), "User".into()],
             owned_files: vec![
                 (PathBuf::from("/p/Gui.cs"), 0),
@@ -4393,6 +4420,91 @@ mod tests {
         assert!(!errors(vec![Vec::new(), Vec::new(), Vec::new()]).is_empty());
     }
 
+    /// The `global using`s of a project are in effect in its own files, those
+    /// its project file implies and those a file of it says.
+    #[test]
+    fn global_usings_are_of_the_project_they_are_in() {
+        let project = || Project {
+            kind: ProjectKind::Msbuild,
+            projects: 2,
+            roots: Vec::new(),
+            intermediates: Vec::new(),
+            files: Vec::new(),
+            everything: true,
+            references: Vec::new(),
+            symbols: Vec::new(),
+            assembly_usings: vec![
+                "global using global::First;\n".into(),
+                "global using global::Second;\n".into(),
+            ],
+            removed: vec![(PathBuf::from("/p"), vec!["Gone.cs".into()])],
+            assemblies: vec!["One".into(), "Two".into()],
+            owned_files: ["Lib.cs", "One.cs", "Names.cs", "Two.cs"]
+                .iter()
+                .map(|name| {
+                    (
+                        PathBuf::from(format!("/p/{name}")),
+                        u16::from(*name == "Two.cs"),
+                    )
+                })
+                .collect(),
+            owned_folders: Vec::new(),
+            language_versions: Vec::new(),
+            owned_only: false,
+            unbuilt: Vec::new(),
+            assembly_symbols: Vec::new(),
+            assembly_references: vec![Vec::new(), vec![0]],
+            shared_files: Vec::new(),
+            assembly_metadata: Vec::new(),
+            assembly_warnings: Vec::new(),
+            assembly_nullable: Vec::new(),
+            assembly_friends: Vec::new(),
+        };
+        let lib = "namespace First { public class Assert { public int one; } }\n\
+                   namespace Second { public class Assert { public int two; } }\n\
+                   namespace Third { public class Extra { } }";
+        let build = |two: &str, previous: Option<&Semantic>| {
+            Semantic::build(
+                project(),
+                vec![
+                    (PathBuf::from("/p/Lib.cs"), lib.to_string()),
+                    (
+                        PathBuf::from("/p/One.cs"),
+                        "class A { int M(Assert a, Extra e) => a.one; }".to_string(),
+                    ),
+                    (
+                        PathBuf::from("/p/Names.cs"),
+                        "global using Third;".to_string(),
+                    ),
+                    (PathBuf::from("/p/Two.cs"), two.to_string()),
+                ],
+                &[],
+                previous,
+            )
+        };
+        let errors = |semantic: &Semantic, name: &str| -> Vec<String> {
+            semantic
+                .diagnostics(Path::new(name), None)
+                .unwrap_or_default()
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic.is_error() && !diagnostic.code().to_string().contains("0518")
+                })
+                .map(|diagnostic| diagnostic.to_string())
+                .collect()
+        };
+        let first = build("class B { Assert a; int M() => a.two; }", None);
+        assert_eq!(errors(&first, "/p/One.cs"), Vec::<String>::new());
+        assert_eq!(errors(&first, "/p/Two.cs"), Vec::<String>::new());
+        // `Third` is what `One` says of itself; an edit changes nothing.
+        let second = build(
+            "class B { Assert a; int M() => a.two; Extra e; }",
+            Some(&first),
+        );
+        assert_eq!(errors(&second, "/p/Two.cs").len(), 1);
+        assert_eq!(errors(&second, "/p/One.cs"), Vec::<String>::new());
+    }
+
     /// What another project declares `internal` is its own, though this one
     /// references it — unless that project names this one in an
     /// `[assembly: InternalsVisibleTo]`. And of two internal types of one
@@ -4416,7 +4528,8 @@ mod tests {
                 everything: true,
                 references: Vec::new(),
                 symbols: Vec::new(),
-                generated: String::new(),
+                assembly_usings: Vec::new(),
+                removed: Vec::new(),
                 assemblies: vec!["Core".into(), "User".into()],
                 owned_files: vec![
                     (PathBuf::from("/p/Core.cs"), 0),
@@ -4483,7 +4596,8 @@ mod tests {
                 everything: true,
                 references: Vec::new(),
                 symbols: Vec::new(),
-                generated: String::new(),
+                assembly_usings: Vec::new(),
+                removed: Vec::new(),
                 assemblies: vec!["Package".into()],
                 owned_files: vec![(PathBuf::from("/p/Old.cs"), 0)],
                 owned_folders: Vec::new(),
@@ -4560,7 +4674,8 @@ mod tests {
                 everything: true,
                 references: Vec::new(),
                 symbols: Vec::new(),
-                generated: String::new(),
+                assembly_usings: Vec::new(),
+                removed: Vec::new(),
                 assemblies: vec!["A".into(), "B".into()],
                 owned_files: vec![
                     (PathBuf::from("/p/A/Mark.g.cs"), 0),
@@ -4626,7 +4741,8 @@ mod tests {
                 everything: true,
                 references: Vec::new(),
                 symbols: Vec::new(),
-                generated: String::new(),
+                assembly_usings: Vec::new(),
+                removed: Vec::new(),
                 assemblies: vec!["Game".to_string()],
                 owned_files: vec![(PathBuf::from("/p/C.cs"), 0)],
                 owned_folders: Vec::new(),
@@ -4676,7 +4792,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: vec!["A".to_string(), "B".to_string()],
             owned_files: vec![
                 (PathBuf::from("/p/A/Gen.cs"), owners[0]),
@@ -4764,7 +4881,8 @@ mod tests {
                 everything: true,
                 references: Vec::new(),
                 symbols: Vec::new(),
-                generated: String::new(),
+                assembly_usings: Vec::new(),
+                removed: Vec::new(),
                 assemblies: vec!["Low".to_string(), "Top".to_string()],
                 owned_files: files
                     .iter()
@@ -5315,7 +5433,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: vec!["Game".to_string(), "Game.Editor".to_string()],
             owned_files: vec![
                 (PathBuf::from("/p/Game.cs"), 0),
@@ -5420,7 +5539,8 @@ mod tests {
                 everything: true,
                 references: Vec::new(),
                 symbols: Vec::new(),
-                generated: String::new(),
+                assembly_usings: Vec::new(),
+                removed: Vec::new(),
                 assemblies: Vec::new(),
                 owned_files: Vec::new(),
                 owned_folders: Vec::new(),
@@ -5489,7 +5609,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: vec!["Timeline".to_string(), "Other".to_string()],
             owned_files: vec![
                 (PathBuf::from("/p/Timeline.cs"), 0),
@@ -5598,7 +5719,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: vec![
                 "Burst.CodeGen".to_string(),
                 "Collections.CodeGen".to_string(),
@@ -5678,7 +5800,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: Vec::new(),
             owned_files: Vec::new(),
             owned_folders: Vec::new(),

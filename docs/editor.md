@@ -62,10 +62,14 @@ never replaces one a project names itself by `HintPath` — and the symbols and
 `global using`s the SDK would add for `ImplicitUsings` and `<Using>` (with `Alias`,
 `Static` and `Remove`), including from `Directory.Build.props` and
 `Directory.Build.targets` above an SDK project and what they import through
-`$(MSBuildThisFileDirectory)`. An SDK project sees the projects its references
+`$(MSBuildThisFileDirectory)`, and from the files of its packages that a restore lists in
+`obj/*.nuget.g.props` and `.targets`. A project's `global using`s are in effect in its own
+files only, those written in its source too. `<Compile Remove>` in any of these leaves a
+file out. An SDK project sees the projects its references
 reference too, except through `PrivateAssets` and where it asks for
 `DisableTransitiveProjectReferences`. A condition like `'$(TargetFramework)' == '…'` is
-compared with the project's framework; anything not understood counts as false. A Unity
+compared with what the project says (`Or`, `And`, `!`, parentheses and `Exists` are read);
+anything not understood counts as false, and what is inside a `<Target>` is not read. A Unity
 project without project files is assembled from the editor it was opened with
 (`Library/EditorInstance.json`), its packages and plugins. All of this takes
 milliseconds; a miss is possible only where MSBuild would have computed something, and

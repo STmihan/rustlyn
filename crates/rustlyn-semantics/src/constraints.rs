@@ -579,7 +579,8 @@ pub(crate) fn meets_constructor_constraint(binder: &Binder<'_>, argument: &Type)
         Type::Array { .. } => Some(false),
         Type::Tuple(_) => Some(true),
         Type::TypeParameter(parameter) => {
-            let detail = symbols.get(*parameter).as_type_parameter()?;
+            let declared = binder.first_declared(*parameter);
+            let detail = symbols.get(declared).as_type_parameter()?;
             (detail.constructor || detail.value_type || detail.unmanaged).then_some(true)
         }
         Type::Named { symbol, .. } => {

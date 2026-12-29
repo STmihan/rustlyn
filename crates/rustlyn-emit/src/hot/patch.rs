@@ -356,7 +356,24 @@ pub(crate) fn write(
 
     // What runs once when the patch is applied: a static field's changed
     // initializer, given to the loaded field, and a static constructor
-    // whose body changed.
+    // whose body changed. Of a field that Burst reads the value is in the
+    // native code of the jobs, which no patch reaches.
+    if !(changes.reinitialized.is_empty() && changes.rerun.is_empty()) {
+        for field in super::burst::fields_read(compilation) {
+            let owner = symbols.get(field).container;
+            if changes.reinitialized.contains(&field)
+                || changes
+                    .rerun
+                    .iter()
+                    .any(|&constructor| symbols.get(constructor).container == owner)
+            {
+                return Err(format!(
+                    "{}: Burst has its value in the code of a job; a reload brings it in",
+                    symbols.qualified_name(field)
+                ));
+            }
+        }
+    }
     for &id in changes.reinitialized.iter().chain(&changes.rerun) {
         let name = symbols.qualified_name(id);
         let owner = symbols.get(id).container.ok_or("a member outside a type")?;

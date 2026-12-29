@@ -1158,3 +1158,146 @@ fn calls_with_collections_inside_each_other_are_bound_in_time() {
         clean(&around(open, close));
     }
 }
+
+// MARK: - constraints that are inherited
+
+const NULLABLE_METHODS: &str = "#nullable enable
+interface I { void M<T>(T t) where T : struct; T? N<T>(T? t) where T : struct; T? O<T>(T? t) where T : class; T? Q<T>(T? t);
+              void Over<T>(T? t) where T : struct; void Over<T>(T? t) where T : class; }
+abstract class A { public abstract T? N<T>(T? t) where T : struct; public abstract T? O<T>(T? t) where T : class; public abstract T? Q<T>(T? t);
+                   public virtual void Over<T>(T? t) where T : struct { } public virtual void Over<T>(T? t) where T : class { } }
+";
+
+/// `T?` in the signature of an override is a `Nullable<T>` unless it says
+/// `class` or `default`, and in the body what the inherited constraint makes
+/// it.
+#[test]
+fn a_nullable_type_parameter_goes_by_the_inherited_constraint() {
+    clean(&format!(
+        "{NULLABLE_METHODS}
+         class X : I {{
+             void I.M<T>(T t) {{ T? n = null; if (n.HasValue) n = t; }}
+             T? I.N<T>(T? t) => t.HasValue ? t.Value : null;
+             T? I.O<T>(T? t) where T : class => t;
+             T? I.Q<T>(T? t) where T : default => t;
+             void I.Over<T>(T? t) {{ var v = t.Value; }}
+             void I.Over<T>(T? t) where T : class {{ t = null; }}
+         }}
+         class B : A {{
+             public override T? N<T>(T? t) {{ T? k = null; return k ?? t; }}
+             public override T? O<T>(T? t) where T : class => t;
+             public override T? Q<T>(T? t) where T : default => t;
+             public override void Over<T>(T? t) {{ var v = t.Value; }}
+             public override void Over<T>(T? t) where T : class {{ t = null; }}
+         }}
+         class C : B {{ public override T? N<T>(T? t) {{ T? k = null; return k ?? t; }} }}"
+    ));
+}
+
+/// Without `class` or `default` it is a method nobody has to override.
+#[test]
+fn a_nullable_type_parameter_without_its_constraint_overrides_nothing() {
+    assert_eq!(
+        errors(&format!(
+            "{NULLABLE_METHODS}
+             class B : A {{ public override T? N<T>(T? t) => t; public override T? O<T>(T? t) => t; public override T? Q<T>(T? t) => t; }}"
+        )),
+        ["CS0115", "CS0115", "CS0534", "CS0534"]
+    );
+    assert_eq!(
+        errors(
+            "interface I { T? O<T>(T? t) where T : class; }
+             class X : I { T? I.O<T>(T? t) { return t; } }"
+        ),
+        ["CS0535"]
+    );
+}
+
+/// An interface of the same name that takes no type arguments is another one,
+/// which the generic one implements.
+#[test]
+fn an_explicit_implementation_is_of_the_interface_it_names() {
+    let types = "interface I { void M(object o); }
+                 interface I<T> : I { void M(T t); void I.M(object o) { } }";
+    clean(&format!(
+        "{types} class C<T> : I<T> {{ void I<T>.M(T t) {{ }} }}"
+    ));
+    clean(&format!(
+        "{types} class C : I<int>, I<string> {{ void I<int>.M(int t) {{ }} void I<string>.M(string t) {{ }} }}"
+    ));
+    assert_eq!(
+        errors(&format!(
+            "{types} class C : I<int> {{ void I<int>.M(string t) {{ }} }}"
+        )),
+        ["CS0535"]
+    );
+}
+
+// MARK: - what a collection holds
+
+#[test]
+fn a_spread_of_something_else_is_an_error() {
+    let of = |statement: &str| {
+        errors(&format!(
+            "using System; using System.Collections.Generic;
+             class P {{ static void X(List<int> a) {{ }} static string S() => null; static void M(string[] s, long[] l, int[] i, object[] o) {{ {statement} }} }}"
+        ))
+    };
+    for wrong in [
+        "List<int> a = [.. s];",
+        "int[] a = [1, .. s, 2];",
+        "int[] a = [.. l];",
+        "List<string> a = [.. o];",
+        "X([.. s]);",
+        "List<List<int>> a = [[1], [S()]];",
+        "List<List<int>> a = [[1], [.. s]];",
+        "List<int> a = [.. i, S()];",
+    ] {
+        assert_eq!(
+            of(wrong).first().map(String::as_str),
+            Some("CS0029"),
+            "{wrong}"
+        );
+    }
+    for right in [
+        "List<long> a = [.. i];",
+        "List<object> a = [.. i, .. \"ab\", null];",
+        "List<int?> a = [.. i, null];",
+        "List<IEnumerable<object>> a = [.. new[] { s }];",
+    ] {
+        assert!(of(right).is_empty(), "{right}: {:?}", of(right));
+    }
+}
+
+/// A conditional of tuples without a type takes the one it is given, and
+/// says what is wrong where it is.
+#[test]
+fn branches_that_are_typeless_tuples_are_checked_against_the_target() {
+    let of = |statement: &str| {
+        errors(&format!(
+            "class P {{ static void F((string, int[]) p) {{ }} static void M(bool q, object o) {{ {statement} }} }}"
+        ))
+    };
+    for right in [
+        "F(q ? (\"a\", [1]) : (\"b\", [2]));",
+        "F(q switch { true => (\"a\", [1]), _ => (\"b\", null) });",
+        "F(o switch { int n => (\"a\", [n]), _ => (\"b\", []) });",
+        "(string, int[]) t = o switch { int n => (\"a\", [n]), _ => default };",
+    ] {
+        assert!(of(right).is_empty(), "{right}: {:?}", of(right));
+    }
+    assert_eq!(of("var x = q ? (\"a\", [1]) : (\"b\", [2]);"), ["CS0173"]);
+    assert_eq!(
+        of("var x = q switch { true => (\"a\", [1]), _ => (\"b\", [2]) };"),
+        ["CS8506"]
+    );
+    assert_eq!(
+        of("(string, int[]) t = q ? (\"a\", [1]) : (\"b\", [\"x\"]);"),
+        ["CS0029"]
+    );
+    assert_eq!(
+        of("(string, int[]) t = o switch { int n => (n, [n]), _ => default };"),
+        ["CS0029"]
+    );
+    assert_eq!(of("F(q ? (\"a\", [1]) : (\"b\", [\"x\"]));"), ["CS1503"]);
+}

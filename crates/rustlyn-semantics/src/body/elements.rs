@@ -1274,13 +1274,7 @@ impl BodyBinder<'_> {
         {
             let mut steps = Vec::new();
             let struct_parameter = matches!(&receiver.ty, Type::TypeParameter(parameter)
-                if self
-                    .binder
-                    .compilation()
-                    .symbols()
-                    .get(*parameter)
-                    .as_type_parameter()
-                    .is_some_and(|detail| detail.value_type));
+                if self.binder.is_struct_constrained(*parameter));
             let through = if generic_either && !struct_parameter {
                 self.keep_generic(receiver.clone(), &mut steps)
             } else {

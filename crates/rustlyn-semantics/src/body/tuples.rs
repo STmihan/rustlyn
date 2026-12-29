@@ -1071,10 +1071,7 @@ impl BodyBinder<'_> {
         };
         let symbols = self.binder.compilation().symbols();
         match &**element {
-            Type::TypeParameter(parameter) => symbols
-                .get(*parameter)
-                .as_type_parameter()
-                .is_some_and(|detail| detail.value_type),
+            Type::TypeParameter(parameter) => self.binder.is_struct_constrained(*parameter),
             Type::Named { symbol, .. } => {
                 !element.is_reference_type(symbols)
                     || symbols.get(*symbol).modifiers.contains(Modifiers::SEALED)
@@ -1091,13 +1088,7 @@ impl BodyBinder<'_> {
             receiver.kind,
             BoundExpressionKind::Local(_) | BoundExpressionKind::Parameter(_)
         ) && matches!(&receiver.ty, Type::TypeParameter(parameter)
-            if !self
-                .binder
-                .compilation()
-                .symbols()
-                .get(*parameter)
-                .as_type_parameter()
-                .is_some_and(|detail| detail.value_type))
+            if !self.binder.is_struct_constrained(*parameter))
     }
 
     /// A variable of a type parameter kept as it is now: copied, and where

@@ -605,6 +605,13 @@ impl Rule for Liveness<'_, '_, '_, '_> {
         }
     }
 
+    fn state(&self) -> Vec<String> {
+        let why = self.why.iter().map(|(name, why)| format!("{name}:{why}"));
+        let mut state: Vec<String> = self.tracked.iter().cloned().chain(why).collect();
+        state.sort_unstable();
+        state
+    }
+
     fn enter_loop(&mut self, statement: &SyntaxNode, facts: &mut Facts) {
         if statement.kind() == K::ForEachStatement
             && let Some(name) = statement.child_token_of_kind(K::IdentifierToken)
@@ -626,6 +633,20 @@ mod tests {
             "",
             &format!("{FILTER}  private Stash<Link> _link;\n  private Entity _target;\n{body}"),
         )
+    }
+
+    /// Each `yield return` makes the loops around it go round again: with a
+    /// walk for each time, 40 of them would be 2⁴⁰.
+    #[test]
+    fn loops_inside_each_other_are_walked_in_time() {
+        let begun = std::time::Instant::now();
+        let body = format!(
+            "  IEnumerable<int> M() {{ Entity last = _target; {} yield return 1; _health.Get(last).Value++; {} }}",
+            "foreach (var e in _filter) {".repeat(40),
+            "}".repeat(40)
+        );
+        assert_eq!(live(&body), ["_health.Get(last)"]);
+        assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
     }
 
     #[test]

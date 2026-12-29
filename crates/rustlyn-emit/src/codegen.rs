@@ -2956,6 +2956,39 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         self.emit_receiver(receiver)
     }
 
+    /// The receiver of a call to `member` with these arguments after it, and
+    /// whether it is left as a boxed value, which is called without
+    /// `constrained.`.
+    ///
+    /// A receiver of a type parameter is reached through its address, and an
+    /// argument may write the variable before the call: `item.M(F(ref item))`
+    /// calls `M` on the instance `item` held when the call began. A `T :
+    /// class` is called on its value, boxed; any other `T` on a copy where it
+    /// turns out to be a class (Roslyn's
+    /// `emitGenericReceiverCloneIfNecessary`).
+    fn emit_receiver_before(
+        &mut self,
+        receiver: &BoundExpression,
+        member: SymbolId,
+        arguments: &[BoundExpression],
+    ) -> Result<bool, EmitError> {
+        let generic = matches!(receiver.ty, Type::TypeParameter(parameter)
+                if !self.emitter.binder.is_struct_constrained(parameter))
+            && !self.emitter.is_extension_property(member)
+            && !arguments.iter().all(safe_after_receiver);
+        if generic && self.emitter.binder.held_by_reference(&receiver.ty) {
+            self.emit_expression(receiver, true)?;
+            let token = self.emitter.type_token(&receiver.ty)?;
+            self.stream.emit(Instruction::Box(token));
+            return Ok(true);
+        }
+        self.emit_member_receiver(receiver, member)?;
+        if generic {
+            self.clone_if_reference_type(&receiver.ty)?;
+        }
+        Ok(false)
+    }
+
     /// Whether a variable of this type holds its fields itself, so that a
     /// field's address is an offset from the variable's.
     ///
@@ -4705,12 +4738,8 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             let token = self.method_token_on(dispose, Some(&declared))?;
             let constraint = self.emitter.type_token(&declared)?;
             let skip = self.stream.label();
-            let symbols = self.emitter.compilation.symbols();
             let never_null = matches!(&declared, Type::TypeParameter(parameter)
-                if symbols
-                    .get(*parameter)
-                    .as_type_parameter()
-                    .is_some_and(|detail| detail.value_type));
+                if self.emitter.binder.is_struct_constrained(*parameter));
             if !never_null {
                 self.load_local(local);
                 self.stream.emit(Instruction::Box(constraint));
@@ -5869,10 +5898,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 // are known without a test (Roslyn's constant results).
                 let symbols = self.emitter.compilation.symbols();
                 let never_null = match &operand.ty {
-                    Type::TypeParameter(parameter) => symbols
-                        .get(*parameter)
-                        .as_type_parameter()
-                        .is_some_and(|detail| detail.value_type),
+                    Type::TypeParameter(parameter) => {
+                        self.emitter.binder.is_struct_constrained(*parameter)
+                    }
                     ty => {
                         self.emitter.is_value_type(ty)
                             && self.emitter.nullable_underlying(ty).is_none()
@@ -6201,12 +6229,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
 
     /// Whether a type parameter was written `where T : struct`.
     fn is_a_struct_parameter(&self, parameter: SymbolId) -> bool {
-        self.emitter
-            .compilation
-            .symbols()
-            .get(parameter)
-            .as_type_parameter()
-            .is_some_and(|detail| detail.value_type)
+        self.emitter.binder.is_struct_constrained(parameter)
     }
 
     fn emit_default(&mut self, ty: &Type) -> Result<(), EmitError> {
@@ -6792,36 +6815,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         let value_receiver = receiver
             .filter(|receiver| !is_type_name(receiver))
             .filter(|_| display_receiver.is_none());
-        // A receiver of a type parameter is reached through its address, and
-        // an argument may write the variable before the call: `item.M(F(ref
-        // item))` calls `M` on the instance `item` held when the call began.
-        // A `T : class` is called on its value, boxed; any other `T` on a copy
-        // where it turns out to be a class (Roslyn's
-        // `emitGenericReceiverCloneIfNecessary`).
-        let mut boxed_reference = false;
-        if let Some(receiver) = value_receiver {
-            let generic = matches!(receiver.ty, Type::TypeParameter(parameter)
-                    if !self
-                        .emitter
-                        .compilation
-                        .symbols()
-                        .get(parameter)
-                        .as_type_parameter()
-                        .is_some_and(|detail| detail.value_type))
-                && !self.emitter.is_extension_property(method)
-                && !arguments.iter().all(safe_after_receiver);
-            if generic && self.emitter.binder.held_by_reference(&receiver.ty) {
-                self.emit_expression(receiver, true)?;
-                let token = self.emitter.type_token(&receiver.ty)?;
-                self.stream.emit(Instruction::Box(token));
-                boxed_reference = true;
-            } else {
-                self.emit_member_receiver(receiver, method)?;
-                if generic {
-                    self.clone_if_reference_type(&receiver.ty)?;
-                }
-            }
-        }
+        let boxed_reference = match value_receiver {
+            Some(receiver) => self.emit_receiver_before(receiver, method, arguments)?,
+            None => false,
+        };
         if let Some(holder) = display_receiver {
             self.push_holder(holder);
         }
@@ -9229,6 +9226,11 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                 self.emit_statement(declaration)?;
                 continue;
             };
+            if self.is_string(&value.ty) && !self.string_gives_its_reference() {
+                let pinned = self.emit_fixed_string(value, *local)?;
+                pins.push((pinned, true));
+                continue;
+            }
             let element_sig = self.emitter.sig_type(element)?;
             let pinned = self.locals.len() as u16;
             self.locals
@@ -9236,7 +9238,7 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     element_sig,
                 )))));
             self.local_types.push(Type::Error);
-            pins.push(pinned);
+            pins.push((pinned, false));
 
             let done = self.stream.label();
             let nothing = self.stream.label();
@@ -9258,13 +9260,70 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
         // collector to move what it pointed at. A body that always returns
         // has no way out to unpin on.
         if self.stream.end_reachable() {
-            for pinned in pins {
-                self.stream.emit(Instruction::LoadInt32(0));
-                self.stream.emit(Instruction::ConvertU);
+            for (pinned, object) in pins {
+                if object {
+                    self.stream.emit(Instruction::LoadNull);
+                } else {
+                    self.stream.emit(Instruction::LoadInt32(0));
+                    self.stream.emit(Instruction::ConvertU);
+                }
                 self.stream.emit(Instruction::StoreLocal(pinned));
             }
         }
         Ok(())
+    }
+
+    /// Whether `string` has the `GetPinnableReference` that .NET Core added:
+    /// .NET Standard and Unity's .NET Framework do not.
+    fn string_gives_its_reference(&self) -> bool {
+        let compilation = self.emitter.compilation;
+        compilation
+            .type_by_metadata_name("System.String")
+            .is_none_or(|string| {
+                !compilation
+                    .symbols()
+                    .lookup(string, "GetPinnableReference")
+                    .is_empty()
+            })
+    }
+
+    /// `fixed (char* p = text)` where `string` does not give the reference:
+    /// the string itself is pinned, and its characters are
+    /// `RuntimeHelpers.OffsetToStringData` after its start, as `csc` has it.
+    fn emit_fixed_string(
+        &mut self,
+        value: &BoundExpression,
+        pointer: LocalId,
+    ) -> Result<u16, EmitError> {
+        let pinned = self.locals.len() as u16;
+        self.locals
+            .push(SigType::Pinned(Box::new(SigType::Primitive(
+                ElementType::String,
+            ))));
+        self.local_types.push(Type::Error);
+        self.emit_expression(value, true)?;
+        self.stream.emit(Instruction::StoreLocal(pinned));
+        self.begin_store(pointer);
+        self.stream.emit(Instruction::LoadLocal(pinned));
+        self.stream.emit(Instruction::ConvertI);
+        self.end_store(pointer);
+        let done = self.stream.label();
+        self.load_local(pointer);
+        self.stream.emit(Instruction::BranchIfFalse(done));
+        self.begin_store(pointer);
+        self.load_local(pointer);
+        let offset = self.emitter.framework_member(
+            "System.Runtime.CompilerServices.RuntimeHelpers",
+            "get_OffsetToStringData",
+            false,
+            &SigType::Primitive(ElementType::I4),
+            &[],
+        );
+        self.stream.call_effect(Instruction::Call(offset), 0, 1);
+        self.stream.emit(Instruction::Add);
+        self.end_store(pointer);
+        self.stream.mark(done);
+        Ok(pinned)
     }
 
     /// Pins what one `fixed` declaration names into `pinned`, branching to
@@ -9301,12 +9360,10 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
                     BoundExpressionKind::Local(_) | BoundExpressionKind::Parameter(_)
                 )
             {
-                let symbols = self.emitter.compilation.symbols();
                 let may_be_null = match &subject.ty {
-                    Type::TypeParameter(symbol) => !symbols
-                        .get(*symbol)
-                        .as_type_parameter()
-                        .is_some_and(|detail| detail.value_type),
+                    Type::TypeParameter(symbol) => {
+                        !self.emitter.binder.is_struct_constrained(*symbol)
+                    }
                     other => !self.emitter.is_value_type(other),
                 };
                 if self.emitter.nullable_underlying(&subject.ty).is_some() {
@@ -11972,11 +12029,14 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             .contains(Modifiers::STATIC);
         // `I2<string, string>.E += h` names the construction the static
         // event is on, and there is nothing to load for that.
-        if let Some(receiver) = receiver.filter(|_| !is_static) {
-            // A struct's accessor is called on the struct where it lives,
-            // and a `T`'s through the address `constrained.` reads.
-            self.emit_member_receiver(receiver, event)?;
-        }
+        // A struct's accessor is called on the struct where it lives, and a
+        // `T`'s through the address `constrained.` reads.
+        let boxed_reference = match receiver.filter(|_| !is_static) {
+            Some(receiver) => {
+                self.emit_receiver_before(receiver, event, std::slice::from_ref(handler))?
+            }
+            None => false,
+        };
         self.emit_expression(handler, true)?;
         // `T.E += h` where `T : I<T>` and `E` is a static abstract event: the
         // interface's accessor, reached through the type parameter.
@@ -12025,7 +12085,9 @@ impl<'a, 'b> BodyEmitter<'a, 'b> {
             matches!(receiver.kind, BoundExpressionKind::Base) || self.is_base_of(receiver)
         });
         let instruction = if instance && !through_base {
-            if let Some(ty @ Type::TypeParameter(_)) = &receiver_type {
+            if let Some(ty @ Type::TypeParameter(_)) = &receiver_type
+                && !boxed_reference
+            {
                 let constraint = self.emitter.type_token(ty)?;
                 self.stream.emit(Instruction::Constrained(constraint));
             }

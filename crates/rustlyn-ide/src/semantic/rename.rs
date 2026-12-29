@@ -813,7 +813,7 @@ impl Semantic {
         out
     }
 
-    /// The uses of a `global using X = ...;` alias, in every file.
+    /// The uses of a `global using X = ...;` alias, in every file it reaches.
     fn alias_changes_everywhere(
         &self,
         asked: &Path,
@@ -826,7 +826,8 @@ impl Semantic {
             alias_changes(view, view.root.span(), old, written),
         )];
         for (&tree, path) in &self.paths {
-            if tree == view.tree {
+            let assembly = self.compilation.tree_assembly(tree);
+            if tree == view.tree || !self.compilation.global_usings_reach(view.tree, assembly) {
                 continue;
             }
             if let Some(mut other) = self.view(tree) {

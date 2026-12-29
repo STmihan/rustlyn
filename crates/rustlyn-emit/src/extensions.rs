@@ -265,7 +265,7 @@ impl Emitter<'_> {
         let owner = (grouping.0 & 0x00FF_FFFF) << 1;
         self.display_generics = generics.clone();
         for (number, parameter) in generics.iter().enumerate() {
-            let flags = generic_param_flags(self.compilation.symbols(), *parameter) & !0x0003u16;
+            let flags = generic_param_flags(&self.binder, *parameter) & !0x0003u16;
             self.metadata
                 .add_generic_param(number as u16, flags, owner, &format!("$T{number}"));
             self.write_constraints(owner, number as u16, *parameter)?;
@@ -337,7 +337,7 @@ impl Emitter<'_> {
             self.display_generics = generics.clone();
             for (number, parameter) in generics.iter().enumerate() {
                 let symbols = self.compilation.symbols();
-                let flags = generic_param_flags(symbols, *parameter) & !0x0003u16;
+                let flags = generic_param_flags(&self.binder, *parameter) & !0x0003u16;
                 let name = symbols.get(*parameter).name.clone();
                 self.metadata
                     .add_generic_param(number as u16, flags, owner, &name);
@@ -436,7 +436,7 @@ impl Emitter<'_> {
         let owner = ((token.0 & 0x00FF_FFFF) << 1) | 1;
         for (number, parameter) in own.iter().enumerate() {
             let symbols = self.compilation.symbols();
-            let flags = generic_param_flags(symbols, *parameter) & !0x0003u16;
+            let flags = generic_param_flags(&self.binder, *parameter) & !0x0003u16;
             let name = symbols.get(*parameter).name.clone();
             self.metadata
                 .add_generic_param(number as u16, flags, owner, &name);

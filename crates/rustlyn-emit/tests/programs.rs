@@ -6917,3 +6917,26 @@ class T {
         "4\n251\n144\n144\n31\n-128\n-32766\n-31072\nd\n0\n0\n65535\n4294967295\n205032704\n1\n-2147483648\n20\n23089744183296\n22\n7.666666666666667\n32\nTrue\nx1c1.5BTrue\nC\n4\n254\n4\n-32768\n4\n4\n4 0\n11 1\n4\nFalse\n-2147483648\noverflow\noverflow2\noverflow3\noverflow4\noverflow5\noverflow6\noverflow7\n4\n36\n",
     );
 }
+
+/// The core library these tests are compiled with has no
+/// `String.GetPinnableReference`, as .NET Standard and Unity's have none: the
+/// string is pinned itself.
+#[test]
+fn a_string_is_pinned_where_it_gives_no_reference() {
+    check(
+        "pinned_strings",
+        r#"using System;
+unsafe class P {
+    static string Get(string s) { Console.Write("get "); return s; }
+    static int Sum(string s) { int sum = 0; fixed (char* p = s) { if (p == null) return -1; for (char* q = p; *q != 0; q++) sum += *q; } return sum; }
+    static void Two(string a, string b) { fixed (char* p = Get(a), q = b) { Console.WriteLine(*p + *q); } }
+    static char First(string s) { fixed (char* p = s) return *p; }
+    static void Main() {
+        Console.WriteLine(Sum("abc")); Console.WriteLine(Sum(null)); Console.WriteLine(Sum("")); Two("a", "b"); Console.WriteLine(First("xyz"));
+        fixed (char* p = "const") { char* z = p; Console.WriteLine(z[4]); }
+    }
+}
+"#,
+        "294\n-1\n0\nget 195\nx\nt\n",
+    );
+}

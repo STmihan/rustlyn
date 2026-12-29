@@ -4,8 +4,9 @@ use rustlyn_diagnostics::ErrorCode;
 use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
+use super::expressions::holds_a_null;
 use super::own_type::{HeldValue, waits_for_a_type};
-use super::{BodyBinder, identifier_text, typeless};
+use super::{BodyBinder, holds_a_waiting, identifier_text, typeless};
 use crate::binder::Diagnostics;
 use crate::bound::{
     BoundCaseLabel, BoundExpression, BoundExpressionKind, BoundListPattern, BoundListSlice,
@@ -1612,13 +1613,12 @@ impl BodyBinder<'_> {
             // pattern's variable in a value that has no type until the
             // target gives it one: where the target is known, the value is
             // converted here, while the variable is still in scope.
+            let waits = typeless(&value) || holds_a_waiting(&value);
             if let Some(target) = target
-                && typeless(&value)
+                && waits
             {
-                value = self.convert(value, target);
-            } else if typeless(&value)
-                && let Some(scope) = self.scopes.last()
-            {
+                value = self.waiting_value_as(value, target);
+            } else if waits && let Some(scope) = self.scopes.last() {
                 waiting.push((arms.len(), scope.clone()));
             }
             self.pop_scope();
@@ -1688,7 +1688,11 @@ impl BodyBinder<'_> {
                         && (contains_error(&arm.value.ty)
                             || !self.binder.converts_implicitly(&ty, &arm.value.ty)))
             });
-            if !agreed && !ty.is_error() {
+            // `("a", [1])` and `("a", null)` have no type for the others to
+            // be of.
+            let untyped = holds_a_null(&ty)
+                || (contains_error(&ty) && arms.iter().any(|arm| holds_a_waiting(&arm.value)));
+            if untyped || (!agreed && !ty.is_error()) {
                 let types = arms
                     .iter()
                     .filter(|arm| !typeless(&arm.value) || waits_for_a_type(&arm.value))
@@ -1777,9 +1781,20 @@ impl BodyBinder<'_> {
             let value = std::mem::replace(&mut arms[at].value, BoundExpression::error(span));
             self.scopes.push(scope);
             self.siblings.push(false);
-            arms[at].value = self.convert(value, ty);
+            arms[at].value = self.waiting_value_as(value, ty);
             self.pop_scope();
         }
+    }
+
+    /// A value that has no type itself as a `ty`: the elements of a tuple are
+    /// told where they are not what it holds.
+    fn waiting_value_as(&mut self, value: BoundExpression, ty: &Type) -> BoundExpression {
+        if holds_a_waiting(&value)
+            && let Some(written) = self.syntax_at(value.span)
+        {
+            self.check_assignable(&written, &value, ty);
+        }
+        self.convert(value, ty)
     }
 
     /// A `switch` expression as a `ty`, which each arm is converted to; the

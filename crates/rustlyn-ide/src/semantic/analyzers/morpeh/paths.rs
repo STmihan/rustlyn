@@ -15,6 +15,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use rustlyn_syntax::{SyntaxKind as K, SyntaxNode};
+use rustlyn_text::TextSpan;
 
 /// What holds at a point.
 pub(super) type Facts = BTreeSet<String>;
@@ -55,6 +56,13 @@ pub(super) trait Rule {
     /// The body of a loop inside the walk is entered.
     fn enter_loop(&mut self, _statement: &SyntaxNode, _facts: &mut Facts) {}
 
+    /// What the rule keeps besides the facts and goes by later, in an order
+    /// that does not vary: a loop entered with the same facts and the same
+    /// state is the same walk.
+    fn state(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// The walk is left: `at` is the statement, or the root for the end.
     fn exit(&mut self, _how: Exit, _at: &SyntaxNode, _facts: &Facts) {}
 }
@@ -65,6 +73,13 @@ enum Target {
     Switch,
 }
 
+/// A loop walked before, which left the rule's state as it was.
+struct Walked {
+    entry: Facts,
+    state: Vec<String>,
+    after: Option<Facts>,
+}
+
 struct Walker<'r, R: Rule> {
     rule: &'r mut R,
     how: Join,
@@ -73,6 +88,9 @@ struct Walker<'r, R: Rule> {
     targets: Vec<(Target, Vec<Facts>, Vec<Facts>)>,
     /// `bool ready = condition;` locals given a condition once.
     aliases: HashMap<String, SyntaxNode>,
+    /// The loops walked so far. A body is walked twice, and a loop in it
+    /// would be four times, and one in that eight.
+    walked: HashMap<TextSpan, Vec<Walked>>,
     gave_up: bool,
 }
 
@@ -86,6 +104,7 @@ pub(super) fn walk<R: Rule>(rule: &mut R, root: &SyntaxNode, entry: Facts) -> bo
         how,
         targets: Vec::new(),
         aliases: aliases(root),
+        walked: HashMap::new(),
         gave_up: false,
     };
     let end = if is_statement(root.kind()) {
@@ -446,9 +465,42 @@ impl<R: Rule> Walker<'_, R> {
         self.looped(statement, facts, condition.as_ref(), &steps, &body, true)
     }
 
-    /// A loop: the body walked from what holds on entering it, then again
-    /// from what holds when it comes round, when that is different.
+    /// A loop, walked unless it was from the same facts already.
     fn looped(
+        &mut self,
+        statement: &SyntaxNode,
+        entry: Facts,
+        condition: Option<&SyntaxNode>,
+        steps: &[SyntaxNode],
+        body: &SyntaxNode,
+        test_first: bool,
+    ) -> Option<Facts> {
+        let state = self.rule.state();
+        if let Some(known) = self.walked.get(&statement.span()).and_then(|walks| {
+            walks
+                .iter()
+                .find(|walk| walk.entry == entry && walk.state == state)
+        }) {
+            return known.after.clone();
+        }
+        let after = self.rounds(statement, entry.clone(), condition, steps, body, test_first);
+        if !self.gave_up && self.rule.state() == state {
+            self.walked
+                .entry(statement.span())
+                .or_default()
+                .push(Walked {
+                    entry,
+                    state,
+                    after: after.clone(),
+                });
+        }
+        after
+    }
+
+    /// The rounds of a loop: the body walked from what holds on entering it,
+    /// then again from what holds when it comes round, when that is
+    /// different.
+    fn rounds(
         &mut self,
         statement: &SyntaxNode,
         entry: Facts,
@@ -690,6 +742,7 @@ pub(super) fn assume<R: Rule>(
         how,
         targets: Vec::new(),
         aliases: HashMap::new(),
+        walked: HashMap::new(),
         gave_up: false,
     };
     walker.assume(condition, value, facts);

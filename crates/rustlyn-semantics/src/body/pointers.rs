@@ -239,10 +239,7 @@ impl BodyBinder<'_> {
                     .is_some_and(|kind| !kind.is_reference_type())
                     && self.binder.nullable_underlying(&ty).is_none()
             }
-            Type::TypeParameter(symbol) => symbols
-                .get(*symbol)
-                .as_type_parameter()
-                .is_some_and(|detail| detail.value_type),
+            Type::TypeParameter(symbol) => self.binder.is_struct_constrained(*symbol),
             _ => false,
         };
         // A variable is tested where it is, and called on where it is: a
