@@ -1839,7 +1839,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: vec![
                 "App".to_string(),
                 "App.Editor".to_string(),
@@ -1955,7 +1956,8 @@ mod tests {
             everything: true,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: ["Hidden", "Shown", "Top", "Apart"]
                 .map(str::to_string)
                 .to_vec(),

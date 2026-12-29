@@ -80,9 +80,15 @@ pub struct Project {
     pub references: Vec<PathBuf>,
     /// Preprocessor symbols, the union over every project.
     pub symbols: Vec<String>,
-    /// Source nobody wrote but every file sees, such as the `global using`
-    /// directives the SDK generates for `<ImplicitUsings>`.
-    pub generated: String,
+    /// The `global using` directives nobody wrote in the source of each of
+    /// `assemblies`, by index: those the SDK generates for
+    /// `<ImplicitUsings>` and the `<Using>` items of the project and its
+    /// packages. Empty where there are none.
+    pub assembly_usings: Vec<String>,
+    /// What an SDK project does not compile of its folder, by the folder:
+    /// its `<Compile Remove>` patterns and those of its packages, relative
+    /// to the folder and with `/` between their parts.
+    pub removed: Vec<(PathBuf, Vec<String>)>,
     /// The assemblies the source is built into, one per project: a
     /// reference that names one of them in an `[InternalsVisibleTo]` shows
     /// it its internals. Unity's engine does that for its own packages.
@@ -290,6 +296,7 @@ impl Project {
                 .resize(count, WarningOptions::default());
             project.assembly_nullable.resize(count, false);
             project.assembly_friends.resize(count, Vec::new());
+            project.assembly_usings.resize(count, String::new());
             let index_of: HashMap<&str, u16> = project
                 .assemblies
                 .iter()
@@ -538,6 +545,9 @@ impl Project {
     }
 
     /// Whether `path` is compiled, given a list the editor already has.
+    ///
+    /// A file is a matter of the innermost project it is under, which may
+    /// say that it is not compiled.
     #[must_use]
     pub fn compiles(&self, path: &Path) -> bool {
         (self.everything && !in_ignored_folder(path))
@@ -546,7 +556,65 @@ impl Project {
                 && !self
                     .intermediates
                     .iter()
-                    .any(|folder| path.starts_with(folder)))
+                    .any(|folder| path.starts_with(folder))
+                && !self.is_removed(path))
+    }
+
+    /// Whether the project `path` is under says `<Compile Remove>` of it.
+    fn is_removed(&self, path: &Path) -> bool {
+        self.removed.iter().any(|(folder, patterns)| {
+            matches_any(patterns, folder, path)
+                // A project further in says it of its own files.
+                && !self.roots.iter().any(|root| {
+                    root != folder && root.starts_with(folder) && path.starts_with(root)
+                })
+        })
+    }
+}
+
+/// Whether a file under `folder` is one that `patterns` name.
+fn matches_any(patterns: &[String], folder: &Path, path: &Path) -> bool {
+    let Ok(inside) = path.strip_prefix(folder) else {
+        return false;
+    };
+    // Asked of every file of the project and every pattern, most of which
+    // name one file: that takes no more than comparing the two.
+    let inside = inside.to_string_lossy().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    patterns.iter().any(|pattern| {
+        let Some(star) = pattern.find('*') else {
+            return pattern.eq_ignore_ascii_case(&inside);
+        };
+        let starts_alike = inside
+            .as_bytes()
+            .get(..star)
+            .is_some_and(|start| start.eq_ignore_ascii_case(&pattern.as_bytes()[..star]));
+        if !starts_alike {
+            return false;
+        }
+        if parts.is_empty() {
+            parts.extend(inside.split('/'));
+        }
+        let pattern: Vec<&str> = pattern.split('/').collect();
+        matches_glob(&pattern, &parts)
+    })
+}
+
+/// A glob of MSBuild against a path, part by part: `**` is any number of
+/// folders, and anything under a folder where it is the last part. Case
+/// makes no difference, as it makes none to MSBuild.
+fn matches_glob(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern, path) {
+        ([], []) => true,
+        (["**"], [_, ..]) => true,
+        (["**", rest @ ..], _) => {
+            (0..=path.len()).any(|skipped| matches_glob(rest, &path[skipped..]))
+        }
+        ([first, rest @ ..], [name, inside @ ..]) => {
+            wildcard(&first.to_ascii_lowercase(), &name.to_ascii_lowercase())
+                && matches_glob(rest, inside)
+        }
+        _ => false,
     }
 }
 
@@ -971,7 +1039,7 @@ pub(crate) fn native_path(path: &str) -> PathBuf {
 // MARK: - reading a project file
 
 /// What one `.csproj` says.
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub(crate) struct ProjectFile {
     /// The project file itself.
     path: PathBuf,
@@ -1008,7 +1076,10 @@ pub(crate) struct ProjectFile {
     defines: Vec<String>,
     pub(crate) hint_paths: Vec<PathBuf>,
     compile: Vec<PathBuf>,
-    implicit_usings: bool,
+    /// `<Compile Remove>`: what is not compiled of the project's folder.
+    removed: Vec<String>,
+    /// `<ImplicitUsings>`, as written: `enable` and `true` turn them on.
+    implicit_usings: String,
     /// `<Using>` items: the namespace or type, whether it is `static`, and
     /// the alias it is given, if any.
     usings: Vec<(String, bool, Option<String>)>,
@@ -1021,53 +1092,174 @@ pub(crate) struct ProjectFile {
     pub(crate) nullable: bool,
 }
 
-/// Whether an MSBuild condition holds, as far as comparing strings says:
-/// `'$(TargetFramework)' == 'net8.0'`, joined by `Or` and `And`. A property
-/// other than the framework is empty, as one nobody set is; anything this
-/// cannot read — a property function — does not hold.
-fn holds(condition: &str, framework: &str) -> bool {
-    let lower = condition.to_ascii_lowercase();
-    if lower.contains("$([") || (lower.contains('(') && !lower.contains("$(")) {
-        return false;
+/// The properties a condition may ask about that are known without an
+/// evaluation; any other is empty, as one nobody set is.
+#[derive(Clone, Copy, Debug, Default)]
+struct Properties<'a> {
+    framework: &'a str,
+    implicit_usings: &'a str,
+    /// `$(NuGetPackageRoot)`, with a separator at its end.
+    packages: &'a str,
+}
+
+impl Properties<'_> {
+    fn value(&self, name: &str) -> &str {
+        match name.to_ascii_lowercase().as_str() {
+            "targetframework" => self.framework,
+            "implicitusings" => self.implicit_usings,
+            "nugetpackageroot" => self.packages,
+            "language" => "C#",
+            _ => "",
+        }
     }
-    let value = |operand: &str| -> Option<String> {
-        let operand = operand.trim();
-        let inner = operand
-            .strip_prefix('\'')
-            .and_then(|rest| rest.strip_suffix('\''))
-            .unwrap_or(operand);
-        if inner.contains("$(") && !inner.starts_with("$(") {
-            return None;
-        }
-        Some(
-            match inner
-                .strip_prefix("$(")
-                .and_then(|rest| rest.strip_suffix(')'))
+
+    /// `text` with every property in it replaced, or `None` where it holds
+    /// what only MSBuild can work out: a function, an item, metadata.
+    fn expand(&self, text: &str) -> Option<String> {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(['$', '@', '%']) {
+            out.push_str(&rest[..at]);
+            let Some(inside) = rest[at + 1..].strip_prefix('(') else {
+                out.push_str(&rest[at..=at]);
+                rest = &rest[at + 1..];
+                continue;
+            };
+            let end = inside.find(')')?;
+            let name = &inside[..end];
+            if !rest[at..].starts_with('$')
+                || !name
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
             {
-                Some(property) if property.eq_ignore_ascii_case("TargetFramework") => {
-                    framework.to_ascii_lowercase()
-                }
-                Some(_) => String::new(),
-                None => inner.to_ascii_lowercase(),
-            },
-        )
-    };
-    let comparison = |part: &str| -> bool {
-        let (left, right, equal) = if let Some((left, right)) = part.split_once("==") {
-            (left, right, true)
-        } else if let Some((left, right)) = part.split_once("!=") {
-            (left, right, false)
-        } else {
-            return false;
-        };
-        match (value(left), value(right)) {
-            (Some(left), Some(right)) => (left == right) == equal,
-            _ => false,
+                return None;
+            }
+            out.push_str(self.value(name));
+            rest = &inside[end + 1..];
         }
+        out.push_str(rest);
+        Some(out)
+    }
+}
+
+/// Whether an MSBuild condition holds, as far as comparing strings says:
+/// `'$(TargetFramework)' == 'net8.0'`, with `Or`, `And`, `!`, parentheses and
+/// `Exists`. Anything this cannot read — a property function, a comparison of
+/// numbers — does not hold.
+fn holds(condition: &str, properties: &Properties<'_>) -> bool {
+    let mut reader = Condition {
+        rest: condition,
+        properties,
     };
-    lower
-        .split(" or ")
-        .any(|alternative| alternative.split(" and ").all(comparison))
+    let answer = reader.any();
+    answer == Some(true) && reader.rest.trim().is_empty()
+}
+
+struct Condition<'a> {
+    rest: &'a str,
+    properties: &'a Properties<'a>,
+}
+
+impl<'a> Condition<'a> {
+    /// `a or b`: true where one of them is, whatever cannot be read.
+    fn any(&mut self) -> Option<bool> {
+        let mut answer = self.all();
+        while self.word("or") {
+            answer = match (answer, self.all()) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            };
+        }
+        answer
+    }
+
+    fn all(&mut self) -> Option<bool> {
+        let mut answer = self.one();
+        while self.word("and") {
+            answer = match (answer, self.one()) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            };
+        }
+        answer
+    }
+
+    fn one(&mut self) -> Option<bool> {
+        if self.sign("(") {
+            let answer = self.any();
+            return if self.sign(")") { answer } else { None };
+        }
+        if !self.rest.trim_start().starts_with("!=") && self.sign("!") {
+            return self.one().map(|answer| !answer);
+        }
+        if self.word("exists") {
+            if !self.sign("(") {
+                return None;
+            }
+            let path = self.operand();
+            if !self.sign(")") {
+                return None;
+            }
+            // Relative to the project, which only what is absolute is not.
+            let path = native_path(&path?);
+            return path.is_absolute().then(|| path.exists());
+        }
+        let left = self.operand();
+        let equal = if self.sign("==") {
+            true
+        } else if self.sign("!=") {
+            false
+        } else {
+            return match left?.to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        };
+        let right = self.operand();
+        Some(left?.trim().eq_ignore_ascii_case(right?.trim()) == equal)
+    }
+
+    /// A string in quotes, a property, or a bare word.
+    fn operand(&mut self) -> Option<String> {
+        let rest = self.rest.trim_start();
+        let (text, after) = if let Some(quoted) = rest.strip_prefix('\'') {
+            quoted.split_once('\'')?
+        } else if rest.starts_with("$(") {
+            let end = rest.find(')')?;
+            (&rest[..=end], &rest[end + 1..])
+        } else {
+            let end = rest
+                .find(|c: char| c.is_whitespace() || "()=!<>'".contains(c))
+                .unwrap_or(rest.len());
+            rest.split_at(end)
+        };
+        self.rest = after;
+        self.properties.expand(text)
+    }
+
+    fn sign(&mut self, sign: &str) -> bool {
+        let after = self.rest.trim_start().strip_prefix(sign);
+        if let Some(after) = after {
+            self.rest = after;
+        }
+        after.is_some()
+    }
+
+    /// A word of the language, in any case, that nothing goes on after.
+    fn word(&mut self, word: &str) -> bool {
+        let rest = self.rest.trim_start();
+        let found = rest
+            .get(..word.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(word))
+            && !rest[word.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        if found {
+            self.rest = &rest[word.len()..];
+        }
+        found
+    }
 }
 
 /// A path with `$(MSBuildThisFileDirectory)` taken out of it, however its
@@ -1339,6 +1531,14 @@ impl ProjectFile {
                         let items = compile_items(&project.directory, include);
                         project.compile.extend(items);
                     }
+                    if sdk && !element.in_target {
+                        let properties = Properties {
+                            framework: &framework,
+                            implicit_usings: &project.implicit_usings.clone(),
+                            ..Properties::default()
+                        };
+                        project.read_removed(&element, &properties);
+                    }
                 }
                 "Import" => {
                     // A shared project: its files are compiled as this one's.
@@ -1437,10 +1637,13 @@ impl ProjectFile {
         };
         let here = path.parent().unwrap_or(Path::new(""));
         for element in Xml::new(&text).elements().into_iter().filter(|element| {
-            element
-                .conditions
-                .iter()
-                .all(|condition| holds(condition, framework))
+            element.conditions.iter().all(|condition| {
+                let properties = Properties {
+                    framework,
+                    ..Properties::default()
+                };
+                holds(condition, &properties)
+            })
         }) {
             match element.name {
                 "Import" if depth < 4 => {
@@ -1473,9 +1676,137 @@ impl ProjectFile {
                     }
                 }
                 "ImplicitUsings" | "Using" => self.read_using(&element),
+                "Compile" if !element.in_target => {
+                    self.read_removed(
+                        &element,
+                        &Properties {
+                            framework,
+                            ..Properties::default()
+                        },
+                    );
+                }
                 _ => self.read_visibility(&element),
             }
         }
+    }
+
+    /// What the packages of the project add to its build and this reads:
+    /// `<Using>` items and `<Compile Remove>`. A restore writes which files of
+    /// theirs MSBuild imports, in `intermediate` beside
+    /// `project.assets.json`.
+    pub(crate) fn read_packages(&mut self, intermediate: &Path) {
+        let Some(name) = self.path.file_name().map(|name| name.to_string_lossy()) else {
+            return;
+        };
+        let lists =
+            ["props", "targets"].map(|kind| intermediate.join(format!("{name}.nuget.g.{kind}")));
+        let Ok(first) = std::fs::read_to_string(&lists[0]) else {
+            return;
+        };
+        // The first of the folders packages are in is `$(NuGetPackageRoot)`,
+        // written there with properties of its own.
+        let Some(mut packages) = Xml::new(&first)
+            .elements()
+            .into_iter()
+            .find(|element| element.name == "NuGetPackageFolders")
+            .and_then(|element| element.text)
+            .and_then(|folders| folders.split(';').next().map(|one| one.trim().to_string()))
+            .filter(|folder| !folder.is_empty())
+        else {
+            return;
+        };
+        if !packages.ends_with(['/', '\\']) {
+            packages.push('/');
+        }
+        let framework = self.frameworks.first().cloned().unwrap_or_default();
+        let implicit_usings = self.implicit_usings.clone();
+        let properties = Properties {
+            framework: &framework,
+            implicit_usings: &implicit_usings,
+            packages: &packages,
+        };
+        for list in &lists {
+            self.read_package_file(list, &properties, 0);
+        }
+    }
+
+    fn read_package_file(&mut self, path: &Path, properties: &Properties<'_>, depth: usize) {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
+        // Most say nothing that matters here, and some are long.
+        if !["<Import", "<Using", "<Compile"]
+            .iter()
+            .any(|said| text.contains(said))
+        {
+            return;
+        }
+        let here = path.parent().unwrap_or(Path::new(""));
+        for element in Xml::new(&text).elements() {
+            if element.in_target
+                || !matches!(element.name, "Import" | "Using" | "Compile")
+                || !element
+                    .conditions
+                    .iter()
+                    .all(|condition| holds(condition, properties))
+            {
+                continue;
+            }
+            match element.name {
+                "Import" if depth < 6 => {
+                    let imported = element
+                        .attribute("Project")
+                        .map(without_this_file_directory)
+                        .and_then(|imported| properties.expand(&imported));
+                    if let Some(imported) = imported {
+                        let imported = normalized(&here.join(native_path(&imported)));
+                        self.read_package_file(&imported, properties, depth + 1);
+                    }
+                }
+                // What the project takes out it takes out of these too.
+                "Using"
+                    if element
+                        .attribute("Include")
+                        .is_none_or(|name| !self.removed_usings.iter().any(|one| one == name)) =>
+                {
+                    self.read_using(&element);
+                }
+                "Compile" => self.read_removed(&element, properties),
+                _ => {}
+            }
+        }
+    }
+
+    /// `<Compile Remove>`: patterns relative to the project, whichever file
+    /// says them. One with a property nobody knows, or an item, is left.
+    fn read_removed(&mut self, element: &Element<'_>, properties: &Properties<'_>) {
+        let Some(patterns) = element.attribute("Remove") else {
+            return;
+        };
+        if !element
+            .conditions
+            .iter()
+            .all(|condition| holds(condition, properties))
+        {
+            return;
+        }
+        let new: Vec<String> = patterns
+            .split(';')
+            .map(|pattern| pattern.trim().replace('\\', "/"))
+            .map(|pattern| pattern.trim_start_matches("./").to_string())
+            .filter(|pattern| !pattern.is_empty() && !pattern.contains(['$', '@', '%']))
+            .collect();
+        let directory = std::mem::take(&mut self.directory);
+        self.compile
+            .retain(|path| !matches_any(&new, &directory, path));
+        self.directory = directory;
+        self.removed.extend(new);
+    }
+
+    /// Whether the project leaves `path`, a file of its folder, out.
+    pub(crate) fn removes(&self, path: &Path) -> bool {
+        matches_any(&self.removed, &self.directory, path)
+            && !self.compile.iter().any(|one| one == path)
     }
 
     /// Who sees the internals of the project, and which projects it sees.
@@ -1544,7 +1875,9 @@ impl ProjectFile {
             self.implicit_usings = element
                 .text
                 .as_deref()
-                .is_some_and(|value| matches!(value.trim(), "enable" | "true"));
+                .unwrap_or_default()
+                .trim()
+                .to_string();
             return;
         }
         if let Some(name) = element.attribute("Include") {
@@ -1574,7 +1907,7 @@ impl ProjectFile {
     /// The `global using` lines `<ImplicitUsings>` would have generated.
     fn global_usings(&self) -> String {
         let mut usings: Vec<(String, bool, Option<String>)> = Vec::new();
-        if self.implicit_usings {
+        if matches!(self.implicit_usings.as_str(), "enable" | "true") {
             let sdk = self.sdk.as_deref().unwrap_or_default();
             let mut names = vec![
                 "System",
@@ -1613,8 +1946,10 @@ impl ProjectFile {
             );
         }
         usings.extend(self.usings.iter().cloned());
+        let mut seen = HashSet::new();
         usings
             .iter()
+            .filter(|using| seen.insert(*using))
             .map(|(name, is_static, alias)| match alias {
                 Some(alias) => format!("global using {alias} = global::{name};\n"),
                 None if *is_static => format!("global using static global::{name};\n"),
@@ -1707,7 +2042,16 @@ fn core_ladder(major: u32, minor: u32) -> Vec<String> {
 fn msbuild_project(paths: &[PathBuf]) -> Project {
     let stamps: Vec<(PathBuf, (u64, u128))> = paths
         .iter()
-        .map(|path| (path.clone(), stamp_of(path)))
+        .cloned()
+        // What a restore writes of the packages, where it usually is.
+        .chain(paths.iter().filter_map(|path| {
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some(
+                path.with_file_name("obj")
+                    .join(format!("{name}.nuget.g.props")),
+            )
+        }))
+        .map(|path| (path.clone(), stamp_of(&path)))
         .collect();
     static KEPT: std::sync::Mutex<Option<(Vec<Stamped>, Project)>> = std::sync::Mutex::new(None);
     if let Ok(kept) = KEPT.lock()
@@ -1724,7 +2068,7 @@ fn msbuild_project(paths: &[PathBuf]) -> Project {
 }
 
 fn msbuild_project_read(paths: &[PathBuf]) -> Project {
-    let files: Vec<ProjectFile> =
+    let mut files: Vec<ProjectFile> =
         parallel_io(paths.len(), |index| ProjectFile::read(&paths[index]))
             .into_iter()
             .flatten()
@@ -1744,9 +2088,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut roots = Vec::new();
     let mut intermediates = Vec::new();
     let mut compile = Vec::new();
-    let mut generated = String::new();
     let mut seen_symbols: HashSet<String> = HashSet::new();
-    let mut seen_usings = HashSet::new();
     // Before any package's, so that which project is read first decides nothing.
     for path in files.iter().flat_map(|file| &file.hint_paths) {
         references.add(path, &built);
@@ -1757,7 +2099,36 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         .filter(|file| file.sdk.is_some())
         .map(|file| file.path.as_path())
         .collect();
-    let mut folders = intermediate_folders(&sdk_projects).into_iter();
+    let folders = intermediate_folders(&sdk_projects);
+    let of_packages = parallel_io(files.len(), |index| {
+        let file = &files[index];
+        let at = sdk_projects.iter().position(|path| *path == file.path)?;
+        let mut file = file.clone();
+        file.read_packages(&folders[at]);
+        Some(file)
+    });
+    for (file, read) in files.iter_mut().zip(of_packages) {
+        if let Some(read) = read {
+            *file = read;
+        }
+    }
+    let mut folders = folders.into_iter();
+    // Of two projects in one folder neither says for the other what is left
+    // out of it.
+    let mut removed: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for file in files
+        .iter()
+        .filter(|file| file.sdk.is_some() && !file.removed.is_empty())
+    {
+        let alone = files
+            .iter()
+            .filter(|other| other.sdk.is_some() && other.directory == file.directory)
+            .count()
+            == 1;
+        if alone {
+            removed.push((file.directory.clone(), file.removed.clone()));
+        }
+    }
     for file in &files {
         for symbol in file.defines.iter().cloned().chain(file.implicit_defines()) {
             if seen_symbols.insert(symbol.clone()) {
@@ -1775,12 +2146,6 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
             }
         }
         compile.extend(file.compile.iter().cloned());
-        for line in file.global_usings().lines() {
-            if seen_usings.insert(line.to_string()) {
-                generated.push_str(line);
-                generated.push('\n');
-            }
-        }
     }
 
     // The framework comes last: an assembly a project names itself wins over
@@ -1812,6 +2177,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut assembly_warnings: Vec<WarningOptions> = Vec::new();
     let mut assembly_nullable: Vec<bool> = Vec::new();
     let mut assembly_friends: Vec<Vec<String>> = Vec::new();
+    let mut assembly_usings: Vec<String> = Vec::new();
     let mut by_path: HashMap<&Path, u16> = HashMap::new();
     for file in &files {
         let index = assemblies
@@ -1824,6 +2190,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
                 assembly_warnings.push(file.warnings.clone());
                 assembly_nullable.push(file.nullable);
                 assembly_friends.push(file.friend_names());
+                assembly_usings.push(file.global_usings());
                 assemblies.len() - 1
             });
         let Ok(index) = u16::try_from(index) else {
@@ -1866,7 +2233,8 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         everything: false,
         references: references.paths,
         symbols,
-        generated,
+        assembly_usings,
+        removed,
         assemblies,
         owned_files,
         owned_folders,
@@ -2942,7 +3310,8 @@ fn unity_project(project: &Path, scan: &UnityScan) -> Project {
         everything: true,
         references: references.paths,
         symbols: Vec::new(),
-        generated: String::new(),
+        assembly_usings: Vec::new(),
+        removed: Vec::new(),
         language_versions: vec![UNITY_LANGUAGE_VERSION.to_string(); assemblies.len()],
         owned_only: false,
         unbuilt: Vec::new(),
@@ -3291,7 +3660,8 @@ fn folder_project(_root: &Path) -> Project {
         everything: true,
         references: references.paths,
         symbols: Vec::new(),
-        generated: String::new(),
+        assembly_usings: Vec::new(),
+        removed: Vec::new(),
         assemblies: Vec::new(),
         owned_files: Vec::new(),
         owned_folders: Vec::new(),
@@ -3747,21 +4117,9 @@ mod tests {
             assert!(project.symbols.contains(&symbol.to_string()), "{symbol}");
         }
         assert!(!project.symbols.contains(&"NET9_0_OR_GREATER".to_string()));
-        assert!(
-            project
-                .generated
-                .contains("global using global::System.Linq;")
-        );
-        assert!(
-            project
-                .generated
-                .contains("global using global::System.Text;")
-        );
-        assert!(
-            project
-                .generated
-                .contains("global using static global::System.Math;")
-        );
+        assert!(project.assembly_usings[0].contains("global using global::System.Linq;"));
+        assert!(project.assembly_usings[0].contains("global using global::System.Text;"));
+        assert!(project.assembly_usings[0].contains("global using static global::System.Math;"));
     }
 
     /// `Top` names `Mid` alone and sees `Low` too, as MSBuild has it: not
@@ -3824,6 +4182,188 @@ mod tests {
         assert_eq!(seen("Direct"), ["Mid"]);
         assert_eq!(seen("Old"), ["Mid"]);
         assert_eq!(seen("Lowest"), Vec::<&str>::new());
+    }
+
+    /// A package brings `global using`s and leaves files out, in files a
+    /// restore lists; what it does in a target or on a condition that does
+    /// not hold it does not, and the project beside it has none of it.
+    #[test]
+    fn a_package_adds_usings_and_leaves_files_out() {
+        let dir = TempDir::new("packages");
+        let packages = dir.0.join("nuget");
+        let project = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net8.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings></PropertyGroup>
+  <ItemGroup><Using Remove="Not.Wanted" /><Using Include="Own.Names" /></ItemGroup>
+</Project>"#;
+        dir.write("Tests/Tests.csproj", project);
+        dir.write("Tests/Kept.verified.cs.txt/A.cs", "");
+        dir.write("Other/Other.csproj", project);
+        dir.write(
+            "Tests/obj/Tests.csproj.nuget.g.props",
+            &format!(
+                r#"<Project>
+  <PropertyGroup Condition=" '$(ExcludeRestorePackageImports)' != 'true' ">
+    <NuGetPackageRoot Condition=" '$(NuGetPackageRoot)' == '' ">$(UserProfile)\nuget\</NuGetPackageRoot>
+    <NuGetPackageFolders Condition=" '$(NuGetPackageFolders)' == '' ">{}</NuGetPackageFolders>
+  </PropertyGroup>
+  <ImportGroup Condition=" '$(TargetFramework)' == 'net8.0' AND '$(ExcludeRestorePackageImports)' != 'true' ">
+    <Import Project="$(NuGetPackageRoot)check\1.0.0\build\Check.props" Condition="Exists('$(NuGetPackageRoot)check\1.0.0\build\Check.props')" />
+    <Import Project="$(NuGetPackageRoot)gone\1.0.0\build\Gone.props" Condition="Exists('$(NuGetPackageRoot)gone\1.0.0\build\Gone.props')" />
+  </ImportGroup>
+</Project>"#,
+                packages.display()
+            ),
+        );
+        dir.write(
+            "Tests/obj/Tests.csproj.nuget.g.targets",
+            r#"<Project><ImportGroup>
+  <Import Project="$(NuGetPackageRoot)check\1.0.0\build\Check.targets" Condition="Exists('$(NuGetPackageRoot)check\1.0.0\build\Check.targets')" />
+</ImportGroup></Project>"#,
+        );
+        dir.write(
+            "nuget/check/1.0.0/build/Check.props",
+            r#"<Project>
+  <Import Project="$(MSBuildThisFileDirectory)..\shared\More.props" />
+  <ItemGroup Condition="$(Language) == 'C#' and ($(ImplicitUsings) == 'enable' or $(ImplicitUsings) == 'true')">
+    <Using Include="Check.Names" /><Using Include="Not.Wanted" /><Using Include="System.Linq" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Language)' == 'VB'"><Using Include="Of.Another.Language" /></ItemGroup>
+</Project>"#,
+        );
+        dir.write(
+            "nuget/check/1.0.0/shared/More.props",
+            r#"<Project><ItemGroup><Using Include="Check.More" /></ItemGroup></Project>"#,
+        );
+        dir.write(
+            "nuget/check/1.0.0/build/Check.targets",
+            r#"<Project>
+  <ItemGroup><Compile Remove="**\*.received.cs;**\*.verified.cs" /></ItemGroup>
+  <Target Name="T"><ItemGroup><Using Include="In.A.Target" /><Compile Remove="**\*" /></ItemGroup></Target>
+</Project>"#,
+        );
+        let project = Project::discover(&dir.0, &[]);
+        let usings = |name: &str| {
+            let at = project
+                .assemblies
+                .iter()
+                .position(|known| known == name)
+                .expect(name);
+            project.assembly_usings[at]
+                .lines()
+                .map(|line| {
+                    line.trim_start_matches("global using global::")
+                        .trim_end_matches(';')
+                })
+                .filter(|name| !name.starts_with("System"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(usings("Tests"), ["Own.Names", "Check.More", "Check.Names"]);
+        assert_eq!(usings("Other"), ["Own.Names"]);
+        assert_eq!(
+            project.assembly_usings[1].matches("::System.Linq;").count(),
+            1,
+            "{}",
+            project.assembly_usings[1]
+        );
+        assert!(project.compiles(&dir.0.join("Tests/A.cs")));
+        assert!(project.compiles(&dir.0.join("Tests/Kept.verified.cs.txt/A.cs")));
+        assert!(!project.compiles(&dir.0.join("Tests/A.verified.cs")));
+        assert!(!project.compiles(&dir.0.join("Tests/Deep/Er/A.received.cs")));
+        assert!(project.compiles(&dir.0.join("Other/A.verified.cs")));
+    }
+
+    /// `<Compile Remove>` of the project itself and of what it shares: the
+    /// files of a project inside its folder are that project's to say.
+    #[test]
+    fn a_project_leaves_files_out() {
+        let dir = TempDir::new("removed");
+        dir.write(
+            "Directory.Build.props",
+            r#"<Project><ItemGroup><Compile Remove="Shared\*.g.cs" /></ItemGroup></Project>"#,
+        );
+        dir.write(
+            "App/App.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup>
+  <Compile Remove="Tests\**;Old\One.cs" /><Compile Remove="gen\**\*.cs" />
+  <Compile Include="gen\Back.cs" />
+  <Compile Remove="Never.cs" Condition="'$(Never)' == 'true'" />
+  <Compile Remove="$(Unknown)\**" />
+</ItemGroup></Project>"#,
+        );
+        dir.write(
+            "App/Tests/Tests.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"></Project>"#,
+        );
+        let project = Project::discover(&dir.0, &[]);
+        let compiled = |path: &str| project.compiles(&dir.0.join(path));
+        for path in [
+            "App/A.cs",
+            "App/Old/Two.cs",
+            "App/Old/In/One.cs",
+            "App/Never.cs",
+            "App/Tests/A.cs",
+            "App/Shared/A.cs",
+            "App/Shared/In/A.g.cs",
+        ] {
+            assert!(compiled(path), "{path}");
+        }
+        for path in [
+            "App/Old/One.cs",
+            "App/Gen/A.cs",
+            "App/gen/In/A.cs",
+            "App/Shared/A.g.cs",
+        ] {
+            assert!(!compiled(path), "{path}");
+        }
+        assert_eq!(project.files, [dir.0.join("App/gen/Back.cs")]);
+    }
+
+    #[test]
+    fn conditions_are_read_as_msbuild_reads_them() {
+        let here = std::env::temp_dir();
+        let packages = format!("{}/", here.display());
+        let properties = Properties {
+            framework: "net8.0",
+            implicit_usings: "enable",
+            packages: &packages,
+        };
+        for (condition, expected) in [
+            ("'$(TargetFramework)' == 'NET8.0'", true),
+            (" '$(TargetFramework)' != 'net8.0' ", false),
+            ("'$(Nobody)' == ''", true),
+            (
+                "'$(Nobody)' == 'x' Or '$(ImplicitUsings)' == 'enable'",
+                true,
+            ),
+            (
+                "'$(Nobody)' == 'x' and '$(ImplicitUsings)' == 'enable' or true",
+                true,
+            ),
+            (
+                "$(Language) == 'C#' and ($(ImplicitUsings) == 'enable' or $(ImplicitUsings) == 'true')",
+                true,
+            ),
+            (
+                "$(Language) == 'C#' and ($(ImplicitUsings) == 'no' or $(ImplicitUsings) == 'true')",
+                false,
+            ),
+            ("!('$(Nobody)' == 'x')", true),
+            ("!Exists('$(NuGetPackageRoot)no-such-file-here')", true),
+            ("Exists('$(NuGetPackageRoot)')", true),
+            ("'$(Nobody)|$(TargetFramework)' == '|net8.0'", true),
+            // What only MSBuild can work out does not hold, whichever way it
+            // is asked.
+            ("$([MSBuild]::IsOSPlatform('Windows'))", false),
+            ("!$([MSBuild]::IsOSPlatform('Windows'))", false),
+            ("'$(TargetFramework.StartsWith(net))' != 'x'", false),
+            ("'%(FileName)' == ''", false),
+            ("1 < 2", false),
+            ("$(Unfinished", false),
+            ("('a' == 'a'", false),
+            ("", false),
+        ] {
+            assert_eq!(holds(condition, &properties), expected, "{condition}");
+        }
     }
 
     #[test]
@@ -3905,27 +4445,20 @@ mod tests {
         );
         let project = Project::discover(&dir.0, &[]);
         assert!(
-            project
-                .generated
-                .contains("global using global::System.Collections.Generic;"),
+            project.assembly_usings[0].contains("global using global::System.Collections.Generic;"),
             "{}",
-            project.generated
+            project.assembly_usings[0]
         );
         assert!(
-            project
-                .generated
+            project.assembly_usings[0]
                 .contains("global using CharSpan = global::System.ReadOnlySpan<System.Char>;"),
             "{}",
-            project.generated
+            project.assembly_usings[0]
         );
-        assert!(!project.generated.contains("System.Net.Http"));
-        assert!(
-            project
-                .generated
-                .contains("global using global::System.Diagnostics;")
-        );
+        assert!(!project.assembly_usings[0].contains("System.Net.Http"));
+        assert!(project.assembly_usings[0].contains("global using global::System.Diagnostics;"));
         // What holds only under a condition is not taken to.
-        assert!(!project.generated.contains("Extra.Namespace"));
+        assert!(!project.assembly_usings[0].contains("Extra.Namespace"));
         assert!(!project.symbols.contains(&"ONLY_ON_CI".to_string()));
         assert!(project.symbols.contains(&"FULL_OR_NET8".to_string()));
         // The project's own framework, not the ones it would have shared.
@@ -3954,7 +4487,11 @@ mod tests {
         let project = Project::discover(&dir.0.join("Game"), &[]);
         assert!(project.symbols.contains(&"UNITY_2021_3".to_string()));
         assert!(!project.symbols.contains(&"SHARED".to_string()));
-        assert!(project.generated.is_empty(), "{}", project.generated);
+        assert!(
+            project.assembly_usings[0].is_empty(),
+            "{}",
+            project.assembly_usings[0]
+        );
     }
 
     #[test]
@@ -4354,7 +4891,8 @@ mod tests {
             everything: false,
             references: Vec::new(),
             symbols: Vec::new(),
-            generated: String::new(),
+            assembly_usings: Vec::new(),
+            removed: Vec::new(),
             assemblies: Vec::new(),
             owned_files: Vec::new(),
             owned_folders: Vec::new(),

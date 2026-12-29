@@ -366,7 +366,7 @@ impl Compilation {
             constants: RwLock::new(HashMap::new()),
             circular_constants: RwLock::new(std::collections::BTreeSet::new()),
             imports: RwLock::new(HashMap::new()),
-            global_imports: RwLock::new(None),
+            global_imports: RwLock::new(HashMap::new()),
             obsolete: std::sync::OnceLock::from(source_obsolete),
             anonymous_delegates: Mutex::new(crate::delegates::AnonymousDelegates::default()),
             options: crate::compilation::CompilationOptions::default(),

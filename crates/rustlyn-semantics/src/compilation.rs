@@ -136,7 +136,7 @@ pub struct Compilation {
     /// very span of the declaration, and the two have `using`s of their own.
     pub(crate) imports: RwLock<HashMap<ImportsKey, Vec<Import>>>,
     /// The `global using` directives of every file, resolved once.
-    pub(crate) global_imports: RwLock<Option<Vec<Import>>>,
+    pub(crate) global_imports: RwLock<HashMap<u16, Vec<Import>>>,
     /// Which `op_Implicit` takes one type to another, worked out once.
     ///
     /// The question is asked for every conversion that nothing standard
@@ -559,7 +559,7 @@ impl Compilation {
             constants: RwLock::new(HashMap::new()),
             circular_constants: RwLock::new(std::collections::BTreeSet::new()),
             imports: RwLock::new(HashMap::new()),
-            global_imports: RwLock::new(None),
+            global_imports: RwLock::new(HashMap::new()),
             obsolete: std::sync::OnceLock::new(),
             metadata_names: RwLock::new(HashMap::new()),
             inheritance: RwLock::new(HashMap::new()),
@@ -767,6 +767,21 @@ impl Compilation {
     #[must_use]
     pub fn global_using_trees(&self) -> &[usize] {
         &self.global_using_trees
+    }
+
+    /// Whether the `global using`s of tree `from` are in effect in the files
+    /// of `assembly`: in those of an assembly it goes into, and everywhere
+    /// where nothing says which that is.
+    #[must_use]
+    pub fn global_usings_reach(&self, from: usize, assembly: u16) -> bool {
+        let own = self.tree_assembly(from);
+        own == assembly
+            || own == u16::MAX
+            || assembly == u16::MAX
+            || self
+                .tree_assemblies_also
+                .get(&from)
+                .is_some_and(|also| also.contains(&assembly))
     }
 
     #[must_use]
@@ -1266,12 +1281,12 @@ impl Compilation {
         write(&self.imports).insert(key, imports);
     }
 
-    pub(crate) fn cached_global_imports(&self) -> Option<Vec<Import>> {
-        read(&self.global_imports).clone()
+    pub(crate) fn cached_global_imports(&self, assembly: u16) -> Option<Vec<Import>> {
+        read(&self.global_imports).get(&assembly).cloned()
     }
 
-    pub(crate) fn cache_global_imports(&self, imports: Vec<Import>) {
-        *write(&self.global_imports) = Some(imports);
+    pub(crate) fn cache_global_imports(&self, assembly: u16, imports: Vec<Import>) {
+        write(&self.global_imports).insert(assembly, imports);
     }
 
     /// The name of every extension method there is, which is where a list of
@@ -1441,6 +1456,7 @@ impl Compilation {
         if self.tree_assemblies != assemblies {
             self.tree_assemblies = assemblies;
             self.source_derivation.take();
+            write(&self.global_imports).clear();
         }
     }
 

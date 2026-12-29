@@ -268,7 +268,7 @@ impl Compilation {
             constants: RwLock::new(HashMap::new()),
             circular_constants: RwLock::new(BTreeSet::new()),
             imports: RwLock::new(HashMap::new()),
-            global_imports: RwLock::new(None),
+            global_imports: RwLock::new(HashMap::new()),
             obsolete: std::sync::OnceLock::new(),
             metadata_names: RwLock::new(HashMap::new()),
             inheritance: RwLock::new(HashMap::new()),

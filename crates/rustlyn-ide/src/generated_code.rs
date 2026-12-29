@@ -612,8 +612,10 @@ fn sdk_assemblies(root: &Path) -> Vec<AssemblyInputs> {
 }
 
 fn sdk_assembly(root: &Path, path: &Path) -> Option<AssemblyInputs> {
-    let project = ProjectFile::read(path)?;
+    let mut project = ProjectFile::read(path)?;
     project.sdk.as_ref()?;
+    let intermediate = intermediate_folder(path);
+    project.read_packages(&intermediate);
     let mut found = AssemblyInputs {
         name: project.assembly_name.clone(),
         described_by: path.to_path_buf(),
@@ -641,7 +643,6 @@ fn sdk_assembly(root: &Path, path: &Path) -> Option<AssemblyInputs> {
             None => found.unbuilt.push(generator.clone()),
         }
     }
-    let intermediate = intermediate_folder(path);
     if let Ok(text) = std::fs::read_to_string(intermediate.join("project.assets.json"))
         && let Some(assets) = Json::parse(text.as_bytes())
     {
@@ -684,6 +685,7 @@ fn sdk_assembly(root: &Path, path: &Path) -> Option<AssemblyInputs> {
         },
         &mut found.sources,
     );
+    found.sources.retain(|source| !project.removes(source));
     for list in [
         &mut found.analyzers,
         &mut found.references,

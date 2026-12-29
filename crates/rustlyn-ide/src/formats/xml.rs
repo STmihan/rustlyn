@@ -24,6 +24,9 @@ pub struct Tag<'a> {
     /// The `Condition`s on it and on the elements around it: what it says
     /// holds only when all of them do.
     pub conditions: Vec<String>,
+    /// Whether it is inside a `<Target>`, which says what a build does and
+    /// not what a project is.
+    pub in_target: bool,
 }
 
 impl Tag<'_> {
@@ -38,7 +41,8 @@ impl Tag<'_> {
 
 /// A reader for the XML MSBuild writes, which is regular enough that every
 /// element can be read as a start tag and, when what follows is text, that
-/// text. Of where an element is, only the conditions around it are kept.
+/// text. Of where an element is, only the conditions around it are kept, and
+/// whether it is part of a target.
 #[derive(Debug, Clone, Copy)]
 pub struct Reader<'a> {
     text: &'a str,
@@ -114,6 +118,7 @@ impl<'a> Reader<'a> {
                     .filter(|(key, _)| *key == "Condition")
                     .map(|(_, value)| value.clone()),
             );
+            let in_target = open_elements.iter().any(|(name, _)| *name == "Target");
             if !self_closing {
                 open_elements.push((name, conditions.clone()));
             }
@@ -122,6 +127,7 @@ impl<'a> Reader<'a> {
                 attributes,
                 text: element_text,
                 conditions,
+                in_target,
             });
             at = after;
         }

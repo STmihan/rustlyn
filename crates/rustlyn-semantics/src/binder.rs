@@ -614,8 +614,9 @@ impl<'a> Binder<'a> {
                     }
                     let global = Some(self.compilation.global_namespace());
                     let mut imports = self.imports_at(tree, &ancestor, global, speculation);
-                    // `global using` in any file reaches every file.
-                    imports.extend(self.global_imports());
+                    // `global using` in any file reaches every file built
+                    // into the same assembly.
+                    imports.extend(self.global_imports(self.compilation.tree_assembly(tree)));
                     scopes.push(Scope {
                         namespace: Some(self.compilation.global_namespace()),
                         imports,
@@ -778,21 +779,23 @@ impl<'a> Binder<'a> {
     /// Every file's, for every name in every file: this is the one lookup in
     /// the binder whose cost is the size of the whole compilation, so it is
     /// worked out once and kept.
-    fn global_imports(&self) -> Vec<Import> {
-        if let Some(cached) = self.compilation.cached_global_imports() {
+    fn global_imports(&self, assembly: u16) -> Vec<Import> {
+        if let Some(cached) = self.compilation.cached_global_imports(assembly) {
             return cached;
         }
-        let imports = self.global_imports_uncached();
-        self.compilation.cache_global_imports(imports.clone());
+        let imports = self.global_imports_uncached(assembly);
+        self.compilation
+            .cache_global_imports(assembly, imports.clone());
         imports
     }
 
-    fn global_imports_uncached(&self) -> Vec<Import> {
+    fn global_imports_uncached(&self, assembly: u16) -> Vec<Import> {
         // Only the files known to hold one: parsing every file of the
         // compilation to find out would cost more than the question.
         self.compilation
             .global_using_trees()
             .iter()
+            .filter(|&&index| self.compilation.global_usings_reach(index, assembly))
             .filter_map(|&index| Some((index, self.compilation.trees().get(index)?)))
             .flat_map(|(index, tree)| {
                 tree.root()
