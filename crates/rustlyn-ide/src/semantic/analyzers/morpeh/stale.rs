@@ -274,6 +274,12 @@ impl Rule for Stale<'_, '_, '_, '_> {
         Join::Any
     }
 
+    fn state(&self) -> Vec<String> {
+        let mut state: Vec<String> = self.loops.keys().cloned().collect();
+        state.sort_unstable();
+        state
+    }
+
     fn after(&mut self, node: &SyntaxNode, facts: &mut Facts) {
         if node.kind() != K::InvocationExpression {
             return;
