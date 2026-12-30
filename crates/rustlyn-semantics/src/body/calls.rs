@@ -1162,6 +1162,7 @@ impl BodyBinder<'_> {
                     &arguments,
                     &receiver_type,
                     &explicit,
+                    name_node.span(),
                 ) {
                     return BoundExpression::error(span);
                 }
@@ -3368,11 +3369,11 @@ impl BodyBinder<'_> {
             .collect();
         if candidates.is_empty() {
             // `new C { 1 }` may reach an extension `Add` (§12.8.17.3).
-            if let Some(call) = self.extension_call_with(name, receiver, arguments, span) {
+            if let Some(call) = self.extension_call_with(name, receiver.clone(), arguments, span) {
                 return Some(call);
             }
             let container = ty.display(self.binder.compilation().symbols());
-            self.report(ErrorCode::ErrNoSuchMember, span, &[&container, name]);
+            self.report(missing_member_code(&receiver), span, &[&container, name]);
             return None;
         }
         let types: Vec<Type> = arguments.iter().map(|value| value.ty.clone()).collect();

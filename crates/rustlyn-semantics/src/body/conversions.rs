@@ -720,11 +720,16 @@ impl BodyBinder<'_> {
                 || self.tuple_element_types(&value.ty).is_some())
             && value.ty != inner
         {
+            let untyped = Self::untyped_tuple(&value).map(<[_]>::len);
             let converted = self.convert(value, &inner);
             if converted.ty == inner {
                 return self.convert(converted, target);
             }
             let span = converted.span;
+            if let Some(count) = untyped {
+                self.report_tuple_misfit(span, count, target);
+                return BoundExpression::error(span);
+            }
             let found = self.display(&converted.ty);
             let wanted = self.display(target);
             self.report(ErrorCode::ErrNoImplicitConv, span, &[&found, &wanted]);
@@ -2048,7 +2053,7 @@ impl BodyBinder<'_> {
     /// listed, which the synthesised core library's types do not: its `int`
     /// lists none, nor does its `Enum`. `object` and `ValueType` list none
     /// in the real one either.
-    fn implements_nothing_like(&self, ty: &Type, to: &Type) -> bool {
+    pub(super) fn implements_nothing_like(&self, ty: &Type, to: &Type) -> bool {
         let compilation = self.binder.compilation();
         let symbols = compilation.symbols();
         let synthesised = |symbol: SymbolId| {

@@ -9,6 +9,7 @@ use rustlyn_text::TextSpan;
 
 use super::Evidence;
 use super::inference::LambdaAnswer;
+use super::misfits::is_wrong;
 use super::natural::invoke_parameters_ref_kinds;
 use super::overloads::{mentions_a_type_parameter, mentions_any};
 use super::{
@@ -2449,6 +2450,10 @@ impl BodyBinder<'_> {
             self.guess_lambda_parameters(candidates, arguments, receiver, explicit);
         }
         self.lambda_answers.borrow_mut().pop();
+        if resolved.is_some() && candidates.len() > 1 {
+            let wrong = arguments.iter().filter(|argument| is_wrong(argument));
+            self.guessed_by.extend(wrong.map(|argument| argument.span));
+        }
         resolved
     }
 

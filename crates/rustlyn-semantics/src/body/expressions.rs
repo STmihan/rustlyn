@@ -421,6 +421,9 @@ impl BodyBinder<'_> {
                 self.with_a_type(bound)
             };
         }
+        if matches!(bound.kind, BoundExpressionKind::UnboundCollection(_)) {
+            return self.with_a_type(bound);
+        }
         // `if (default)` is `if (false)`: a bare `default` is the `bool` the
         // condition takes.
         if bound.ty.is_error() && matches!(bound.kind, BoundExpressionKind::Default(_)) {
@@ -757,8 +760,7 @@ impl BodyBinder<'_> {
     /// Binds an expression, recording its type against its span on the way out.
     pub fn bind_expression(&mut self, node: &SyntaxNode) -> BoundExpression {
         let bound = self.bind_expression_core(node);
-        let bound = if super::own_type::waits_for_a_type(&bound) && self.read_by_its_own_type(node)
-        {
+        let bound = if super::own_type::needs_a_target(&bound) && self.read_by_its_own_type(node) {
             self.with_a_type(bound)
         } else {
             bound
@@ -1130,6 +1132,9 @@ impl BodyBinder<'_> {
                         // §10.5.3: a cast may use an `op_Explicit`, and
                         // nothing else may. `(ExtendedSpecialType)i` is a
                         // call to one and `i` on its own is an `int`.
+                        if self.report_untyped_tuple(span, &value, &ty, true) {
+                            return BoundExpression::error(span);
+                        }
                         let constant = self.binder.folded(&value);
                         let outer = self.cast_span.replace(span);
                         let converted = self.convert_explicitly(value, &ty);

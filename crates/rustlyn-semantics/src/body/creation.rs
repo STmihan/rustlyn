@@ -8,6 +8,7 @@ use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
 use super::inference::InferenceArgument;
+use super::misfits::Walk;
 use super::{
     BodyBinder, ElementKind, Resolved, has_its_own_type, identifier_text, member_parameters,
     typeless,
@@ -663,6 +664,10 @@ impl BodyBinder<'_> {
             let made = self.bind_collection(node, &inner);
             return self.convert(made, target);
         }
+        if self.takes_no_collection(target) {
+            self.report_no_collection(span, target);
+            return BoundExpression::error(span);
+        }
         let spread = node
             .children()
             .any(|child| child.kind() == SyntaxKind::SpreadElement);
@@ -844,6 +849,12 @@ impl BodyBinder<'_> {
         // name, and neither is built that way. The elements still bind, so
         // what is written about them is still checked; the shape of the thing
         // they go into is what this does not know.
+        if Self::collection_arguments(node).is_none() && self.report_not_made_empty(span, target) {
+            for value in &written {
+                self.bind_expression(value);
+            }
+            return BoundExpression::error(span);
+        }
         let construction = if Self::collection_arguments(node).is_some() {
             self.collection_construction(node, target)
         } else {
@@ -922,7 +933,7 @@ impl BodyBinder<'_> {
 
     /// Whether a type names who builds it: `[CollectionBuilder(...)]` in
     /// metadata or in source.
-    fn has_collection_builder(&self, target: &Type) -> bool {
+    pub(super) fn has_collection_builder(&self, target: &Type) -> bool {
         target.symbol().is_some_and(|symbol| {
             self.binder
                 .compilation()
@@ -1091,6 +1102,9 @@ impl BodyBinder<'_> {
             };
             let bound = self.bind_expression(&value);
             let spread = child.kind() == SyntaxKind::SpreadElement;
+            if spread {
+                self.report_not_walked(&bound, Walk::Spread);
+            }
             if let Some(held) = &held {
                 if !spread {
                     self.check_element(&value, &bound, held);
@@ -2214,7 +2228,7 @@ impl BodyBinder<'_> {
         if constructor.is_some()
             || candidates.is_empty()
             || (arguments.is_empty() && self.implicit_struct_constructor(ty, candidates))
-            || self.report_waiting_argument(candidates, arguments, ty, &[])
+            || self.report_waiting_argument(candidates, arguments, ty, &[], node.span())
             || arguments.iter().any(|argument| argument.ty.is_error())
         {
             return;

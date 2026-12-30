@@ -43,6 +43,7 @@ mod interpolation;
 mod lambda_errors;
 mod lambdas;
 mod members;
+mod misfits;
 mod names;
 mod natural;
 mod operators;
@@ -188,6 +189,11 @@ pub struct BodyBinder<'a> {
     /// What an element of a collection expression says of itself, by its span
     /// and the locals around it (see `element_evidence`).
     element_types: HashMap<(TextSpan, u64, u64), Option<creation::ElementType>>,
+    /// The arguments that are wrong in themselves of calls with a choice of
+    /// methods: which one was meant is a guess, and so is what it returns.
+    guessed_by: Vec<TextSpan>,
+    /// The names of the `var`s that took their type from such a guess.
+    guessed_locals: std::collections::HashSet<String>,
     /// Whether the call being resolved has one candidate to choose among, so
     /// that inferred type arguments breaking its constraints are an error to
     /// report on the call and not a reason to find no method at all.
@@ -720,6 +726,8 @@ impl<'a> BodyBinder<'a> {
             recover_lambdas: false,
             probing: 0,
             element_types: HashMap::new(),
+            guessed_by: Vec::new(),
+            guessed_locals: std::collections::HashSet::new(),
             lenient_constraints: std::cell::Cell::new(false),
             lambda_guesses: HashMap::new(),
             local_references: Vec::new(),

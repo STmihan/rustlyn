@@ -135,6 +135,12 @@ implements the behaviour.
   that cover the input's type; a property or positional pattern is looked into only
   where each part cannot fail. Anything else leaves the `else` reachable, which can be a
   CS0165 where Roslyn proves the pattern exhaustive.
+* A collection expression given to a type that is no collection (CS9174), and a `foreach` or
+  a `..` over what cannot be walked (CS1579, CS9212, CS8411, CS8414, CS8415), are reported
+  where every base of the type is known. Not reported are a `GetEnumerator` that gives no
+  enumerator (CS0202), a collection with no `Add` that takes one element (CS9215), and a
+  type argument that nothing says (CS0411) where anything but a collection expression could
+  have said it.
 * A circular base type (`class A<T> : A<A<T>>`, `class A : B { } class B : A { }`) is not
   reported (CS0146, CS0529); what walks the bases of such a type stops where a definition
   comes back, as Roslyn's `BaseTypeAnalysis` finds the circularity, and the program is

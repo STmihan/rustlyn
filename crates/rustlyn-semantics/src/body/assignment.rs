@@ -104,6 +104,27 @@ impl BodyBinder<'_> {
                 return BoundExpression::error(span);
             };
             let value = self.bind_expression(&value_node);
+            if matches!(value.kind, BoundExpressionKind::UnboundCollection(_)) {
+                return self.with_a_type(value);
+            }
+            if matches!(&value.kind, BoundExpressionKind::Default(ty) if ty.is_error())
+                && value_node.kind() == SyntaxKind::DefaultLiteralExpression
+            {
+                self.report(
+                    ErrorCode::ErrDefaultLiteralNoTargetType,
+                    value_node.span(),
+                    &[],
+                );
+                return BoundExpression::error(span);
+            }
+            if matches!(value.ty, Type::Null) || Self::untyped_tuple(&value).is_some() {
+                self.report(
+                    ErrorCode::ErrDiscardTypeInferenceFailed,
+                    target_node.span(),
+                    &[],
+                );
+                return BoundExpression::error(span);
+            }
             // An assignment is a value, never the variable it read: `(_ =
             // v).Increment()` on a struct `v` increments a copy.
             if self.is_variable(&value) && !self.binder.held_by_reference(&value.ty) {

@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
+use super::misfits::Walk;
 use super::{AsyncEnumeration, BodyBinder, Resolved, Walked};
 use crate::binder::Diagnostics;
 use crate::bound::{
@@ -40,11 +41,16 @@ impl BodyBinder<'_> {
         // (§12.8.12.3), the way Roslyn walks every inline array: what the
         // buffer is reached through is kept, and the buffer is not.
         let mut walked_inline = None;
+        let awaited = node
+            .child_tokens()
+            .any(|token| token.kind() == SyntaxKind::AwaitKeyword);
         let suspending = node
             .children()
             .find(|child| child.kind().is_statement_node())
             .is_some_and(|body| suspends_within(&body));
-        if suspending
+        if awaited {
+            // An `await foreach` asks the buffer itself for an enumerator.
+        } else if suspending
             && let Some((element, length)) = collection
                 .as_ref()
                 .and_then(|value| self.binder.inline_array_of(&value.ty))
@@ -79,6 +85,7 @@ impl BodyBinder<'_> {
             collection = Some(self.convert(value, &enumerable));
         }
         let collection_type = collection.as_ref().map_or(Type::Error, |c| c.ty.clone());
+        let written_type = collection_type.clone();
         let collection_span = (
             collection
                 .as_ref()
@@ -89,17 +96,15 @@ impl BodyBinder<'_> {
         // `await foreach` asks for an asynchronous enumerator instead, and
         // awaits each step of it. It does not go to a backend as a loop of
         // its own kind: it is the `while` and `try` it means, written here.
-        let awaited = node
-            .child_tokens()
-            .any(|token| token.kind() == SyntaxKind::AwaitKeyword);
         let mut asynchronous = None;
         if awaited && !collection_type.is_error() {
             let Some(value) = collection.take() else {
                 unreachable!("a typed collection was bound");
             };
-            match self.async_enumeration_of(value) {
+            match self.async_enumeration_of(value.clone()) {
                 Some(found) => asynchronous = Some(found),
                 None => {
+                    self.report_not_walked(&value, Walk::AwaitForEach);
                     self.pop_scope();
                     return BoundStatementKind::Unsupported(node.kind());
                 }
@@ -133,6 +138,19 @@ impl BodyBinder<'_> {
             // dimension by index too, one loop inside another.
             Type::Array { .. } | Type::Error => None,
             other => self.enumeration_of(other, collection_span),
+        };
+        // What cannot be walked is of no type further on.
+        let collection_type = if enumeration.is_none()
+            && asynchronous.is_none()
+            && !walks_dynamic
+            && !matches!(collection_type, Type::Array { .. })
+            && let Some(value) = &collection
+            && let written = BoundExpression::new(value.kind.clone(), written_type, value.span)
+            && self.report_not_walked(&written, Walk::ForEach)
+        {
+            Type::Error
+        } else {
+            collection_type
         };
         let enumeration = if walks_dynamic {
             enumeration.map(|(found, _)| (found, Type::Dynamic))
@@ -211,6 +229,16 @@ impl BodyBinder<'_> {
                 .as_ref()
                 .map_or(Type::Error, |node| self.resolve(node))
         };
+
+        if declared_var
+            && let Some(value) = &collection
+            && self.rests_on_a_guess(value)
+            && let Some(name) = node
+                .child_tokens()
+                .find(|token| token.kind() == SyntaxKind::IdentifierToken)
+        {
+            self.guessed_locals.insert(name.value_text().to_string());
+        }
 
         // What the walk hands out, before anything converts it.
         let walked_element = match (&enumeration, &asynchronous) {
@@ -825,7 +853,10 @@ impl BodyBinder<'_> {
     /// its token left to its default; then an extension (C# 9). The
     /// enumerator is disposed the way `await using` would dispose it, where
     /// it can be.
-    fn async_enumeration_of(&mut self, collection: BoundExpression) -> Option<AsyncEnumeration> {
+    pub(super) fn async_enumeration_of(
+        &mut self,
+        collection: BoundExpression,
+    ) -> Option<AsyncEnumeration> {
         let span = collection.span;
         // An extension is asked about the collection as it was written.
         let written = collection.clone();

@@ -700,8 +700,34 @@ impl BodyBinder<'_> {
                             &["<null>"],
                         );
                     }
-                    Some(_) => {}
+                    Some(value) if value.kind() == SyntaxKind::DefaultLiteralExpression => {
+                        self.report(ErrorCode::ErrDefaultLiteralNoTargetType, value.span(), &[]);
+                    }
+                    // `var x = (1, null);` is no better. One with a `default`
+                    // in it is that literal's error.
+                    Some(_) => {
+                        if let Some(value) = &initial
+                            && let Some(values) = Self::untyped_tuple(value)
+                            && !values
+                                .iter()
+                                .any(|value| matches!(value.kind, BoundExpressionKind::Default(_)))
+                            && let Some(shown) = self.described_tuple(value)
+                        {
+                            self.report(
+                                ErrorCode::ErrImplicitlyTypedVariableAssignedBadValue,
+                                declarator.span(),
+                                &[&shown],
+                            );
+                        }
+                    }
                 }
+            }
+
+            if declared_var
+                && let Some(value) = &initial
+                && self.rests_on_a_guess(value)
+            {
+                self.guessed_locals.insert(token.value_text().to_string());
             }
 
             // `var` takes the type of whatever it is given.
@@ -783,14 +809,18 @@ impl BodyBinder<'_> {
         if to.is_error() || from.is_error() {
             return;
         }
+        if self.report_untyped_tuple(inside_wrappers(node).span(), value, to, false) {
+            return;
+        }
         // `(1, 2)` for an `(int, string)` is wrong at the `2`.
         if let BoundExpressionKind::TupleCreation(values) = &value.kind
             && let Some(wanted) = self.flat_tuple_element_types(to)
             && wanted.len() == values.len()
             && (!self.binder.converts_implicitly(from, to)
-                || values
-                    .iter()
-                    .any(|value| matches!(value.kind, BoundExpressionKind::MethodGroup { .. })))
+                || values.iter().any(|value| {
+                    matches!(value.kind, BoundExpressionKind::MethodGroup { .. })
+                        || Self::untyped_tuple(value).is_some()
+                }))
         {
             let inner = inside_wrappers(node);
             let parts: Vec<SyntaxNode> = inner
@@ -1108,6 +1138,7 @@ impl BodyBinder<'_> {
             BoundExpressionKind::UnboundCreation(_)
                 | BoundExpressionKind::UnboundConditional(_)
                 | BoundExpressionKind::UnboundSwitch(_)
+                | BoundExpressionKind::UnboundCollection(_)
         );
         if (untyped || matches!(thrown.ty, Type::Dynamic))
             && let Some(exception) = self.framework_type("System.Exception")

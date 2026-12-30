@@ -175,6 +175,16 @@ impl Binder<'_> {
                     .all(|(from, to)| self.converts_implicitly(from, to));
         }
 
+        // One with a `null` in it is a literal without a type, and is nothing
+        // but a tuple.
+        if let Type::Tuple(elements) = from
+            && holds_null(elements)
+            && self.tuple_elements(to).is_none()
+            && self.nullable_underlying(to).is_none()
+        {
+            return false;
+        }
+
         // A tuple is a struct like any other past its elements: it boxes to
         // `ValueType`, `object` and the interfaces its `ValueTuple` has.
         if let Type::Tuple(elements) = from
@@ -1881,6 +1891,18 @@ pub enum BinaryOperator {
     LessThanOrEqual,
     GreaterThanOrEqual,
     Coalesce,
+}
+
+/// Whether a tuple type is that of a literal with a `null` in it, and
+/// nothing that did not bind.
+fn holds_null(elements: &[crate::types::TupleElement]) -> bool {
+    fn any(elements: &[crate::types::TupleElement], wanted: &impl Fn(&Type) -> bool) -> bool {
+        elements.iter().any(|element| match &element.ty {
+            Type::Tuple(inner) => any(inner, wanted),
+            ty => wanted(ty),
+        })
+    }
+    any(elements, &|ty| matches!(ty, Type::Null)) && !any(elements, &Type::is_error)
 }
 
 /// Whether `dynamic` appears anywhere in a type.

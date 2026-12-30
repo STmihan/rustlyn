@@ -6,6 +6,7 @@ use rustlyn_diagnostics::ErrorCode;
 use rustlyn_syntax::{SyntaxKind, SyntaxNode};
 use rustlyn_text::TextSpan;
 
+use super::misfits::is_wrong;
 use super::patterns::arm_values;
 use super::{BodyBinder, holds_a_waiting, typeless};
 use crate::bound::{BoundExpression, BoundExpressionKind, BoundSwitchArm, LocalId};
@@ -18,6 +19,12 @@ pub(super) const fn waits_for_a_type(value: &BoundExpression) -> bool {
         value.kind,
         BoundExpressionKind::UnboundConditional(_) | BoundExpressionKind::UnboundSwitch(_)
     )
+}
+
+/// Whether a value has no type but the one it is given: what waits for one,
+/// and a collection expression.
+pub(super) const fn needs_a_target(value: &BoundExpression) -> bool {
+    waits_for_a_type(value) || matches!(value.kind, BoundExpressionKind::UnboundCollection(_))
 }
 
 /// A conditional or a `switch` that waits for a type, with what is in it
@@ -222,6 +229,9 @@ impl BodyBinder<'_> {
                     self.report(code, at, &[&first, &second]);
                 }
             }
+            BoundExpressionKind::UnboundCollection(at) => {
+                self.report(ErrorCode::ErrCollectionExpressionNoTargetType, at, &[]);
+            }
             _ => return value,
         }
         BoundExpression::error(value.span)
@@ -370,6 +380,7 @@ impl BodyBinder<'_> {
         arguments: &[BoundExpression],
         receiver: &Type,
         explicit: &[Type],
+        at: TextSpan,
     ) -> bool {
         if !arguments.iter().any(|argument| {
             waits_for_a_type(argument)
@@ -390,6 +401,18 @@ impl BodyBinder<'_> {
             .map(|shape| shape.parameters)
             .filter(|parameters| parameters.len() == arguments.len())
             .collect();
+        // With another argument that is wrong the method is a guess.
+        let certain = !arguments.iter().any(is_wrong);
+        if certain
+            && explicit.is_empty()
+            && let Some(method) = self.wants_a_type_argument(candidates, arguments, receiver)
+        {
+            let frame = self.substitution_for(method, receiver);
+            let member =
+                crate::checks::member_display(self.binder.compilation(), method, &frame, None);
+            self.report(ErrorCode::ErrCantInferMethTypeArgs, at, &[&member]);
+            return true;
+        }
         for parameters in shapes {
             for (index, (argument, wanted)) in arguments.iter().zip(&parameters).enumerate() {
                 // Of a collection it is the element that is wrong.
@@ -404,6 +427,13 @@ impl BodyBinder<'_> {
                     {
                         return true;
                     }
+                }
+                if certain
+                    && matches!(argument.kind, BoundExpressionKind::UnboundCollection(_))
+                    && self.takes_no_collection(wanted)
+                {
+                    self.report_no_collection(argument.span, wanted);
+                    return true;
                 }
                 if (self.is_uncalled(argument, wanted)
                     || !self.reaches_by_branches(argument, wanted))
@@ -570,5 +600,7 @@ const fn is_a_conversion_error(code: ErrorCode) -> bool {
             | ErrorCode::ErrTypeVarCantBeNull
             | ErrorCode::ErrBadRetType
             | ErrorCode::ErrMethGrpToNonDel
+            | ErrorCode::ErrCollectionExpressionTargetTypeNotConstructible
+            | ErrorCode::ErrConversionNotTupleCompatible
     )
 }
