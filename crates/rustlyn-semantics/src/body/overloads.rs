@@ -376,7 +376,7 @@ impl BodyBinder<'_> {
             .is_some_and(|elements| {
                 self.tuple_literal_reaches(elements, parameter)
                     || self
-                        .tuple_literal_operator_of(elements, parameter)
+                        .tuple_literal_operator_of(elements, parameter, "op_Implicit")
                         .is_some()
             })
     }
@@ -510,7 +510,12 @@ impl BodyBinder<'_> {
         constants
             .get(index)
             .and_then(Option::as_ref)
-            .is_some_and(|constant| self.constant_reaches(constant, argument, parameter))
+            .is_some_and(|constant| {
+                self.constant_reaches(constant, argument, parameter)
+                    || self
+                        .operator_for_constant(constant, argument, parameter)
+                        .is_some()
+            })
     }
 
     /// What was noted of the elements of the collection expression at `at`.

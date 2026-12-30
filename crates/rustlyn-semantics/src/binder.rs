@@ -1474,15 +1474,55 @@ impl<'a> Binder<'a> {
         {
             return Some(found);
         }
+        let mut found = None;
         for base in self.base_types_of(ty) {
-            if let Some(symbol) = base.symbol()
-                && let Some(found) =
-                    self.lookup_type_in_hierarchy_from(symbol, name, arity, depth + 1, visited)
+            let Some(symbol) = base.symbol() else {
+                continue;
+            };
+            let Some(next) =
+                self.lookup_type_in_hierarchy_from(symbol, name, arity, depth + 1, visited)
+            else {
+                continue;
+            };
+            // Of two interfaces' types the one of the interface that extends
+            // the other hides that one's: `I4 : I1, I3` has the `I2` of an
+            // `I3 : I1` that declares it anew.
+            let Some(first) = found else {
+                let owner = symbols.get(next).container;
+                if owner.and_then(|owner| symbols.get(owner).type_kind())
+                    != Some(crate::TypeKind::Interface)
+                {
+                    return Some(next);
+                }
+                found = Some(next);
+                continue;
+            };
+            let owners = |id: SymbolId| symbols.get(id).container;
+            if let (Some(earlier), Some(later)) = (owners(first), owners(next))
+                && earlier != later
+                && self.is_declared_below(later, earlier)
             {
-                return Some(found);
+                found = Some(next);
             }
         }
-        None
+        found
+    }
+
+    /// Whether `ty` has `base` among what it inherits from, by the types'
+    /// declarations alone: asked while bases are still being resolved.
+    fn is_declared_below(&self, ty: SymbolId, base: SymbolId) -> bool {
+        let mut waiting = vec![ty];
+        let mut seen = Vec::new();
+        while let Some(next) = waiting.pop() {
+            if next == base {
+                return true;
+            }
+            if seen.len() < 64 && !seen.contains(&next) {
+                seen.push(next);
+                waiting.extend(self.base_types_of(next).iter().filter_map(Type::symbol));
+            }
+        }
+        false
     }
 
     /// Looks a member up on a type and everything it inherits from.

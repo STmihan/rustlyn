@@ -1003,7 +1003,7 @@ impl<'c, 'a> Printer<'c, 'a> {
                     }
                     // A value computed for nothing but its side effects.
                     other if !is_statement_expression(other) => {
-                        format!("_ = {}", self.expr(other, 1))
+                        format!("_ = {}", self.expr(&with_a_type(other), 1))
                     }
                     other => self.expr(other, 0),
                 };
@@ -3200,6 +3200,16 @@ fn split_enclosing(name: &str) -> Option<usize> {
         }
     }
     last
+}
+
+/// A value nothing is done with, where `_ = null` and `_ = (x, null)` say no
+/// type: the `null` is an `object`.
+fn with_a_type(value: &Expr) -> Expr {
+    match value {
+        Expr::Null => Expr::Raw("(object)null".into()),
+        Expr::Tuple(items) => Expr::Tuple(items.iter().map(with_a_type).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Whether C# takes an expression as a statement of its own.

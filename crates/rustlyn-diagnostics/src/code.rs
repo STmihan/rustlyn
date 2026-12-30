@@ -123,6 +123,7 @@ error_codes! {
     ErrDuplicateModifier = 1004, Error, "Duplicate '{0}' modifier";
     ErrPropertyLacksGet = 154, Error, "The property or indexer '{0}' cannot be used in this context because it lacks the get accessor";
     ErrCannotInferDelegateType = 8917, Error, "The delegate type could not be inferred.";
+    ErrTupleTooFewElements = 8124, Error, "Tuple must contain at least two elements.";
     ErrMethodNameExpected = 149, Error, "Method name expected";
     ErrUnsafeOperation = 9360, Error, "This operation may only be used in an unsafe context";
     ErrExtensionParameterInStaticContext = 9347, Error, "Static members cannot access the value of extension parameter '{0}'.";

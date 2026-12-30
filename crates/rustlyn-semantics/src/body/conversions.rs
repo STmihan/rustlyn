@@ -26,7 +26,17 @@ impl BodyBinder<'_> {
         value: &BoundExpression,
         to: &Type,
     ) -> Option<(SymbolId, Type)> {
-        self.binder.folded(value)?;
+        let constant = self.binder.folded(value)?;
+        self.operator_for_constant(&constant, &value.ty, to)
+    }
+
+    /// The same of a constant and its type, as overload resolution has them.
+    pub(super) fn operator_for_constant(
+        &self,
+        constant: &ConstantValue,
+        from: &Type,
+        to: &Type,
+    ) -> Option<(SymbolId, Type)> {
         let inner = self.binder.nullable_underlying(to);
         let target = inner.as_ref().unwrap_or(to);
         let symbol = target.symbol()?;
@@ -45,9 +55,9 @@ impl BodyBinder<'_> {
                 let takes = self.member_type(parameter, target);
                 let gives = self.member_type(operator, target);
                 (gives == *target
-                    && takes != value.ty
+                    && takes != *from
                     && self.binder.special_of(&takes).is_some()
-                    && self.constant_fits(value, &takes))
+                    && self.constant_reaches(constant, from, &takes))
                 .then_some((operator, takes))
             })
     }
@@ -56,14 +66,17 @@ impl BodyBinder<'_> {
     /// literal reaches the operator's tuple element by element, a constant
     /// as the constant it is, and the operator the rest of the way — the
     /// conversion into what an operator takes is asked of the expression
-    /// (§10.5.4), not of the `(int, string)` it would be on its own.
+    /// (§10.5.4), not of the `(int, string)` it would be on its own. A cast
+    /// has the `explicit operator`s too.
     pub(super) fn tuple_literal_operator(
         &self,
         value: &BoundExpression,
         to: &Type,
+        cast: bool,
     ) -> Option<(SymbolId, Type)> {
         let elements = self.tuple_literal_elements(value)?;
-        self.tuple_literal_operator_of(&elements, to)
+        let through = |name| self.tuple_literal_operator_of(&elements, to, name);
+        through("op_Implicit").or_else(|| through("op_Explicit").filter(|_| cast))
     }
 
     /// The same, for a literal overload resolution has taken apart.
@@ -71,6 +84,7 @@ impl BodyBinder<'_> {
         &self,
         elements: &[super::TupleLiteralElement],
         to: &Type,
+        name: &str,
     ) -> Option<(SymbolId, Type)> {
         // `Nullable<T>`'s own operators are no user-defined conversion
         // (§10.5.4 looks in the type underneath); a tuple into a `T?` is
@@ -81,7 +95,7 @@ impl BodyBinder<'_> {
         let symbol = to.symbol()?;
         let symbols = self.binder.compilation().symbols();
         self.binder
-            .lookup_member(symbol, "op_Implicit")
+            .lookup_member(symbol, name)
             .into_iter()
             .find_map(|operator| {
                 let detail = symbols.get(operator).as_method()?;
@@ -751,7 +765,7 @@ impl BodyBinder<'_> {
         // operators of its own either (§10.5.4), and only the target's are
         // asked — a `ValueTuple` declaring one to `C1` does not.
         if lacks_a_natural_type(&value)
-            && let Some((operator, takes)) = self.tuple_literal_operator(&value, target)
+            && let Some((operator, takes)) = self.tuple_literal_operator(&value, target, false)
         {
             let value = self.convert(value, &takes);
             return self.operator_call(operator, value, target.clone());
@@ -770,7 +784,7 @@ impl BodyBinder<'_> {
             let value = self.convert(value, &takes);
             return self.operator_call(operator, value, target.clone());
         }
-        if let Some((operator, takes)) = self.tuple_literal_operator(&value, target) {
+        if let Some((operator, takes)) = self.tuple_literal_operator(&value, target, false) {
             let value = self.convert(value, &takes);
             return self.operator_call(operator, value, target.clone());
         }
@@ -1517,6 +1531,21 @@ impl BodyBinder<'_> {
         }
         if let Some(converted) = converted {
             return converted;
+        }
+        // `(C1)(1, null)`: only the operators of the target, as where nothing
+        // is cast. `(C1)(1, "x")` has a type, and with it reaches no operator
+        // taking a `(byte, string)`, which its elements do.
+        if matches!(value.kind, BoundExpressionKind::TupleCreation(_)) {
+            let inner = self.binder.nullable_underlying(ty);
+            let through = inner.as_ref().unwrap_or(ty);
+            if (lacks_a_natural_type(&value)
+                || self.binder.explicit_operator(&value.ty, through).is_none())
+                && let Some((operator, takes)) = self.tuple_literal_operator(&value, through, true)
+            {
+                let value = self.convert(value, &takes);
+                let made = self.operator_call(operator, value, through.clone());
+                return self.convert(made, ty);
+            }
         }
         // A pointer and a native integer convert to each other by a
         // conversion the language has (C# 11's `nint` is `IntPtr`), not by

@@ -103,6 +103,9 @@ pub(crate) struct Loaded {
     /// the class its `[CoClass]` names, as the attribute's blob spells it:
     /// what `new I()` on such an interface makes.
     pub(crate) com_imports: FxHashMap<SymbolId, Option<String>>,
+    /// The members of other interfaces an interface has a body for: whose
+    /// they are, and the metadata name of each.
+    pub(crate) interface_bodies: FxHashMap<SymbolId, Vec<(SymbolId, String)>>,
     /// What a parameter read from metadata is when it is an `[Optional]
     /// object` left out, where a COM attribute says.
     pub(crate) com_defaults: FxHashMap<SymbolId, ComDefault>,
@@ -597,6 +600,9 @@ impl Loaded {
         for (id, co_class) in staged.com_imports {
             self.com_imports.insert(relocated(id, base), co_class);
         }
+        for (id, bodies) in staged.interface_bodies {
+            self.interface_bodies.insert(relocated(id, base), bodies);
+        }
         for (id, default) in staged.com_defaults {
             self.com_defaults.insert(relocated(id, base), default);
         }
@@ -690,6 +696,57 @@ struct Loader<'a> {
     /// The `[Experimental]` on each assembly or on its module, which is on
     /// everything in it.
     experimental: Arc<Vec<Option<Notice>>>,
+    /// Which assemblies are parts of a framework, where there are parts of
+    /// two: a type that both have is one type.
+    framework: Arc<Vec<bool>>,
+}
+
+/// Whether a type and those around it are there for every assembly.
+fn is_seen_by_all(symbols: &Symbols, id: SymbolId) -> bool {
+    let mut current = Some(id);
+    while let Some(symbol) = current
+        .map(|id| symbols.get(id))
+        .filter(|symbol| symbol.kind == SymbolKind::NamedType)
+    {
+        if matches!(
+            symbol.accessibility,
+            Accessibility::Internal | Accessibility::ProtectedAndInternal
+        ) {
+            return false;
+        }
+        current = symbol.container;
+    }
+    true
+}
+
+/// Which assemblies are parts of a framework, told by their names, where two
+/// core libraries are among them: a solution may have projects for both, as
+/// Unity has .NET Standard for the game and .NET Framework for its editor.
+/// None is said to be where there is one.
+fn parts_of_frameworks(assemblies: &[Assembly<'_>]) -> Vec<bool> {
+    let declares_object = |assembly: &Assembly<'_>| {
+        let heaps = assembly.heaps();
+        assembly.table(table::TYPE_DEF).iter().any(|row| {
+            heaps.string(row.number(1)) == "Object" && heaps.string(row.number(2)) == "System"
+        })
+    };
+    let is_part = |assembly: &Assembly<'_>| {
+        reference_of(assembly).is_some_and(|reference| {
+            let name = reference.name.as_str();
+            matches!(name, "mscorlib" | "netstandard" | "System" | "WindowsBase")
+                || name.starts_with("System.")
+                || name.starts_with("Microsoft.Win32.")
+        })
+    };
+    let two = assemblies
+        .iter()
+        .filter(|assembly| is_part(assembly) && declares_object(assembly))
+        .nth(1)
+        .is_some();
+    assemblies
+        .iter()
+        .map(|assembly| two && is_part(assembly))
+        .collect()
 }
 
 impl<'a> Loader<'a> {
@@ -719,6 +776,7 @@ impl<'a> Loader<'a> {
             loaded: Loaded::default(),
             visiting: HashSet::new(),
             experimental: Arc::new(Vec::new()),
+            framework: Arc::new(parts_of_frameworks(assemblies)),
         };
         let experimental = (0..assemblies.len())
             .map(|index| {
@@ -763,6 +821,7 @@ impl<'a> Loader<'a> {
             visiting: HashSet::new(),
             friends: Arc::clone(&self.friends),
             experimental: Arc::clone(&self.experimental),
+            framework: Arc::clone(&self.framework),
         }
     }
 
@@ -834,10 +893,11 @@ impl<'a> Loader<'a> {
         let mut inherited = 0;
         let mut inherited_parameters: Vec<SymbolId> = Vec::new();
         let (container, key) = if matches!(visibility, NOT_PUBLIC | PUBLIC) {
-            (
-                namespace_chain(symbols, global, namespace),
-                qualified(namespace, name),
-            )
+            let key = qualified(namespace, name);
+            if visibility == PUBLIC && self.is_in_another_framework(symbols, index, &key) {
+                return None;
+            }
+            (namespace_chain(symbols, global, namespace), key)
         } else {
             let enclosing = *self.indexes[index].enclosing.get(&row)?;
             let container = self.declare_type(symbols, global, index, enclosing)?;
@@ -990,8 +1050,27 @@ impl<'a> Loader<'a> {
         if let Some(reference) = &self.references[index] {
             Arc::make_mut(&mut self.by_assembly).insert((reference.name.clone(), key.clone()), id);
         }
-        Arc::make_mut(&mut self.names).entry(key).or_insert(id);
+        // A copy of a type that only friends see does not stand for the type.
+        let kept = self
+            .names
+            .get(&key)
+            .is_some_and(|known| is_seen_by_all(symbols, *known) || !is_seen_by_all(symbols, id));
+        if !kept {
+            Arc::make_mut(&mut self.names).insert(key, id);
+        }
         Some(id)
+    }
+
+    /// Whether a part of a framework read before has declared this public
+    /// type, as `netstandard` has most of `mscorlib`'s: it is that type.
+    fn is_in_another_framework(&self, symbols: &Symbols, index: usize, key: &str) -> bool {
+        self.framework[index]
+            && self.names.get(key).is_some_and(|known| {
+                is_seen_by_all(symbols, *known)
+                    && (0..index).any(|at| {
+                        self.framework[at] && self.rows[at].values().any(|id| id == known)
+                    })
+            })
     }
 
     /// Which flavour of type a `TypeDef` is, which metadata says only by what
@@ -1057,6 +1136,21 @@ impl<'a> Loader<'a> {
         }
     }
 
+    /// The full metadata name of a `TypeDef`, those around it included.
+    fn definition_name(&self, index: usize, row: u32) -> Option<String> {
+        let mut name = self.name_of(index, Token::new(table::TYPE_DEF, row))?;
+        let mut row = row;
+        for _ in 0..64 {
+            let Some(&outer) = self.indexes[index].enclosing.get(&row) else {
+                return Some(name);
+            };
+            let around = self.name_of(index, Token::new(table::TYPE_DEF, outer))?;
+            name = format!("{around}+{name}");
+            row = outer;
+        }
+        None
+    }
+
     // -- members -----------------------------------------------------------
 
     fn fill_members(&mut self, symbols: &mut impl Table, index: usize) {
@@ -1076,6 +1170,47 @@ impl<'a> Loader<'a> {
             self.fill_properties(symbols, index, row, id);
             self.fill_events(symbols, index, row, id);
             self.fill_methods(symbols, index, row, id);
+        }
+        self.fill_interface_bodies(symbols, index);
+    }
+
+    /// Notes which interfaces have a body for a member of another one.
+    fn fill_interface_bodies(&mut self, symbols: &impl Table, index: usize) {
+        let assembly = &self.assemblies[index];
+        let heaps = assembly.heaps();
+        for entry in assembly.table(table::METHOD_IMPL).iter() {
+            let Some(&class) = self.rows[index].get(&entry.number(0)) else {
+                continue;
+            };
+            if symbols.get(class).type_kind() != Some(TypeKind::Interface) {
+                continue;
+            }
+            // What is implemented: a method of this assembly or of another.
+            let declaration = entry.token(2);
+            let Some(row) = assembly.row(declaration) else {
+                continue;
+            };
+            let (owner, name) = if declaration.table() == table::METHOD_DEF {
+                let owner = self.indexes[index].method_owner.get(&declaration.row());
+                let Some(owner) = owner else {
+                    continue;
+                };
+                (Token::new(table::TYPE_DEF, *owner), row.number(3))
+            } else {
+                (row.token(0), row.number(1))
+            };
+            let scope = Scope::new(symbols, class, &[]);
+            let Some(interface) = self
+                .type_of_token(symbols, index, owner, &scope)
+                .and_then(|ty| ty.symbol())
+            else {
+                continue;
+            };
+            self.loaded
+                .interface_bodies
+                .entry(class)
+                .or_default()
+                .push((interface, heaps.string(name).to_string()));
         }
     }
 
@@ -2261,7 +2396,17 @@ impl<'a> Loader<'a> {
         scope: &Scope,
     ) -> Option<Type> {
         match token.table() {
-            table::TYPE_DEF => self.rows[index].get(&token.row()).copied().map(Type::named),
+            table::TYPE_DEF => self.rows[index]
+                .get(&token.row())
+                .copied()
+                .or_else(|| {
+                    // One that another framework has declared.
+                    self.framework[index]
+                        .then(|| self.definition_name(index, token.row()))
+                        .flatten()
+                        .and_then(|name| self.names.get(&name).copied())
+                })
+                .map(Type::named),
             table::TYPE_REF => {
                 let name = self.name_of(index, token)?;
                 // The assembly the reference names first; a type forwarded

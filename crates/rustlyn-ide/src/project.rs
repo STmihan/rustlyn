@@ -2091,7 +2091,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
     let mut seen_symbols: HashSet<String> = HashSet::new();
     // Before any package's, so that which project is read first decides nothing.
     for path in files.iter().flat_map(|file| &file.hint_paths) {
-        references.add(path, &built);
+        references.add_named(path, &built);
         references.named.insert(path.clone());
     }
     let sdk_projects: Vec<&Path> = files
@@ -2231,7 +2231,7 @@ fn msbuild_project_read(paths: &[PathBuf]) -> Project {
         intermediates,
         files: compile,
         everything: false,
-        references: references.paths,
+        references: references.into_paths(),
         symbols,
         assembly_usings,
         removed,
@@ -2294,9 +2294,74 @@ struct References {
     /// The assemblies a project names itself, by `HintPath`.
     named: HashSet<PathBuf>,
     missing: HashSet<PathBuf>,
+    /// The parts of another framework than the one that came first, each of a
+    /// name that is only a facade there.
+    others: Vec<PathBuf>,
+    /// Whether an assembly has types of its own, for those asked about.
+    has_types: HashMap<PathBuf, bool>,
 }
 
 impl References {
+    /// An assembly a project names. Unity's projects for the game are made
+    /// with .NET Standard and those for the editor with .NET Framework, and
+    /// the `mscorlib` of the one only points to the `netstandard` beside it:
+    /// that of the other has a `Registry` as well.
+    fn add_named(&mut self, path: &Path, built: &HashSet<String>) {
+        let known = name_of(path)
+            .filter(|name| is_framework_part(name) && !built.contains(name))
+            .and_then(|name| self.names.get(&name))
+            .map(|&at| self.paths[at].clone());
+        match known {
+            Some(known) => {
+                if known != path
+                    && !self.others.iter().any(|other| other == path)
+                    && !self.has_types(&known)
+                    && self.has_types(path)
+                {
+                    self.others.push(path.to_path_buf());
+                }
+            }
+            None => self.add(path, built),
+        }
+    }
+
+    fn has_types(&mut self, path: &Path) -> bool {
+        if let Some(&known) = self.has_types.get(path) {
+            return known;
+        }
+        // The first type is `<Module>`, which every assembly has.
+        let found = std::fs::read(path).ok().is_some_and(|bytes| {
+            rustlyn_metadata::Assembly::read(&bytes)
+                .is_ok_and(|assembly| assembly.rows(rustlyn_metadata::table::TYPE_DEF) > 1)
+        });
+        self.has_types.insert(path.to_path_buf(), found);
+        found
+    }
+
+    /// What to read, .NET Standard before a .NET Framework: of a type that
+    /// both have, the first is the one that is meant.
+    fn into_paths(self) -> Vec<PathBuf> {
+        let mut paths = self.paths;
+        if self.others.is_empty() {
+            return paths;
+        }
+        paths.extend(self.others);
+        let framework = paths
+            .iter()
+            .find(|path| {
+                name_of(path).as_deref() == Some("mscorlib")
+                    && self.has_types.get(*path).copied().unwrap_or(false)
+            })
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        if let Some(framework) = framework {
+            let of_it = |path: &PathBuf| path.starts_with(&framework);
+            let (last, mut first): (Vec<_>, Vec<_>) = paths.into_iter().partition(of_it);
+            first.extend(last);
+            paths = first;
+        }
+        paths
+    }
+
     fn add(&mut self, path: &Path, built: &HashSet<String>) {
         let Some(name) = name_of(path) else {
             return;
@@ -2340,6 +2405,13 @@ impl References {
             self.add_newer(path, built);
         }
     }
+}
+
+/// Whether an assembly of this name, in lower case, is part of a framework.
+fn is_framework_part(name: &str) -> bool {
+    matches!(name, "mscorlib" | "netstandard" | "system")
+        || name.starts_with("system.")
+        || name.starts_with("microsoft.win32.")
 }
 
 /// What an assembly is called, by its file, in lower case.
@@ -4676,6 +4748,69 @@ mod tests {
             ]
         );
         assert!(reference_names(&project).contains("Thing"));
+    }
+
+    /// The `mscorlib` of .NET Standard only points to `netstandard`; that of
+    /// the .NET Framework another project is made with has types of its own,
+    /// and is read after .NET Standard, whichever project comes first.
+    #[test]
+    fn two_frameworks_of_one_solution_are_both_read() {
+        // .NET's own `netstandard.dll` has no type of its own.
+        let Some(facade) = framework_references(None)
+            .into_iter()
+            .find(|path| name_of(path).as_deref() == Some("netstandard"))
+            .and_then(|path| std::fs::read(path).ok())
+        else {
+            return;
+        };
+        let assembly = |name: &str, source: &str| {
+            let compilation = rustlyn_semantics::Compilation::create(vec![rustlyn_syntax::parse(
+                rustlyn_text::SourceText::new("A.cs", source),
+            )]);
+            rustlyn_emit::emit_library(&compilation, name)
+                .expect("written")
+                .assembly
+        };
+        let project = |folder: &str| {
+            let reference = |name: &str| {
+                format!(
+                    r#"<Reference Include="{name}"><HintPath>{folder}\\{name}.dll</HintPath></Reference>"#
+                )
+            };
+            format!(
+                "<Project><ItemGroup>{}{}</ItemGroup></Project>",
+                reference("mscorlib"),
+                reference("netstandard")
+            )
+        };
+        for (game, editor) in [("A.csproj", "B.csproj"), ("B.csproj", "A.csproj")] {
+            let dir = TempDir::new("two-frameworks");
+            for folder in ["Standard", "Framework"] {
+                std::fs::create_dir_all(dir.0.join(folder)).expect("a folder");
+            }
+            let real = "namespace System { public class Registry { } }";
+            for (path, bytes) in [
+                ("Standard/netstandard.dll", assembly("netstandard", real)),
+                ("Standard/mscorlib.dll", facade.clone()),
+                ("Framework/mscorlib.dll", assembly("mscorlib", real)),
+                ("Framework/netstandard.dll", facade.clone()),
+            ] {
+                std::fs::write(dir.0.join(path), bytes).expect("written");
+            }
+            dir.write(game, &project("Standard"));
+            dir.write(editor, &project("Framework"));
+            let found = Project::discover(&dir.0, &[]).references;
+            let at = |path: &str| {
+                found
+                    .iter()
+                    .position(|known| known.ends_with(path))
+                    .unwrap_or_else(|| panic!("{path} is not in {found:?}"))
+            };
+            assert!(
+                at("Standard/netstandard.dll") < at("Framework/mscorlib.dll"),
+                "{found:?}"
+            );
+        }
     }
 
     /// One project of a solution naming the core library is enough for all:

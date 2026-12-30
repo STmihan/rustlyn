@@ -94,6 +94,8 @@ sub-second even on Windows NTFS. Each assembly's symbols and references come fro
 language is C# 9. Package scripts from `Library/PackageCache` are compiled for the
 assemblies Unity built; test assemblies without an `.rsp` are not.
 
+Projects made with two frameworks, as Unity's game with .NET Standard and its editor with
+the .NET Framework, get both: a type that both have is one, .NET Standard's.
 It is all one compilation, but each assembly sees only what it references: other
 projects; `internal` members of references only through `[InternalsVisibleTo]`, in a
 source or as an item of the project file (the assembly name compared case-insensitively,

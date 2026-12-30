@@ -53,7 +53,7 @@ use crate::trees::Trees;
 use crate::types::{TupleElement, Type};
 
 /// Changes whenever the layout below does.
-const FORMAT: u32 = 34;
+const FORMAT: u32 = 35;
 const MAGIC: &[u8; 8] = b"RLNCOMP\0";
 
 impl Compilation {
@@ -1093,6 +1093,17 @@ fn write_loaded(out: &mut Writer, loaded: &Loaded) {
         out.id(*id);
         out.constant(value);
     }
+    let mut interface_bodies: Vec<_> = loaded.interface_bodies.iter().collect();
+    interface_bodies.sort_by_key(|(id, _)| id.0);
+    out.usize(interface_bodies.len());
+    for (id, bodies) in interface_bodies {
+        out.id(*id);
+        out.usize(bodies.len());
+        for (interface, name) in bodies {
+            out.id(*interface);
+            out.str(name);
+        }
+    }
     let mut com_imports: Vec<_> = loaded.com_imports.iter().collect();
     com_imports.sort_by_key(|(id, _)| id.0);
     out.usize(com_imports.len());
@@ -1262,6 +1273,13 @@ fn read_loaded(input: &mut Reader<'_>) -> Option<Loaded> {
     for _ in 0..input.usize()? {
         let id = input.id()?;
         loaded.parameter_defaults.insert(id, input.constant()?);
+    }
+    for _ in 0..input.usize()? {
+        let id = input.id()?;
+        let bodies = (0..input.usize()?)
+            .map(|_| Some((input.id()?, input.string()?)))
+            .collect::<Option<Vec<_>>>()?;
+        loaded.interface_bodies.insert(id, bodies);
     }
     for _ in 0..input.usize()? {
         let id = input.id()?;

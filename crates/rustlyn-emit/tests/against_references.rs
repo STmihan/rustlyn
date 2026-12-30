@@ -34123,3 +34123,108 @@ System.String: 1!
 "#,
     );
 }
+
+/// `F(1)` for a type with a conversion from `uint`: the constant reaches the
+/// `uint`, and the operator the rest of the way, as in `V v = 1;`.
+#[test]
+fn a_constant_argument_reaches_what_an_operator_takes() {
+    check(
+        "constant_through_operator",
+        r#"using System; using System.Collections.Generic;
+struct V { public uint X; public V(uint x) { X = x; } public static implicit operator V(uint x) => new V(x); public static implicit operator V(bool b) => new V(b ? 7u : 0u); public static explicit operator V(int x) => new V(99); }
+class P {
+  static string F(V v) => "V" + v.X; static string G(string s) => s; static string G(V v) => "G" + v.X; static string O(V? v) => "O" + v?.X; static string A(params V[] v) => "A" + v.Length + v[0].X;
+  static void Main() {
+    const int three = 3; V v = 1; var list = new List<V>(); list.Add(2); list.Add(three);
+    Console.WriteLine(v.X); Console.WriteLine(F(1)); Console.WriteLine(F(three)); Console.WriteLine(G(5)); Console.WriteLine(O(6)); Console.WriteLine(A(8, 9)); Console.WriteLine(list[0].X + list[1].X); Console.WriteLine(F(true)); Console.WriteLine(new List<V> { 4 }[0].X);
+  }
+}
+"#,
+        "1\nV1\nV3\nG5\nO6\nA28\n5\nV7\n4\n",
+    );
+}
+
+/// What an interface of a library has a body for needs none in the class
+/// that has the interface.
+#[test]
+fn an_interface_of_a_library_implements_another_ones_members() {
+    check_with_library(
+        "interface_bodies",
+        r#"public interface IMenu { void Fill(object o); int Count { get; } event System.Action Changed; }
+public interface IMenu<T> : IMenu { void Fill(T t); void IMenu.Fill(object o) => Fill((T)o); int IMenu.Count => 3; event System.Action IMenu.Changed { add { } remove { } } }
+"#,
+        r#"using System;
+class C : IMenu<string> { public void Fill(string s) => Console.WriteLine("filled " + s); }
+class P { static void Main() { IMenu m = new C(); m.Fill("x"); Console.WriteLine(m.Count); } }
+"#,
+        "filled x\n3\n",
+    );
+}
+
+/// The errors of a program against these assemblies.
+fn errors_against(bytes: &[Vec<u8>], program: &str) -> Vec<String> {
+    let images: Vec<&[u8]> = bytes.iter().map(Vec::as_slice).collect();
+    let friend = Compilation::create_with_references_as(
+        vec![parse(SourceText::new("Program.cs", program))],
+        &images,
+        "Friend",
+    );
+    friend
+        .semantic_diagnostics()
+        .iter()
+        .filter(|entry| entry.diagnostic.is_error())
+        .map(|entry| friend.render(entry))
+        .collect()
+}
+
+/// Two frameworks at once, as a Unity solution has .NET Standard for the game
+/// and .NET Framework for the editor: what both have is one type, and what
+/// one of them has besides is there too.
+#[test]
+fn a_type_of_two_frameworks_is_one_type() {
+    let Some(references) = references() else {
+        println!("note: skipped; no .NET shared framework was found");
+        return;
+    };
+    let framework = r#"
+namespace System
+{
+    public class Object { }
+    public class String { public static String Old(String s) => s; }
+    public class ValueType { } public class Enum : ValueType { } public struct Void { } public struct Int32 { } public struct Boolean { }
+    public class Uri { public class Part { } }
+}
+namespace Microsoft.Win32 { public class RegistryOfOld { public static System.String Name() => null; public static System.Uri Where(System.Uri.Part p) => null; } }
+"#;
+    let compilation = Compilation::create_with_references(
+        vec![parse(SourceText::new("Core.cs", framework))],
+        &[],
+    );
+    let old = rustlyn_emit::emit_library(&compilation, "mscorlib")
+        .unwrap_or_else(|error| panic!("mscorlib could not be emitted: {error}"))
+        .assembly;
+    let mut both = references.to_vec();
+    both.push(old);
+    let program = r#"using System; using Microsoft.Win32;
+class P { static void Main() { string name = RegistryOfOld.Name(); object o = name; int length = name.Length; Uri u = new Uri("http://a"); Console.WriteLine(u.Host + o + length); } }
+"#;
+    assert_eq!(errors_against(&both, program), Vec::<String>::new());
+}
+
+/// A cast of a tuple literal with a `null` in it: only the target's operators
+/// are asked, an explicit one too, and a constant reaches what they take.
+#[test]
+fn a_cast_of_a_tuple_with_a_null_asks_the_targets_operators() {
+    check(
+        "typeless_tuple_cast",
+        r#"using System;
+struct A { public static explicit operator A((byte, string) t) { Console.Write("explicit " + t.Item1 + ";"); return default; } }
+struct B { public static implicit operator B((byte, string) t) { Console.Write("implicit " + t.Item1 + ";"); return default; } }
+class P { static void Main() {
+    var a = (A)((byte)1, null); var b = (A)(2, null); var c = (B)(3, null); var d = (B?)(4, null); var e = (A?)((byte)5, null); var f = (A)(6, "x");
+    Console.WriteLine(d.HasValue && e.HasValue);
+} }
+"#,
+        "explicit 1;explicit 2;implicit 3;implicit 4;explicit 5;explicit 6;True\n",
+    );
+}

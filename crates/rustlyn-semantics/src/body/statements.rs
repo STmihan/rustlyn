@@ -848,7 +848,7 @@ impl BodyBinder<'_> {
         if !self.binder.converts_implicitly(from, to)
             && !self.constant_fits(value, to)
             && self.constant_operator(value, to).is_none()
-            && self.tuple_literal_operator(value, to).is_none()
+            && self.tuple_literal_operator(value, to, false).is_none()
         {
             // An `int` constant that does not fit a smaller integral type is
             // CS0031, not CS0266: Roslyn reports the value itself. The `int`

@@ -1301,3 +1301,25 @@ fn branches_that_are_typeless_tuples_are_checked_against_the_target() {
     );
     assert_eq!(of("F(q ? (\"a\", [1]) : (\"b\", [\"x\"]));"), ["CS1503"]);
 }
+
+// MARK: - parentheses that are no tuple
+
+#[test]
+fn a_cast_in_a_using_declares_nothing() {
+    clean(
+        "class P { static void M<T>(T result, System.IDisposable d) {
+             if (result is System.IDisposable) { using ((System.IDisposable) result) { result.ToString(); } }
+             using ((d)) { } using (d) { } using (var x = d) { } using (System.IDisposable y = d) { }
+         } }",
+    );
+}
+
+/// `I4 : I1, I3` has the `I2` of the `I3 : I1` that declares it anew.
+#[test]
+fn a_nested_type_of_the_nearer_interface_is_meant() {
+    clean(
+        "interface I1 { interface I2 { } } interface I3 : I1 { new interface I2 { void Test(I2 x); } }
+         interface I4 : I1, I3 { class C : I2 { void I2.Test(I2 x) { } } }
+         interface I5 : I3, I1 { class C : I2 { void I2.Test(I2 x) { } } }",
+    );
+}

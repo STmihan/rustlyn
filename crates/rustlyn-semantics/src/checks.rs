@@ -2226,6 +2226,23 @@ impl<'a> Checker<'a> {
         {
             return Implementation::Found;
         }
+        // A compiled interface shows its bodies apart from its members.
+        let of_accessors: &[&str] = match wanted.kind {
+            SymbolKind::Method => &[""],
+            SymbolKind::Property => &["get_", "set_"],
+            _ => &["add_", "remove_"],
+        };
+        if interfaces.iter().any(|(other, _)| {
+            of_accessors.iter().any(|prefix| {
+                self.compilation.metadata_interface_implements(
+                    *other,
+                    interface,
+                    &format!("{prefix}{}", wanted.name),
+                )
+            })
+        }) {
+            return Implementation::Found;
+        }
         let mut wrong_return = None;
         for (level, level_frame) in levels {
             for candidate in symbols.lookup(*level, &wanted.name) {

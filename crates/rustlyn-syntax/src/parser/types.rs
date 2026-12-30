@@ -410,6 +410,10 @@ impl Parser {
                 None => break,
             }
         }
+        // `(IDisposable) result` is a cast, and no declaration of a `result`.
+        if children.len() < 4 {
+            self.error_at_current(ErrorCode::ErrTupleTooFewElements, &[]);
+        }
         children.push(self.expect(SyntaxKind::CloseParenToken));
         node(SyntaxKind::TupleType, children)
     }

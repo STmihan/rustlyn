@@ -865,10 +865,31 @@ impl Compilation {
                 Some((name, arity)) => (name, arity.parse().unwrap_or(0)),
                 None => (part, 0),
             };
-            container = self.symbols.lookup_type(container, part, arity)?;
+            container = self.type_for_all(container, part, arity)?;
             found = Some(container);
         }
         found
+    }
+
+    /// The type of a name and an arity in `container`. A reference's own copy
+    /// of a type, which only its friends see, is not the one that is meant
+    /// where there is another: a library with a `Span<T>` inside it does not
+    /// have the framework's.
+    fn type_for_all(&self, container: SymbolId, name: &str, arity: usize) -> Option<SymbolId> {
+        let mut own_copy = None;
+        for &id in self.symbols.lookup(container, name) {
+            let symbol = self.symbols.get(id);
+            if symbol.kind != SymbolKind::NamedType
+                || symbol.as_named_type().is_none_or(|d| d.arity != arity)
+            {
+                continue;
+            }
+            if symbol.accessibility != Accessibility::Internal || !self.is_from_metadata(id) {
+                return Some(id);
+            }
+            own_copy = own_copy.or(Some(id));
+        }
+        own_copy
     }
 
     /// The type of a symbol that came out of metadata, which is worked out
@@ -1317,6 +1338,22 @@ impl Compilation {
             .com_imports
             .get(&symbol)
             .map(|co_class| co_class.as_deref())
+    }
+
+    /// Whether an interface read from metadata has a body for the member
+    /// `name` of another `interface` (C# 8): what implements the one needs
+    /// none of its own for the other.
+    #[must_use]
+    pub fn metadata_interface_implements(
+        &self,
+        symbol: SymbolId,
+        interface: SymbolId,
+        name: &str,
+    ) -> bool {
+        self.loaded.interface_bodies.get(&symbol).is_some_and(|of| {
+            of.iter()
+                .any(|(declares, member)| *declares == interface && member == name)
+        })
     }
 
     /// What builds a `[CollectionBuilder]` type: the builder's full metadata

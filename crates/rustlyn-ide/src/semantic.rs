@@ -5460,6 +5460,8 @@ mod tests {
                      class Spans {\n\
                          void M(int[] a) { var part = a.AsSpan(0, 1); Take(ref part); }\n\
                          void Take(ref Span<int> part) { }\n\
+                         int Keep() { Span<int> held = stackalloc int[4]; ReadOnlySpan<int> read = held; return read.Length + Count(held); }\n\
+                         int Count(ReadOnlySpan<int> read) => read.Length;\n\
                      }";
         let semantic = Semantic::build(
             project,
