@@ -34228,3 +34228,18 @@ class P { static void Main() {
         "explicit 1;explicit 2;implicit 3;implicit 4;explicit 5;explicit 6;True\n",
     );
 }
+
+/// `Base<int, int>` has a `Goo(ref int)` and a `Goo(out int)`, and each is
+/// overridden by the one that takes its parameter the same way.
+#[test]
+fn an_override_takes_its_parameters_as_what_it_overrides() {
+    check(
+        "ref_and_out_overrides",
+        r#"using System;
+class Base<T, S> { public virtual int Goo(ref S x) => 0; public virtual string Goo(out T x) { x = default(T); return "Base.Out"; } }
+class Derived : Base<int, int> { public override string Goo(out int x) { x = 0; return "Derived.Out"; } }
+class P { static void Main() { Base<int, int> b = new Derived(); Console.WriteLine(b.Goo(out int x)); } }
+"#,
+        "Derived.Out\n",
+    );
+}

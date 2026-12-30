@@ -136,6 +136,11 @@ error_codes! {
     ErrConversionNotTupleCompatible = 8135, Error, "Tuple with {0} elements cannot be converted to type '{1}'.";
     ErrDefaultLiteralNoTargetType = 8716, Error, "There is no target type for the default literal.";
     ErrDiscardTypeInferenceFailed = 8183, Error, "Cannot infer the type of implicitly-typed discard.";
+    ErrCantChangeReturnTypeOnOverride = 508, Error, "'{0}': return type must be '{2}' to match overridden member '{1}'";
+    ErrCantChangeTypeOnOverride = 1715, Error, "'{0}': type must be '{2}' to match overridden member '{1}'";
+    ErrInterfaceMemberNotFound = 539, Error, "'{0}' in explicit interface declaration is not found among members of the interface that can be implemented";
+    ErrExplicitInterfaceMemberTypeMismatch = 9333, Error, "'{0}': type must be '{1}' to match implemented member '{2}'";
+    ErrExplicitInterfaceMemberReturnTypeMismatch = 9334, Error, "'{0}': return type must be '{1}' to match implemented member '{2}'";
     ErrTupleTooFewElements = 8124, Error, "Tuple must contain at least two elements.";
     ErrMethodNameExpected = 149, Error, "Method name expected";
     ErrUnsafeOperation = 9360, Error, "This operation may only be used in an unsafe context";

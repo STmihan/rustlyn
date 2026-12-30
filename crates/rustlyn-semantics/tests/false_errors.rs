@@ -1202,14 +1202,16 @@ fn a_nullable_type_parameter_without_its_constraint_overrides_nothing() {
             "{NULLABLE_METHODS}
              class B : A {{ public override T? N<T>(T? t) => t; public override T? O<T>(T? t) => t; public override T? Q<T>(T? t) => t; }}"
         )),
-        ["CS0115", "CS0115", "CS0534", "CS0534"]
+        [
+            "CS0115", "CS0115", "CS0453", "CS0453", "CS0453", "CS0453", "CS0534", "CS0534"
+        ]
     );
     assert_eq!(
         errors(
             "interface I { T? O<T>(T? t) where T : class; }
              class X : I { T? I.O<T>(T? t) { return t; } }"
         ),
-        ["CS0535"]
+        ["CS0453", "CS0453", "CS0539", "CS0535"]
     );
 }
 
@@ -1229,7 +1231,7 @@ fn an_explicit_implementation_is_of_the_interface_it_names() {
         errors(&format!(
             "{types} class C : I<int> {{ void I<int>.M(string t) {{ }} }}"
         )),
-        ["CS0535"]
+        ["CS0539", "CS0535"]
     );
 }
 

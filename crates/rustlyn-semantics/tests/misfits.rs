@@ -285,3 +285,57 @@ class P {
 "#,
     );
 }
+
+#[test]
+fn a_member_is_what_it_overrides_or_implements() {
+    check(
+        r#"using System; using System.Collections; using System.Collections.Generic;
+interface I { void M(); int P { get; } event Action E; T G<T>(T t); T? N<T>(T? t) where T : class; void L<T>(List<T?> t) where T : class; }
+interface J : I { }
+class A {
+    public virtual int R() => 1; public virtual A Self() => null; public virtual object O => null; public virtual string S { get; set; }
+    public virtual dynamic D() => null; public virtual (int a, int b) T() => default; public virtual List<X> G<X>(X x) => null; public virtual nint I() => 0;
+    public virtual Y? N<Y>(Y? y) where Y : class => null; public virtual Y? K<Y>() where Y : class => null; public virtual Y? W<Y>(Y? y) where Y : struct => null;
+}
+class Right : A {
+    public override int R() => 1; public override Right Self() => null; public override string O => null; public override string S { get; set; }
+    public override object D() => null; public override (int, int) T() => default; public override List<U> G<U>(U x) => null; public override IntPtr I() => 0;
+    public override Y? N<Y>(Y? y) where Y : class => null; public override Y? K<Y>() where Y : class => null; public override Y? W<Y>(Y? y) => null;
+}
+class N { } class Q : N { }
+class Base { public virtual N M() => null; public virtual N P => null; public virtual T G<T, U>() where T : class where U : class, T => null; }
+class Derived<T> : Base where T : N { public override T M() => null; public override T P => null; public override U G<T1, U>() => null; }
+class ByRef { public virtual int M(out int x) { x = 1; return 1; } public virtual int N(ref int x) => 1; public virtual int O(in int x) => 1; public virtual int P(ref readonly int x) => 1; }
+class ByRefToo : ByRef {
+    public override int M(ref int x) => 1; // CS0115
+    public override string N(out int x) { x = 1; return null; } // CS0115
+    public override int O(ref readonly int x) => 1;
+    public override string P(in int x) => null; // CS0508
+}
+class Wrong : A {
+    public override long R() => 1; // CS0508
+    public override object Self() => null; // CS0508
+    public override object S { get; set; } // CS1715
+    public override Y? K<Y>() => null; // CS0453 CS0508
+    public override Y? N<Y>(Y? y) => null; // CS0115 CS0453 CS0453
+}
+class Implements : I, IEnumerable<int> {
+    void I.M() { } int I.P => 1; event Action I.E { add { } remove { } } T I.G<T>(T t) => t; T? I.N<T>(T? t) where T : class => null; void I.L<T>(List<T?> t) where T : class { }
+    IEnumerator<int> IEnumerable<int>.GetEnumerator() => null; IEnumerator IEnumerable.GetEnumerator() => null;
+    void I.M(int x) { } // CS0539
+    int I.G<T>(T t) => 1; // CS9334
+    int I.Q => 1; // CS0539
+    void I.L<T>(T? t) { } // CS0453 CS0539
+}
+interface H { int P { get; } List<int> L(); }
+class Mistyped : H { // CS0535 CS0535
+    long H.P => 1; // CS9333
+    List<long> H.L() => null; // CS9334
+}
+class Inherited : J {
+    void I.M() { } int I.P => 1; event Action I.E { add { } remove { } } T I.G<T>(T t) => t; T? I.N<T>(T? t) where T : class => null; void I.L<T>(List<T?> t) where T : class { }
+    void J.M() { } // CS0539
+}
+"#,
+    );
+}

@@ -141,6 +141,10 @@ implements the behaviour.
   enumerator (CS0202), a collection with no `Add` that takes one element (CS9215), and a
   type argument that nothing says (CS0411) where anything but a collection expression could
   have said it.
+* An override or an explicit implementation that returns, or is, another type is reported
+  (CS0508, CS1715, CS9333, CS9334), and so is one of a member the interface has not (CS0539);
+  what a `where` on one may say (CS0460, CS8665, CS8822), and one of an interface the type
+  does not list (CS0540), are not. Records and explicit indexers are not judged.
 * A circular base type (`class A<T> : A<A<T>>`, `class A : B { } class B : A { }`) is not
   reported (CS0146, CS0529); what walks the bases of such a type stops where a definition
   comes back, as Roslyn's `BaseTypeAnalysis` finds the circularity, and the program is

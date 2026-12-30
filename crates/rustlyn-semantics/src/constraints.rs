@@ -712,7 +712,7 @@ fn unmanaged_within(binder: &Binder<'_>, ty: &Type, depth: usize) -> Option<bool
 }
 
 /// How a type reads in a message: `int?` for a `Nullable<int>`.
-fn shown(binder: &Binder<'_>, ty: &Type) -> String {
+pub(crate) fn shown(binder: &Binder<'_>, ty: &Type) -> String {
     ty.display_by(binder.compilation().symbols(), &|symbol, arguments| {
         let named = Type::Named {
             symbol,

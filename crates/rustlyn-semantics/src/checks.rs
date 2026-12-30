@@ -1394,6 +1394,8 @@ impl<'a> Checker<'a> {
                 continue;
             };
             self.inheritance(symbol.id, &chain);
+            self.nullable_type_parameters(symbol.id, &chain);
+            self.explicit_implementations(symbol.id);
             self.equality(symbol.id);
             if kind == Some(TypeKind::Class) {
                 self.abstract_members(symbol.id, &chain);
@@ -1691,7 +1693,7 @@ impl<'a> Checker<'a> {
             {
                 continue;
             }
-            let location = symbol.locations[0];
+            let location = self.name_location(member);
             let display = || member_display(self.compilation, member, &Frame::new(), None);
             if symbol.modifiers.contains(Modifiers::OVERRIDE) {
                 match self.overridden(member, chain) {
@@ -1717,6 +1719,7 @@ impl<'a> Checker<'a> {
                                 &[&display(), &base_display()],
                             );
                         }
+                        self.overriding_type(member, base, &frame);
                         // CS0809: `[Obsolete]` on an override of a member
                         // that is not, whose callers see no warning.
                         if self.compilation.obsolete_of(member).is_some()
@@ -1749,6 +1752,222 @@ impl<'a> Checker<'a> {
                 self.report(location, code, &[&display(), &base_display]);
             }
         }
+    }
+
+    /// Where a member's name is: a property is placed by its whole
+    /// declaration.
+    fn name_location(&self, member: SymbolId) -> Location {
+        let symbols = self.compilation.symbols();
+        let location = symbols.get(member).locations[0];
+        if symbols.get(member).kind == SymbolKind::Method {
+            return location;
+        }
+        self.compilation
+            .declaration_nodes(member)
+            .iter()
+            .find(|(tree, _)| *tree == location.tree)
+            .and_then(|(tree, span)| self.compilation.trees().get(*tree)?.root().find_node(*span))
+            .and_then(|node| {
+                node.child_tokens()
+                    .find(|token| token.kind() == SyntaxKind::IdentifierToken)
+            })
+            .map_or(location, |token| Location {
+                span: token.span(),
+                ..location
+            })
+    }
+
+    /// CS0508 and CS1715: an override that returns, or is, another type than
+    /// what it overrides. A class derived from it will do (C# 9).
+    fn overriding_type(&mut self, member: SymbolId, base: SymbolId, frame: &Frame) {
+        let symbols = self.compilation.symbols();
+        let code = match symbols.get(member).kind {
+            SymbolKind::Method => ErrorCode::ErrCantChangeReturnTypeOnOverride,
+            SymbolKind::Property => ErrorCode::ErrCantChangeTypeOnOverride,
+            _ => return,
+        };
+        let mut sink = Diagnostics::new();
+        let is = self.binder.type_of(member, &mut sink);
+        let wanted = self
+            .binder
+            .type_of(base, &mut sink)
+            .substitute(&self.method_frame(base, frame, member));
+        if contains_error(&is)
+            || contains_error(&wanted)
+            || same_type(symbols, &is, &wanted)
+            || matches!(is, Type::ByRef(_)) != matches!(wanted, Type::ByRef(_))
+            // `T` for an `N` will do where `T : N`, and `U` for a `T` where
+            // `U : class, T`.
+            || (self.binder.converts_implicitly(&is, &wanted)
+                && [&is, &wanted].into_iter().all(|ty| {
+                    ty.is_reference_type(symbols) || matches!(ty, Type::TypeParameter(_))
+                }))
+        {
+            return;
+        }
+        let shown = member_display(self.compilation, member, &Frame::new(), None);
+        let base_shown = member_display(self.compilation, base, frame, None);
+        let location = self.name_location(member);
+        self.report(
+            location,
+            code,
+            &[
+                &shown,
+                &base_shown,
+                &crate::constraints::shown(&self.binder, &wanted),
+            ],
+        );
+    }
+
+    /// CS0453: `T?` in an override or an explicit implementation is a
+    /// `Nullable<T>`, and `T` is no struct in what it stands for. Said once of
+    /// what the method returns, at its name, and once of each parameter.
+    fn nullable_type_parameters(&mut self, ty: SymbolId, chain: &[(SymbolId, Frame)]) {
+        let symbols = self.compilation.symbols();
+        for member in symbols.get(ty).members.clone() {
+            let symbol = symbols.get(member);
+            let Some(detail) = symbol.as_method() else {
+                continue;
+            };
+            let explicit = symbol.name.contains('.');
+            if detail.type_parameters.is_empty()
+                || !(explicit || symbol.modifiers.contains(Modifiers::OVERRIDE))
+                || (explicit && self.binder.explicit_interface(member).is_none())
+                || (!explicit && matches!(self.overridden(member, chain), Lookup::Unknown))
+            {
+                continue;
+            }
+            for place in std::iter::once(member).chain(detail.parameters.iter().copied()) {
+                let mut sink = Diagnostics::new();
+                let is = self.binder.type_of(place, &mut sink);
+                let Some(parameter) = self.nullable_of_no_struct(&is, &detail.type_parameters)
+                else {
+                    continue;
+                };
+                let Some(&location) = symbols.get(place).locations.first() else {
+                    continue;
+                };
+                let name = &symbols.get(parameter).name;
+                self.report(
+                    location,
+                    ErrorCode::ErrValConstraintNotSatisfied,
+                    &["Nullable<T>", "T", name],
+                );
+            }
+        }
+    }
+
+    /// The first of these type parameters a type has a `Nullable` of, though
+    /// it is no struct.
+    fn nullable_of_no_struct(&self, ty: &Type, parameters: &[SymbolId]) -> Option<SymbolId> {
+        if let Some(Type::TypeParameter(inner)) = self.binder.nullable_underlying(ty) {
+            return (parameters.contains(&inner) && !self.binder.is_struct_constrained(inner))
+                .then_some(inner);
+        }
+        match ty {
+            Type::Named { type_arguments, .. } => type_arguments
+                .iter()
+                .find_map(|ty| self.nullable_of_no_struct(ty, parameters)),
+            Type::Array { element, .. } | Type::ByRef(element) | Type::Pointer(element) => {
+                self.nullable_of_no_struct(element, parameters)
+            }
+            Type::Tuple(elements) => elements
+                .iter()
+                .find_map(|element| self.nullable_of_no_struct(&element.ty, parameters)),
+            _ => None,
+        }
+    }
+
+    /// CS0539: an explicit implementation of something its interface has not,
+    /// and CS9333 and CS9334: of something that is, or returns, another type.
+    fn explicit_implementations(&mut self, ty: SymbolId) {
+        let symbols = self.compilation.symbols();
+        for member in symbols.get(ty).members.clone() {
+            let symbol = symbols.get(member);
+            let Some((named, name)) = symbol.name.rsplit_once('.') else {
+                continue;
+            };
+            if !matches!(
+                symbol.kind,
+                SymbolKind::Method | SymbolKind::Property | SymbolKind::Event
+            ) || name == "this[]"
+                || accessor_like(name)
+                || symbol.locations.is_empty()
+            {
+                continue;
+            }
+            let Some(Type::Named {
+                symbol: interface,
+                type_arguments,
+            }) = self.binder.explicit_interface(member)
+            else {
+                continue;
+            };
+            let Some(frame) = frame_of(symbols, interface, &type_arguments) else {
+                continue;
+            };
+            if symbols.get(interface).type_kind() != Some(TypeKind::Interface)
+                || type_arguments.iter().any(contains_error)
+            {
+                continue;
+            }
+            // Of the members it could be by its parameters, one that is of its
+            // type, or one that is of another.
+            let mut mistyped = None;
+            let mut found = false;
+            for &candidate in symbols.lookup(interface, name) {
+                if symbols.get(candidate).kind != symbol.kind
+                    || (symbol.kind == SymbolKind::Method
+                        && self.same_parameters(member, &Frame::new(), candidate, &frame)
+                            == Some(false))
+                {
+                    continue;
+                }
+                match self.type_to_implement(member, candidate, &frame) {
+                    Some(wanted) => mistyped = mistyped.or(Some((candidate, wanted))),
+                    None => found = true,
+                }
+            }
+            if found {
+                continue;
+            }
+            let location = self.name_location(member);
+            // By its own name: it stands for nothing of the interface's.
+            let shown = member_display(self.compilation, member, &Frame::new(), None).replacen(
+                &format!("{named}."),
+                "",
+                1,
+            );
+            let Some((candidate, wanted)) = mistyped else {
+                self.report(location, ErrorCode::ErrInterfaceMemberNotFound, &[&shown]);
+                continue;
+            };
+            let code = if symbol.kind == SymbolKind::Method {
+                ErrorCode::ErrExplicitInterfaceMemberReturnTypeMismatch
+            } else {
+                ErrorCode::ErrExplicitInterfaceMemberTypeMismatch
+            };
+            let wanted = crate::constraints::shown(&self.binder, &wanted);
+            let implemented = member_display(self.compilation, candidate, &frame, None);
+            self.report(location, code, &[&shown, &wanted, &implemented]);
+        }
+    }
+
+    /// The type a member would have to be of to implement this member of an
+    /// interface, where it is certainly of another.
+    fn type_to_implement(&self, member: SymbolId, wanted: SymbolId, frame: &Frame) -> Option<Type> {
+        let mut sink = Diagnostics::new();
+        let is = self.binder.type_of(member, &mut sink);
+        let expected = self
+            .binder
+            .type_of(wanted, &mut sink)
+            .substitute(&self.method_frame(wanted, frame, member));
+        let same = contains_error(&is)
+            || contains_error(&expected)
+            // A `ref` that is missing is another error.
+            || matches!(is, Type::ByRef(_)) != matches!(expected, Type::ByRef(_))
+            || same_type(self.compilation.symbols(), &is, &expected);
+        (!same).then_some(expected)
     }
 
     /// CS0660 and CS0661: `==` or `!=` defined without overriding `Equals`
@@ -1813,10 +2032,13 @@ impl<'a> Checker<'a> {
                     continue;
                 }
                 match (symbol.kind, found.kind) {
+                    // A `ref` parameter overrides no `out` one.
                     (SymbolKind::Method, SymbolKind::Method) => {
                         match self.same_parameters(member, &Frame::new(), *candidate, frame) {
-                            Some(true) => return Lookup::Found(*candidate, frame.clone()),
-                            Some(false) => {}
+                            Some(true) if self.same_ref_kinds(member, *candidate) => {
+                                return Lookup::Found(*candidate, frame.clone());
+                            }
+                            Some(_) => {}
                             None => return Lookup::Unknown,
                         }
                     }
@@ -2219,6 +2441,10 @@ impl<'a> Checker<'a> {
                             .is_none_or(|named| {
                                 named != interface && self.compilation.is_from_metadata(named)
                             }))
+                    // One of another type is none either, which is asked
+                    // where the two are said in the same terms.
+                    && (!owner_frame.is_empty()
+                        || self.type_to_implement(*candidate, member, frame).is_none())
             })
         };
         if levels.iter().any(|(level, own)| explicit(*level, own))
